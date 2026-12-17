@@ -1,0 +1,50 @@
+name: Linux ARM64
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: 3
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify native Linux ARM64 runner
+        run: |
+          test "$(uname -m)" = aarch64
+          uname -a
+          rustc -vV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Compile workspace tests on Linux ARM64
+        timeout-minutes: 20
+        run: cargo test --workspace --locked --no-run
+      - name: Run workspace tests on Linux ARM64
+        timeout-minutes: 5
+        run: cargo test --workspace --locked
+      - name: Build the native installer artifact
+        timeout-minutes: 25
+        run: |
+          cargo build --release --locked -p jj-tandem --bin tandem
+          mkdir -p artifacts
+          cp target/release/tandem artifacts/td-aarch64-unknown-linux-gnu
+          file artifacts/td-aarch64-unknown-linux-gnu
+          ldd artifacts/td-aarch64-unknown-linux-gnu
+          artifacts/td-aarch64-unknown-linux-gnu --version
+          sha256sum artifacts/td-aarch64-unknown-linux-gnu > artifacts/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: td-aarch64-unknown-linux-gnu
+          path: artifacts/
+          if-no-files-found: error

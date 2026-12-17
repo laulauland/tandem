@@ -18,6 +18,8 @@ fn named_repository_recovers_exact_bytes_and_accepts_another_publish() {
         common::tandem_bin(),
         distribution.join(if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             "td-aarch64-apple-darwin"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "td-aarch64-unknown-linux-gnu"
         } else {
             "td-x86_64-unknown-linux-gnu"
         }),

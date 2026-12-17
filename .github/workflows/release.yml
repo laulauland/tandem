@@ -17,6 +17,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bottle_tag: x86_64_linux
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bottle_tag: arm64_linux
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +77,7 @@ jobs:
           SOURCE_SHA=$(curl -sL "https://github.com/laulauland/tandem/archive/refs/tags/v${VERSION}.tar.gz" | shasum -a 256 | cut -d' ' -f1)
           ARM64_SHA=$(shasum -a 256 "tandem-${VERSION}.arm64_sequoia.bottle.tar.gz" | cut -d' ' -f1)
           LINUX_SHA=$(shasum -a 256 "tandem-${VERSION}.x86_64_linux.bottle.tar.gz" | cut -d' ' -f1)
+          LINUX_ARM64_SHA=$(shasum -a 256 "tandem-${VERSION}.arm64_linux.bottle.tar.gz" | cut -d' ' -f1)
 
           cat > /tmp/tandem.rb << RUBY
           class Tandem < Formula
@@ -87,6 +91,7 @@ jobs:
               root_url "https://github.com/laulauland/tandem/releases/download/v${VERSION}"
               sha256 arm64_sequoia: "${ARM64_SHA}"
               sha256 x86_64_linux: "${LINUX_SHA}"
+              sha256 arm64_linux: "${LINUX_ARM64_SHA}"
             end
 
             depends_on "rust" => :build

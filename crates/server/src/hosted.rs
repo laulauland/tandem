@@ -645,7 +645,9 @@ async fn download(
 ) -> Response {
     if !matches!(
         artifact.as_str(),
-        "td-x86_64-unknown-linux-gnu" | "td-aarch64-apple-darwin"
+        "td-x86_64-unknown-linux-gnu"
+            | "td-aarch64-unknown-linux-gnu"
+            | "td-aarch64-apple-darwin"
     ) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -1235,6 +1237,27 @@ mod tests {
             artifact
         );
 
+        let linux_arm64_artifact: &[u8] = b"native-linux-arm64-binary\0\xff";
+        std::fs::write(
+            server.distribution_dir.join("td-aarch64-unknown-linux-gnu"),
+            linux_arm64_artifact,
+        )
+        .unwrap();
+        let download = router(server.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/dl/td-aarch64-unknown-linux-gnu")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(download.into_body(), usize::MAX).await.unwrap(),
+            linux_arm64_artifact
+        );
+
         let mac_artifact: &[u8] = b"native-apple-silicon-binary\0\xff";
         std::fs::write(
             server.distribution_dir.join("td-aarch64-apple-darwin"),
@@ -1256,6 +1279,17 @@ mod tests {
             mac_artifact
         );
 
+        let unsupported = router(server.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/dl/td-x86_64-unknown-linux-musl")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::NOT_FOUND);
+
         let install = router(server.clone())
             .oneshot(
                 Request::builder()
@@ -1268,6 +1302,9 @@ mod tests {
         let install = to_bytes(install.into_body(), usize::MAX).await.unwrap();
         let install = std::str::from_utf8(&install).unwrap();
         assert!(install.contains("x86_64-unknown-linux-gnu"));
+        assert!(install.contains("aarch64-unknown-linux-gnu"));
+        assert!(install.contains("Linux:aarch64 | Linux:arm64"));
+        assert!(install.contains("aarch64-apple-darwin"));
         assert!(!install.contains("linux-musl"));
         assert!(install.contains("https://native.example"));
         assert!(!install.contains("@@TANDEM_PUBLIC_URL@@"));

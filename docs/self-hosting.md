@@ -76,19 +76,23 @@ workspace credentials. Set `TANDEM_PUBLIC_URL` to the public HTTPS origin,
 without a path, and supply your bucket configuration above. The host renders
 this origin into the website and installer.
 
-On **GNU/Linux x86_64**, also install the matching client artifact so the host's
-installer can distribute it:
+On **GNU/Linux** (`x86_64` or `ARM64`), also install the matching client artifact
+so the host's installer can distribute it. For `x86_64`:
 
 ```bash
 sudo install -m 0755 target/release/tandem \
   /opt/tandem/dist/td-x86_64-unknown-linux-gnu
 ```
 
+For Linux ARM64, build on an ARM64 Linux host (or cross-compile for
+`aarch64-unknown-linux-gnu`) and install it as
+`/opt/tandem/dist/td-aarch64-unknown-linux-gnu`.
+
 The installer also supports **Apple Silicon macOS**. To serve those clients,
 build the same source revision on an Apple Silicon Mac with the Cargo command
 above. Transfer that Mac binary to your Linux host and install it as
 `/opt/tandem/dist/td-aarch64-apple-darwin`. The installer selects the matching
-artifact automatically. A Linux executable cannot substitute for a Mac one.
+artifact automatically; each platform requires a binary built for that target.
 
 Clients can also build the source themselves and use the owner bootstrap below
 when their platform artifact is not available on the host.
@@ -124,7 +128,7 @@ same catalog/prefix; initial failover is a fenced restart or replacement.
 
 ## Connect an owner and an agent
 
-On GNU/Linux x86_64 or Apple Silicon macOS, use your own host's installer:
+On GNU/Linux (`x86_64` or `ARM64`) or Apple Silicon macOS, use your own host's installer:
 
 ```bash
 curl -fsSL https://tandem.example/install -o /tmp/tandem-install.sh
