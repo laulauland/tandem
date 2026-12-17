@@ -5,11 +5,10 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use jj_lib::backend::{CommitId, CopyId, TreeValue};
-use jj_lib::merge::Merge;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
-use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::transaction::UnpublishedOperation;
@@ -39,6 +38,7 @@ impl LocalPreparation {
         let (workspace, repo) = Workspace::init_colocated_git(
             &super::test_settings()?,
             directory.path(),
+            WorkspaceName::DEFAULT,
             gix_hash::Kind::Sha1,
         )
         .block_on()?;
@@ -82,7 +82,7 @@ impl LocalPreparation {
         let mut builder = MergedTreeBuilder::new(parent.tree());
         builder.set_or_remove(
             path,
-            Merge::normal(TreeValue::File {
+            Some(TreeValue::File {
                 id,
                 executable: false,
                 copy_id: CopyId::placeholder(),
@@ -100,7 +100,7 @@ impl LocalPreparation {
         objects.push(wire::PreparedObject {
             kind: wire::KIND_COMMIT,
             id: commit.id().to_bytes(),
-            data: jj_lib::simple_backend::commit_to_proto(commit.store_commit()).encode_to_vec(),
+            data: proto_convert::commit_to_proto(commit.store_commit()).encode_to_vec(),
         });
         tx.repo_mut().edit(self.name.clone(), &commit).block_on()?;
         tx.repo_mut().rebase_descendants().block_on()?;
@@ -173,7 +173,7 @@ fn import_object(
             .block_on()?
             .to_bytes(),
         wire::KIND_TREE => {
-            let tree = proto_convert::tree_from_proto(jj_lib::protos::simple_store::Tree::decode(
+            let tree = proto_convert::tree_from_proto(jj_tandem_jj::protos::simple_store::Tree::decode(
                 data.as_slice(),
             )?);
             for entry in tree.entries() {
@@ -194,7 +194,7 @@ fn import_object(
         }
         wire::KIND_COMMIT => {
             let commit = proto_convert::commit_from_proto(
-                jj_lib::protos::simple_store::Commit::decode(data.as_slice())?,
+                jj_tandem_jj::protos::simple_store::Commit::decode(data.as_slice())?,
             );
             for parent in &commit.parents {
                 import_object(client, repo, wire::KIND_COMMIT, parent.as_bytes(), seen)?;
@@ -221,12 +221,12 @@ fn import_operation(
     }
     let data = client.get_operation(id)?;
     let operation = proto_convert::operation_from_proto(
-        jj_lib::protos::simple_op_store::Operation::decode(data.as_slice())?,
+        jj_tandem_jj::protos::simple_op_store::Operation::decode(data.as_slice())?,
     )?;
     for parent in &operation.parents {
         import_operation(client, repo, parent.as_bytes(), seen)?;
     }
-    let view = proto_convert::view_from_proto(jj_lib::protos::simple_op_store::View::decode(
+    let view = proto_convert::view_from_proto(jj_tandem_jj::protos::simple_op_store::View::decode(
         client.get_view(operation.view_id.as_bytes())?.as_slice(),
     )?)?;
     for commit in view.head_ids.iter().chain(view.wc_commit_ids.values()) {
@@ -249,14 +249,14 @@ fn import_operation(
 
 /// Read the nested path using the caller-selected client cache policy.
 pub fn read_edited_file(client: &TandemClient, commit: &CommitId) -> Result<Vec<u8>> {
-    let commit = jj_lib::protos::simple_store::Commit::decode(
+    let commit = jj_tandem_jj::protos::simple_store::Commit::decode(
         client
             .get_object(wire::KIND_COMMIT, commit.as_bytes())?
             .as_slice(),
     )?;
     let mut tree_id = commit.root_tree[0].clone();
     for component in ["dir", "edited.txt"] {
-        let tree = proto_convert::tree_from_proto(jj_lib::protos::simple_store::Tree::decode(
+        let tree = proto_convert::tree_from_proto(jj_tandem_jj::protos::simple_store::Tree::decode(
             client.get_object(wire::KIND_TREE, &tree_id)?.as_slice(),
         )?);
         let value = tree
@@ -303,13 +303,13 @@ pub fn verify_published(
             continue;
         }
         let operation = proto_convert::operation_from_proto(
-            jj_lib::protos::simple_op_store::Operation::decode(
+            jj_tandem_jj::protos::simple_op_store::Operation::decode(
                 client.get_operation(&id)?.as_slice(),
             )?,
         )?;
         if &id == wanted {
             let view =
-                proto_convert::view_from_proto(jj_lib::protos::simple_op_store::View::decode(
+                proto_convert::view_from_proto(jj_tandem_jj::protos::simple_op_store::View::decode(
                     client.get_view(operation.view_id.as_bytes())?.as_slice(),
                 )?)?;
             ensure!(

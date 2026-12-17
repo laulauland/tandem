@@ -304,7 +304,7 @@ fn head_view(addr: &str, token: &str) -> (u64, String, jj_lib::op_store::View) {
     let op_bytes = common::api_get(addr, token, &format!("/api/ops/{head_id}"))
         .bytes()
         .expect("read the head operation");
-    let op = jj_lib::protos::simple_op_store::Operation::decode(&*op_bytes)
+    let op = jj_tandem_jj::protos::simple_op_store::Operation::decode(&*op_bytes)
         .expect("decode the head operation");
     let view_hex = jj_tandem_protocol::hex::to_hex(&op.view_id);
 
@@ -312,7 +312,7 @@ fn head_view(addr: &str, token: &str) -> (u64, String, jj_lib::op_store::View) {
         .bytes()
         .expect("read the head view");
     let view_proto =
-        jj_lib::protos::simple_op_store::View::decode(&*view_bytes).expect("decode the head view");
+        jj_tandem_jj::protos::simple_op_store::View::decode(&*view_bytes).expect("decode the head view");
     let view = jj_tandem_jj::proto_convert::view_from_proto(view_proto).expect("convert the view");
 
     (version, head_id, view)
@@ -343,7 +343,7 @@ fn fabricate(
     assert_eq!(status, 200, "a workspace token could not write a view");
     let view_id = view_id.expect("the view id header");
 
-    let mut metadata = jj_lib::protos::simple_op_store::OperationMetadata {
+    let mut metadata = jj_tandem_jj::protos::simple_op_store::OperationMetadata {
         description: description.to_string(),
         ..Default::default()
     };
@@ -351,7 +351,7 @@ fn fabricate(
         .attributes
         .insert("test".to_string(), "forged".to_string());
 
-    let op_proto = jj_lib::protos::simple_op_store::Operation {
+    let op_proto = jj_tandem_jj::protos::simple_op_store::Operation {
         view_id: jj_tandem_protocol::hex::from_hex(&view_id).expect("view id is hex"),
         parents: parents
             .iter()

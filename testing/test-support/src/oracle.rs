@@ -209,12 +209,9 @@ fn check_inner(cluster: &Cluster, agents: &[Agent]) -> Result<()> {
     let settings = super::test_settings()?;
     let repo_dir = dunce::canonicalize(cluster.repo.join(".jj/repo"))
         .context("canonicalize the server's .jj/repo")?;
-    let loader = RepoLoader::init_from_file_system(
-        &settings,
-        &repo_dir,
-        &jj_lib::default_backend_factories::default_backend_factories(),
-    )
-    .context("load the server's repo")?;
+    let loader = jj_lib::default_backend_factories::default_backend_factories()
+        .load_repo(&settings, &repo_dir)
+        .context("load the server's repo")?;
     let jj_heads: BTreeSet<String> = loader
         .op_heads_store()
         .get_op_heads()

@@ -18,9 +18,9 @@ use jj_lib::backend::CommitId;
 use jj_lib::default_backend_factories::default_working_copy_factory;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
-use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use jj_lib::repo::Repo as _;
 use jj_lib::settings::UserSettings;
-use jj_lib::signing::Signer;
+use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::workspace::Workspace;
 use prost::Message as _;
 
@@ -148,15 +148,16 @@ fn published_workspace_head(
         let operation_bytes = client
             .get_operation(head)
             .context("cannot read an operation the server named as a head")?;
-        let operation_proto = jj_lib::protos::simple_op_store::Operation::decode(&*operation_bytes)
-            .context("cannot decode an operation")?;
+        let operation_proto =
+            jj_tandem_jj::protos::simple_op_store::Operation::decode(&*operation_bytes)
+                .context("cannot decode an operation")?;
         let operation = proto_convert::operation_from_proto(operation_proto)
             .context("cannot read operation")?;
 
         let view_bytes = client
             .get_view(operation.view_id.as_bytes())
             .context("cannot read the view an operation points at")?;
-        let view_proto = jj_lib::protos::simple_op_store::View::decode(&*view_bytes)
+        let view_proto = jj_tandem_jj::protos::simple_op_store::View::decode(&*view_bytes)
             .context("cannot decode a view")?;
         let view = proto_convert::view_from_proto(view_proto).context("cannot read view")?;
 
@@ -212,7 +213,7 @@ fn is_fresh_workspace_placeholder(client: &TandemClient, commit_id: &CommitId) -
     let data = client
         .get_object(jj_tandem_protocol::wire::KIND_COMMIT, commit_id.as_bytes())
         .with_context(|| format!("cannot read commit {}", commit_id.hex()))?;
-    let commit = jj_lib::protos::simple_store::Commit::decode(&*data)
+    let commit = jj_tandem_jj::protos::simple_store::Commit::decode(&*data)
         .with_context(|| format!("cannot decode commit {}", commit_id.hex()))?;
     let parents: Vec<&[u8]> = commit.parents.iter().map(Vec::as_slice).collect();
     let root_tree: Vec<&[u8]> = commit.root_tree.iter().map(Vec::as_slice).collect();
@@ -268,7 +269,7 @@ pub fn clone_tandem_workspace(
         .canonicalize()
         .context("cannot resolve workspace path")?;
 
-    let signer = Signer::from_settings(settings).context("cannot create signer")?;
+    let signer = signer_from_settings(settings).context("cannot create signer")?;
 
     let scoped_token = workspace_token(server_addr, token, workspace_name)?;
 
@@ -311,17 +312,19 @@ pub fn clone_tandem_workspace(
         )?))
     };
 
+    let workspace_name_buf = WorkspaceNameBuf::from(workspace_name.to_string());
     let (mut workspace, repo) = Workspace::init_with_factories(
         settings,
         &workspace_path,
-        backend_init,
+        &workspace_name_buf,
+        &jj_lib::store_factories::StoreInitializers {
+            backend: backend_init,
+            op_store: op_store_init,
+            op_heads_store: op_heads_init,
+            ..jj_lib::default_backend_factories::default_store_initializers()
+        },
         signer,
-        op_store_init,
-        op_heads_init,
-        ReadonlyRepo::default_index_store_initializer(),
-        ReadonlyRepo::default_submodule_store_initializer(),
         &*default_working_copy_factory(),
-        WorkspaceNameBuf::from(workspace_name.to_string()),
     )
     .block_on()
     .context("workspace init failed")?;
@@ -395,7 +398,7 @@ pub fn clone_tandem_workspace(
     // the server's merged head, where the default workspace's pointer is.
     let head_repo = repo
         .loader()
-        .load_at_head()
+        .load_at_head(None)
         .block_on()
         .context("workspace init failed: cannot load repository head")?;
 
@@ -415,12 +418,12 @@ pub fn clone_tandem_workspace(
                 parents.push(parent);
             }
             if parents.is_empty() {
-                vec![head_repo.store().root_commit()]
+                vec![head_repo.store().root_commit().block_on()]
             } else {
                 parents
             }
         }
-        None => vec![head_repo.store().root_commit()],
+        None => vec![head_repo.store().root_commit().block_on()],
     };
 
     let merged_tree = pollster::block_on(jj_lib::rewrite::merge_commit_trees(
@@ -484,5 +487,6 @@ pub fn user_settings_from_environment() -> Result<UserSettings> {
     let resolved = config_env
         .resolve_config(&raw_config)
         .map_err(|e| anyhow::anyhow!("cannot resolve jj config: {e}"))?;
-    UserSettings::from_config(resolved).map_err(|e| anyhow::anyhow!("cannot create settings: {e}"))
+    UserSettings::from_config_and_home_dir(resolved, config_env.home_dir().map(ToOwned::to_owned))
+        .map_err(|e| anyhow::anyhow!("cannot create settings: {e}"))
 }

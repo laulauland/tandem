@@ -1349,7 +1349,7 @@ impl Repository {
 
         let mut commits: Vec<CommitId> = view.wc_commit_ids.values().cloned().collect();
         for target in view.local_bookmarks.values() {
-            commits.extend(target.added_ids().cloned());
+            commits.extend(target.present_adds().cloned());
         }
         for commit_id in commits {
             self.stage_commit_objects(&commit_id)?;
@@ -1438,10 +1438,10 @@ mod tests {
     use prost::Message as _;
 
     fn valid_wal_entry() -> wal::WalEntry {
-        let view = jj_lib::protos::simple_op_store::View::default().encode_to_vec();
+        let view = jj_tandem_jj::protos::simple_op_store::View::default().encode_to_vec();
         let (view_id, _) = decode_view_with_id(&view).unwrap();
         let parents = vec![vec![3; 64], vec![5; 64]];
-        let operation = jj_lib::protos::simple_op_store::Operation {
+        let operation = jj_tandem_jj::protos::simple_op_store::Operation {
             view_id: view_id.clone(),
             parents: parents.clone(),
             ..Default::default()
@@ -1484,11 +1484,11 @@ mod tests {
             ("header ID", |entry| entry.op_id[0] ^= 1),
             ("operation record ID", |entry| entry.records[1].id[0] ^= 1),
             ("operation content", |entry| {
-                let mut proto = jj_lib::protos::simple_op_store::Operation::decode(
+                let mut proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(
                     entry.records[1].data.as_slice(),
                 )
                 .unwrap();
-                proto.metadata = Some(jj_lib::protos::simple_op_store::OperationMetadata {
+                proto.metadata = Some(jj_tandem_jj::protos::simple_op_store::OperationMetadata {
                     description: "altered".to_string(),
                     ..Default::default()
                 });
@@ -1496,14 +1496,14 @@ mod tests {
             }),
             ("view record ID", |entry| entry.records[0].id[0] ^= 1),
             ("view content", |entry| {
-                entry.records[0].data = jj_lib::protos::simple_op_store::View {
+                entry.records[0].data = jj_tandem_jj::protos::simple_op_store::View {
                     head_ids: vec![vec![1; 20]],
                     ..Default::default()
                 }
                 .encode_to_vec();
             }),
             ("operation view link", |entry| {
-                let mut proto = jj_lib::protos::simple_op_store::Operation::decode(
+                let mut proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(
                     entry.records[1].data.as_slice(),
                 )
                 .unwrap();
@@ -1536,7 +1536,7 @@ mod tests {
             }),
             ("malformed view", |entry| entry.records[0].data = vec![255]),
             ("missing ref target value", |entry| {
-                entry.records[0].data = jj_lib::protos::simple_op_store::View {
+                entry.records[0].data = jj_tandem_jj::protos::simple_op_store::View {
                     git_head: Some(Default::default()),
                     ..Default::default()
                 }

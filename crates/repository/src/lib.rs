@@ -42,6 +42,7 @@ use tokio::sync::broadcast;
 pub use self::bucket::StagingBudget;
 use self::bucket::{record_kind_for_object, DurableOps, PendingBlobs};
 use jj_tandem_jj::proto_convert;
+pub use jj_tandem_jj::protos;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::{self as object_store, ObjectStore};
 use jj_tandem_wal as wal;
@@ -235,7 +236,7 @@ fn head_ids_for_wire(heads: &[String]) -> Vec<Vec<u8>> {
 // jj IDs hash semantic values, not protobuf bytes. Upload and replay must use
 // the same decoding and hashing even when protobuf encodings differ.
 fn decode_operation_with_id(data: &[u8]) -> Result<(Vec<u8>, jj_lib::op_store::Operation)> {
-    let proto = jj_lib::protos::simple_op_store::Operation::decode(data)
+    let proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(data)
         .context("decode operation proto")?;
     let operation =
         proto_convert::operation_from_proto(proto).context("convert operation from proto")?;
@@ -246,7 +247,8 @@ fn decode_operation_with_id(data: &[u8]) -> Result<(Vec<u8>, jj_lib::op_store::O
 }
 
 fn decode_view_with_id(data: &[u8]) -> Result<(Vec<u8>, jj_lib::op_store::View)> {
-    let proto = jj_lib::protos::simple_op_store::View::decode(data).context("decode view proto")?;
+    let proto =
+        jj_tandem_jj::protos::simple_op_store::View::decode(data).context("decode view proto")?;
     let view = proto_convert::view_from_proto(proto).context("convert view from proto")?;
     Ok((jj_lib::content_hash::blake2b_hash(&view).to_vec(), view))
 }
@@ -396,9 +398,9 @@ impl Repository {
         let op_store_path = repo_dir.join("op_store");
 
         let factories = jj_lib::default_backend_factories::default_backend_factories();
-        let loader =
-            jj_lib::repo::RepoLoader::init_from_file_system(settings, &repo_dir, &factories)
-                .context("load jj repo state")?;
+        let loader = factories
+            .load_repo(settings, &repo_dir)
+            .context("load jj repo state")?;
 
         // Create tandem-specific directory for CAS/version/workspace metadata.
         let tandem_dir = repo_dir.join("tandem");
@@ -514,6 +516,7 @@ impl Repository {
         pollster::block_on(jj_lib::workspace::Workspace::init_colocated_git(
             &settings,
             repo_path,
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
             gix_hash::Kind::Sha1,
         ))
         .context("init colocated git repo")?;
@@ -833,12 +836,12 @@ impl Repository {
                         backend.root_change_id().clone(),
                         backend.empty_tree_id().clone(),
                     );
-                    let proto = jj_lib::simple_backend::commit_to_proto(&commit);
+                    let proto = jj_tandem_jj::proto_convert::commit_to_proto(&commit);
                     return Ok(proto.encode_to_vec());
                 }
                 let commit = pollster::block_on(backend.read_commit(&commit_id))
                     .map_err(|e| backend_read_error(e, "commit", id))?;
-                let proto = jj_lib::simple_backend::commit_to_proto(&commit);
+                let proto = jj_tandem_jj::proto_convert::commit_to_proto(&commit);
                 Ok(proto.encode_to_vec())
             }
             "symlink" => {
@@ -886,7 +889,7 @@ impl Repository {
                 Ok((file_id.as_bytes().to_vec(), data.to_vec()))
             }
             "tree" => {
-                let proto = jj_lib::protos::simple_store::Tree::decode(data)
+                let proto = jj_tandem_jj::protos::simple_store::Tree::decode(data)
                     .context("decode tree proto")?;
                 let tree = proto_convert::tree_from_proto(proto);
                 let tree_id = pollster::block_on(backend.write_tree(RepoPath::root(), &tree))
@@ -895,14 +898,14 @@ impl Repository {
                 Ok((tree_id.as_bytes().to_vec(), data.to_vec()))
             }
             "commit" => {
-                let proto = jj_lib::protos::simple_store::Commit::decode(data)
+                let proto = jj_tandem_jj::protos::simple_store::Commit::decode(data)
                     .context("decode commit proto")?;
                 let commit = proto_convert::commit_from_proto(proto);
                 let (commit_id, stored_commit) =
                     pollster::block_on(backend.write_commit(commit, None))
                         .map_err(|e| anyhow!("write commit: {e}"))?;
                 // Re-encode the stored commit (may have normalized fields)
-                let stored_proto = jj_lib::simple_backend::commit_to_proto(&stored_commit);
+                let stored_proto = jj_tandem_jj::proto_convert::commit_to_proto(&stored_commit);
                 let normalized_data = stored_proto.encode_to_vec();
                 Ok((commit_id.as_bytes().to_vec(), normalized_data))
             }

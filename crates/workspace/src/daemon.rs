@@ -28,15 +28,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use jj_lib::default_backend_factories::default_working_copy_factories;
+use jj_lib::default_backend_factories::{
+    default_working_copy_factories, default_workspace_loader_factory,
+};
 use jj_lib::gitignore::GitIgnoreFile;
 use jj_lib::matchers::{EverythingMatcher, NothingMatcher};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceNameBuf;
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
-use jj_lib::working_copy::{SnapshotOptions, WorkingCopyFreshness};
-use jj_lib::workspace::Workspace;
+use jj_lib::working_copy::SnapshotOptions;
+use jj_lib::workspace::{WorkingCopyFreshness, Workspace};
 use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
 
@@ -300,18 +302,25 @@ impl Daemon {
             .canonicalize()
             .with_context(|| format!("cannot resolve {}", options.workspace_path.display()))?;
 
-        let workspace = Workspace::load(
-            settings,
-            &workspace_path,
-            &jj_tandem_client::tandem_factories_with_defaults(),
-            &default_working_copy_factories(),
-        )
-        .with_context(|| format!("cannot load the workspace at {}", workspace_path.display()))?;
+        let loader = default_workspace_loader_factory()
+            .create(&workspace_path)
+            .with_context(|| {
+                format!("cannot load the workspace at {}", workspace_path.display())
+            })?;
+        let workspace = loader
+            .load(
+                settings,
+                &jj_tandem_client::tandem_factories_with_defaults(),
+                &default_working_copy_factories(),
+            )
+            .with_context(|| {
+                format!("cannot load the workspace at {}", workspace_path.display())
+            })?;
 
         let workspace_name = workspace.workspace_name().to_owned();
         let repo = workspace
             .repo_loader()
-            .load_at_head()
+            .load_at_head(None)
             .block_on()
             .context("cannot load the repository at its head")?;
 
@@ -513,7 +522,7 @@ impl Daemon {
         // workspace is absorbed — jj merges divergent op heads on load.
         let mut repo = self
             .repo
-            .reload_at_head()
+            .reload_at_head(None)
             .block_on()
             .context("cannot reload the repository at its head")?;
 
@@ -649,6 +658,7 @@ impl Daemon {
         let commit = tx
             .repo_mut()
             .rewrite_commit(&wc_commit)
+            .block_on()
             .set_tree(new_tree)
             .write()
             .block_on()

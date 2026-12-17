@@ -137,6 +137,7 @@ fn interrupted_cold_recovery_does_not_publish_its_initializer() -> anyhow::Resul
     jj_lib::workspace::Workspace::init_colocated_git(
         &support::test_settings()?,
         &cluster.repo,
+        jj_lib::ref_name::WorkspaceName::DEFAULT,
         gix_hash::Kind::Sha1,
     )
     .block_on()?;

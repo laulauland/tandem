@@ -897,12 +897,9 @@ fn percentiles(samples: &[f64]) -> Value {
 fn validate_writer(mut writer: WriterResult, smoke: bool) -> Result<Value> {
     use jj_lib::object_id::ObjectId as _;
     let settings = jj_tandem_workspace::user_settings_from_environment()?;
-    let loader = jj_lib::repo::RepoLoader::init_from_file_system(
-        &settings,
-        &writer.workspace.join(".jj/repo"),
-        &jj_tandem_client::tandem_factories_with_defaults(),
-    )?;
-    let repo = loader.load_at_head().block_on()?;
+    let loader = jj_tandem_client::tandem_factories_with_defaults()
+        .load_repo(&settings, &writer.workspace.join(".jj/repo"))?;
+    let repo = loader.load_at_head(None).block_on()?;
     let mut seen = std::collections::BTreeSet::new();
     let mut frontier = vec![repo.operation().clone()];
     while let Some(operation) = frontier.pop() {

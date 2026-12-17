@@ -1,7 +1,7 @@
 //! Protobuf encoding/decoding for jj objects.
 //!
 //! These are reimplementations of jj-lib's private encoding functions,
-//! using the public proto types from jj_lib::protos.
+//! using the vendored proto types from `crate::protos`.
 
 use std::collections::BTreeMap;
 
@@ -15,12 +15,12 @@ use prost::Message as _;
 
 // ─── Backend: Tree ────────────────────────────────────────────────────────────
 
-pub fn tree_to_proto(tree: &Tree) -> jj_lib::protos::simple_store::Tree {
-    let mut proto = jj_lib::protos::simple_store::Tree::default();
+pub fn tree_to_proto(tree: &Tree) -> crate::protos::simple_store::Tree {
+    let mut proto = crate::protos::simple_store::Tree::default();
     for entry in tree.entries() {
         proto
             .entries
-            .push(jj_lib::protos::simple_store::tree::Entry {
+            .push(crate::protos::simple_store::tree::Entry {
                 name: entry.name().as_internal_str().to_owned(),
                 value: Some(tree_value_to_proto(entry.value())),
             });
@@ -28,7 +28,7 @@ pub fn tree_to_proto(tree: &Tree) -> jj_lib::protos::simple_store::Tree {
     proto
 }
 
-pub fn tree_from_proto(proto: jj_lib::protos::simple_store::Tree) -> Tree {
+pub fn tree_from_proto(proto: crate::protos::simple_store::Tree) -> Tree {
     let entries = proto
         .entries
         .into_iter()
@@ -40,16 +40,16 @@ pub fn tree_from_proto(proto: jj_lib::protos::simple_store::Tree) -> Tree {
     Tree::from_sorted_entries(entries)
 }
 
-fn tree_value_to_proto(value: &TreeValue) -> jj_lib::protos::simple_store::TreeValue {
-    let mut proto = jj_lib::protos::simple_store::TreeValue::default();
+fn tree_value_to_proto(value: &TreeValue) -> crate::protos::simple_store::TreeValue {
+    let mut proto = crate::protos::simple_store::TreeValue::default();
     match value {
         TreeValue::File {
             id,
             executable,
             copy_id,
         } => {
-            proto.value = Some(jj_lib::protos::simple_store::tree_value::Value::File(
-                jj_lib::protos::simple_store::tree_value::File {
+            proto.value = Some(crate::protos::simple_store::tree_value::Value::File(
+                crate::protos::simple_store::tree_value::File {
                     id: id.to_bytes(),
                     executable: *executable,
                     copy_id: copy_id.to_bytes(),
@@ -57,12 +57,12 @@ fn tree_value_to_proto(value: &TreeValue) -> jj_lib::protos::simple_store::TreeV
             ));
         }
         TreeValue::Symlink(id) => {
-            proto.value = Some(jj_lib::protos::simple_store::tree_value::Value::SymlinkId(
+            proto.value = Some(crate::protos::simple_store::tree_value::Value::SymlinkId(
                 id.to_bytes(),
             ));
         }
         TreeValue::Tree(id) => {
-            proto.value = Some(jj_lib::protos::simple_store::tree_value::Value::TreeId(
+            proto.value = Some(crate::protos::simple_store::tree_value::Value::TreeId(
                 id.to_bytes(),
             ));
         }
@@ -73,13 +73,13 @@ fn tree_value_to_proto(value: &TreeValue) -> jj_lib::protos::simple_store::TreeV
     proto
 }
 
-fn tree_value_from_proto(proto: jj_lib::protos::simple_store::TreeValue) -> TreeValue {
+fn tree_value_from_proto(proto: crate::protos::simple_store::TreeValue) -> TreeValue {
     match proto.value.unwrap() {
-        jj_lib::protos::simple_store::tree_value::Value::TreeId(id) => {
+        crate::protos::simple_store::tree_value::Value::TreeId(id) => {
             TreeValue::Tree(TreeId::new(id))
         }
-        jj_lib::protos::simple_store::tree_value::Value::File(
-            jj_lib::protos::simple_store::tree_value::File {
+        crate::protos::simple_store::tree_value::Value::File(
+            crate::protos::simple_store::tree_value::File {
                 id,
                 executable,
                 copy_id,
@@ -89,7 +89,7 @@ fn tree_value_from_proto(proto: jj_lib::protos::simple_store::TreeValue) -> Tree
             executable,
             copy_id: CopyId::new(copy_id),
         },
-        jj_lib::protos::simple_store::tree_value::Value::SymlinkId(id) => {
+        crate::protos::simple_store::tree_value::Value::SymlinkId(id) => {
             TreeValue::Symlink(SymlinkId::new(id))
         }
     }
@@ -97,9 +97,26 @@ fn tree_value_from_proto(proto: jj_lib::protos::simple_store::TreeValue) -> Tree
 
 // ─── Backend: Commit ──────────────────────────────────────────────────────────
 
-// commit_to_proto is public from jj_lib::simple_backend::commit_to_proto
+pub fn commit_to_proto(commit: &Commit) -> crate::protos::simple_store::Commit {
+    let mut proto = crate::protos::simple_store::Commit::default();
+    for parent in &commit.parents {
+        proto.parents.push(parent.to_bytes());
+    }
+    for predecessor in &commit.predecessors {
+        proto.predecessors.push(predecessor.to_bytes());
+    }
+    proto.root_tree = commit.root_tree.iter().map(|id| id.to_bytes()).collect();
+    if !commit.conflict_labels.is_resolved() {
+        proto.conflict_labels = commit.conflict_labels.as_slice().to_owned();
+    }
+    proto.change_id = commit.change_id.to_bytes();
+    proto.description = commit.description.clone();
+    proto.author = Some(signature_to_proto(&commit.author));
+    proto.committer = Some(signature_to_proto(&commit.committer));
+    proto
+}
 
-pub fn commit_from_proto(mut proto: jj_lib::protos::simple_store::Commit) -> Commit {
+pub fn commit_from_proto(mut proto: crate::protos::simple_store::Commit) -> Commit {
     // Extract secure_sig before partial moves of proto fields
     let secure_sig = proto.secure_sig.take().map(|sig| SecureSig {
         data: proto.encode_to_vec(),
@@ -127,19 +144,18 @@ pub fn commit_from_proto(mut proto: jj_lib::protos::simple_store::Commit) -> Com
     }
 }
 
-#[allow(dead_code)]
-fn signature_to_proto(signature: &Signature) -> jj_lib::protos::simple_store::commit::Signature {
-    jj_lib::protos::simple_store::commit::Signature {
+fn signature_to_proto(signature: &Signature) -> crate::protos::simple_store::commit::Signature {
+    crate::protos::simple_store::commit::Signature {
         name: signature.name.clone(),
         email: signature.email.clone(),
-        timestamp: Some(jj_lib::protos::simple_store::commit::Timestamp {
+        timestamp: Some(crate::protos::simple_store::commit::Timestamp {
             millis_since_epoch: signature.timestamp.timestamp.0,
             tz_offset: signature.timestamp.tz_offset,
         }),
     }
 }
 
-fn signature_from_proto(proto: jj_lib::protos::simple_store::commit::Signature) -> Signature {
+fn signature_from_proto(proto: crate::protos::simple_store::commit::Signature) -> Signature {
     let timestamp = proto.timestamp.unwrap_or_default();
     Signature {
         name: proto.name,
@@ -153,14 +169,14 @@ fn signature_from_proto(proto: jj_lib::protos::simple_store::commit::Signature) 
 
 // ─── OpStore: Timestamp helpers ───────────────────────────────────────────────
 
-fn op_timestamp_to_proto(timestamp: &Timestamp) -> jj_lib::protos::simple_op_store::Timestamp {
-    jj_lib::protos::simple_op_store::Timestamp {
+fn op_timestamp_to_proto(timestamp: &Timestamp) -> crate::protos::simple_op_store::Timestamp {
+    crate::protos::simple_op_store::Timestamp {
         millis_since_epoch: timestamp.timestamp.0,
         tz_offset: timestamp.tz_offset,
     }
 }
 
-fn op_timestamp_from_proto(proto: jj_lib::protos::simple_op_store::Timestamp) -> Timestamp {
+fn op_timestamp_from_proto(proto: crate::protos::simple_op_store::Timestamp) -> Timestamp {
     Timestamp {
         timestamp: MillisSinceEpoch(proto.millis_since_epoch),
         tz_offset: proto.tz_offset,
@@ -169,13 +185,13 @@ fn op_timestamp_from_proto(proto: jj_lib::protos::simple_op_store::Timestamp) ->
 
 // ─── OpStore: Operation ───────────────────────────────────────────────────────
 
-pub fn operation_to_proto(operation: &Operation) -> jj_lib::protos::simple_op_store::Operation {
+pub fn operation_to_proto(operation: &Operation) -> crate::protos::simple_op_store::Operation {
     let (commit_predecessors, stores_commit_predecessors) = match &operation.commit_predecessors {
         Some(map) => (commit_predecessors_map_to_proto(map), true),
         None => (vec![], false),
     };
     let parents = operation.parents.iter().map(|id| id.to_bytes()).collect();
-    jj_lib::protos::simple_op_store::Operation {
+    crate::protos::simple_op_store::Operation {
         view_id: operation.view_id.as_bytes().to_vec(),
         parents,
         metadata: Some(operation_metadata_to_proto(&operation.metadata)),
@@ -185,7 +201,7 @@ pub fn operation_to_proto(operation: &Operation) -> jj_lib::protos::simple_op_st
 }
 
 pub fn operation_from_proto(
-    proto: jj_lib::protos::simple_op_store::Operation,
+    proto: crate::protos::simple_op_store::Operation,
 ) -> anyhow::Result<Operation> {
     let parents: Vec<OperationId> = proto
         .parents
@@ -221,8 +237,8 @@ pub fn operation_from_proto(
 
 fn operation_metadata_to_proto(
     metadata: &OperationMetadata,
-) -> jj_lib::protos::simple_op_store::OperationMetadata {
-    jj_lib::protos::simple_op_store::OperationMetadata {
+) -> crate::protos::simple_op_store::OperationMetadata {
+    crate::protos::simple_op_store::OperationMetadata {
         start_time: Some(op_timestamp_to_proto(&metadata.time.start)),
         end_time: Some(op_timestamp_to_proto(&metadata.time.end)),
         description: metadata.description.clone(),
@@ -239,7 +255,7 @@ fn operation_metadata_to_proto(
 }
 
 fn operation_metadata_from_proto(
-    proto: jj_lib::protos::simple_op_store::OperationMetadata,
+    proto: crate::protos::simple_op_store::OperationMetadata,
 ) -> OperationMetadata {
     let time = TimestampRange {
         start: op_timestamp_from_proto(proto.start_time.unwrap_or_default()),
@@ -258,10 +274,10 @@ fn operation_metadata_from_proto(
 
 fn commit_predecessors_map_to_proto(
     map: &BTreeMap<CommitId, Vec<CommitId>>,
-) -> Vec<jj_lib::protos::simple_op_store::CommitPredecessors> {
+) -> Vec<crate::protos::simple_op_store::CommitPredecessors> {
     map.iter()
         .map(
-            |(commit_id, predecessor_ids)| jj_lib::protos::simple_op_store::CommitPredecessors {
+            |(commit_id, predecessor_ids)| crate::protos::simple_op_store::CommitPredecessors {
                 commit_id: commit_id.to_bytes(),
                 predecessor_ids: predecessor_ids.iter().map(|id| id.to_bytes()).collect(),
             },
@@ -270,7 +286,7 @@ fn commit_predecessors_map_to_proto(
 }
 
 fn commit_predecessors_map_from_proto(
-    proto: Vec<jj_lib::protos::simple_op_store::CommitPredecessors>,
+    proto: Vec<crate::protos::simple_op_store::CommitPredecessors>,
 ) -> BTreeMap<CommitId, Vec<CommitId>> {
     proto
         .into_iter()
@@ -288,7 +304,7 @@ fn commit_predecessors_map_from_proto(
 
 // ─── OpStore: View ────────────────────────────────────────────────────────────
 
-pub fn view_to_proto(view: &View) -> jj_lib::protos::simple_op_store::View {
+pub fn view_to_proto(view: &View) -> crate::protos::simple_op_store::View {
     let wc_commit_ids = view
         .wc_commit_ids
         .iter()
@@ -303,7 +319,7 @@ pub fn view_to_proto(view: &View) -> jj_lib::protos::simple_op_store::View {
     let local_tags = view
         .local_tags
         .iter()
-        .map(|(name, target)| jj_lib::protos::simple_op_store::Tag {
+        .map(|(name, target)| crate::protos::simple_op_store::Tag {
             name: AsRef::<str>::as_ref(name).to_owned(),
             target: ref_target_to_proto(target),
         })
@@ -316,7 +332,7 @@ pub fn view_to_proto(view: &View) -> jj_lib::protos::simple_op_store::View {
         .iter()
         .map(|(name, target)| {
             #[allow(deprecated)]
-            jj_lib::protos::simple_op_store::GitRef {
+            crate::protos::simple_op_store::GitRef {
                 name: AsRef::<str>::as_ref(name).to_owned(),
                 commit_id: Default::default(),
                 target: ref_target_to_proto(target),
@@ -331,14 +347,14 @@ pub fn view_to_proto(view: &View) -> jj_lib::protos::simple_op_store::View {
     let git_heads = view
         .git_heads
         .iter()
-        .map(|(name, target)| jj_lib::protos::simple_op_store::GitHead {
+        .map(|(name, target)| crate::protos::simple_op_store::GitHead {
             name: name.as_str().to_owned(),
             target: ref_target_to_proto(target),
         })
         .collect();
 
     #[allow(deprecated)]
-    jj_lib::protos::simple_op_store::View {
+    crate::protos::simple_op_store::View {
         head_ids,
         wc_commit_id: Default::default(),
         wc_commit_ids,
@@ -353,7 +369,7 @@ pub fn view_to_proto(view: &View) -> jj_lib::protos::simple_op_store::View {
     }
 }
 
-pub fn view_from_proto(proto: jj_lib::protos::simple_op_store::View) -> anyhow::Result<View> {
+pub fn view_from_proto(proto: crate::protos::simple_op_store::View) -> anyhow::Result<View> {
     let mut wc_commit_ids = BTreeMap::new();
     #[allow(deprecated)]
     if !proto.wc_commit_id.is_empty() {
@@ -435,23 +451,22 @@ pub fn view_from_proto(proto: jj_lib::protos::simple_op_store::View) -> anyhow::
 
 // ─── RefTarget helpers ────────────────────────────────────────────────────────
 
-fn ref_target_to_proto(value: &RefTarget) -> Option<jj_lib::protos::simple_op_store::RefTarget> {
+fn ref_target_to_proto(value: &RefTarget) -> Option<crate::protos::simple_op_store::RefTarget> {
     let term_to_proto =
-        |term: &Option<CommitId>| jj_lib::protos::simple_op_store::ref_conflict::Term {
+        |term: &Option<CommitId>| crate::protos::simple_op_store::ref_conflict::Term {
             value: term.as_ref().map(|id| id.to_bytes()),
         };
-    let merge = value.as_merge();
-    let conflict_proto = jj_lib::protos::simple_op_store::RefConflict {
-        removes: merge.removes().map(term_to_proto).collect(),
-        adds: merge.adds().map(term_to_proto).collect(),
+    let conflict_proto = crate::protos::simple_op_store::RefConflict {
+        removes: value.removes().map(term_to_proto).collect(),
+        adds: value.adds().map(term_to_proto).collect(),
     };
-    Some(jj_lib::protos::simple_op_store::RefTarget {
-        value: Some(jj_lib::protos::simple_op_store::ref_target::Value::Conflict(conflict_proto)),
+    Some(crate::protos::simple_op_store::RefTarget {
+        value: Some(crate::protos::simple_op_store::ref_target::Value::Conflict(conflict_proto)),
     })
 }
 
 fn ref_target_from_proto(
-    maybe_proto: Option<jj_lib::protos::simple_op_store::RefTarget>,
+    maybe_proto: Option<crate::protos::simple_op_store::RefTarget>,
 ) -> anyhow::Result<RefTarget> {
     let Some(proto) = maybe_proto else {
         return Ok(RefTarget::absent());
@@ -462,27 +477,27 @@ fn ref_target_from_proto(
             .ok_or_else(|| anyhow::anyhow!("ref target is missing its value"))?
         {
             #[allow(deprecated)]
-            jj_lib::protos::simple_op_store::ref_target::Value::CommitId(id) => {
+            crate::protos::simple_op_store::ref_target::Value::CommitId(id) => {
                 RefTarget::normal(CommitId::new(id))
             }
             #[allow(deprecated)]
-            jj_lib::protos::simple_op_store::ref_target::Value::ConflictLegacy(conflict) => {
+            crate::protos::simple_op_store::ref_target::Value::ConflictLegacy(conflict) => {
                 let removes = conflict.removes.into_iter().map(CommitId::new);
                 let adds = conflict.adds.into_iter().map(CommitId::new);
                 RefTarget::from_legacy_form(removes, adds)
             }
-            jj_lib::protos::simple_op_store::ref_target::Value::Conflict(conflict) => {
+            crate::protos::simple_op_store::ref_target::Value::Conflict(conflict) => {
                 anyhow::ensure!(
                     conflict.adds.len() == conflict.removes.len() + 1,
                     "ref target conflict must have one more add than removes"
                 );
                 let term_from_proto =
-                    |term: jj_lib::protos::simple_op_store::ref_conflict::Term| {
+                    |term: crate::protos::simple_op_store::ref_conflict::Term| {
                         term.value.map(CommitId::new)
                     };
                 let removes = conflict.removes.into_iter().map(term_from_proto);
                 let adds = conflict.adds.into_iter().map(term_from_proto);
-                RefTarget::from_merge(Merge::from_removes_adds(removes, adds))
+                Merge::from_removes_adds(removes, adds)
             }
         },
     )
@@ -493,7 +508,7 @@ fn ref_target_from_proto(
 fn bookmark_views_to_proto_legacy(
     local_bookmarks: &BTreeMap<RefNameBuf, RefTarget>,
     remote_views: &BTreeMap<RemoteNameBuf, RemoteView>,
-) -> Vec<jj_lib::protos::simple_op_store::Bookmark> {
+) -> Vec<crate::protos::simple_op_store::Bookmark> {
     // Collect all bookmark names (local + remote)
     let mut all_names: std::collections::BTreeSet<RefNameBuf> = std::collections::BTreeSet::new();
     for name in local_bookmarks.keys() {
@@ -517,7 +532,7 @@ fn bookmark_views_to_proto_legacy(
                 .filter_map(|(remote_name, remote_view)| {
                     remote_view.bookmarks.get(&name).map(|remote_ref| {
                         #[allow(deprecated)]
-                        jj_lib::protos::simple_op_store::RemoteBookmark {
+                        crate::protos::simple_op_store::RemoteBookmark {
                             remote_name: AsRef::<str>::as_ref(remote_name).to_owned(),
                             target: ref_target_to_proto(&remote_ref.target),
                             state: Some(remote_ref_state_to_proto(remote_ref.state)),
@@ -526,7 +541,7 @@ fn bookmark_views_to_proto_legacy(
                 })
                 .collect();
             #[allow(deprecated)]
-            jj_lib::protos::simple_op_store::Bookmark {
+            crate::protos::simple_op_store::Bookmark {
                 name: AsRef::<str>::as_ref(&name).to_owned(),
                 local_target,
                 remote_bookmarks,
@@ -541,7 +556,7 @@ type BookmarkViews = (
 );
 
 fn bookmark_views_from_proto_legacy(
-    bookmarks_legacy: Vec<jj_lib::protos::simple_op_store::Bookmark>,
+    bookmarks_legacy: Vec<crate::protos::simple_op_store::Bookmark>,
 ) -> anyhow::Result<BookmarkViews> {
     let mut local_bookmarks: BTreeMap<RefNameBuf, RefTarget> = BTreeMap::new();
     let mut remote_views: BTreeMap<RemoteNameBuf, RemoteView> = BTreeMap::new();
@@ -574,10 +589,10 @@ fn bookmark_views_from_proto_legacy(
 
 fn remote_views_to_proto(
     remote_views: &BTreeMap<RemoteNameBuf, RemoteView>,
-) -> Vec<jj_lib::protos::simple_op_store::RemoteView> {
+) -> Vec<crate::protos::simple_op_store::RemoteView> {
     remote_views
         .iter()
-        .map(|(name, view)| jj_lib::protos::simple_op_store::RemoteView {
+        .map(|(name, view)| crate::protos::simple_op_store::RemoteView {
             name: AsRef::<str>::as_ref(name).to_owned(),
             bookmarks: remote_refs_to_proto(&view.bookmarks),
             tags: remote_refs_to_proto(&view.tags),
@@ -586,7 +601,7 @@ fn remote_views_to_proto(
 }
 
 fn remote_views_from_proto(
-    remote_views_proto: Vec<jj_lib::protos::simple_op_store::RemoteView>,
+    remote_views_proto: Vec<crate::protos::simple_op_store::RemoteView>,
 ) -> anyhow::Result<BTreeMap<RemoteNameBuf, RemoteView>> {
     remote_views_proto
         .into_iter()
@@ -603,11 +618,11 @@ fn remote_views_from_proto(
 
 fn remote_refs_to_proto(
     remote_refs: &BTreeMap<RefNameBuf, RemoteRef>,
-) -> Vec<jj_lib::protos::simple_op_store::RemoteRef> {
+) -> Vec<crate::protos::simple_op_store::RemoteRef> {
     remote_refs
         .iter()
         .map(
-            |(name, remote_ref)| jj_lib::protos::simple_op_store::RemoteRef {
+            |(name, remote_ref)| crate::protos::simple_op_store::RemoteRef {
                 name: AsRef::<str>::as_ref(name).to_owned(),
                 target_terms: ref_target_to_terms_proto(&remote_ref.target),
                 state: remote_ref_state_to_proto(remote_ref.state),
@@ -617,7 +632,7 @@ fn remote_refs_to_proto(
 }
 
 fn remote_refs_from_proto(
-    remote_refs_proto: Vec<jj_lib::protos::simple_op_store::RemoteRef>,
+    remote_refs_proto: Vec<crate::protos::simple_op_store::RemoteRef>,
 ) -> anyhow::Result<BTreeMap<RefNameBuf, RemoteRef>> {
     remote_refs_proto
         .into_iter()
@@ -634,21 +649,20 @@ fn remote_refs_from_proto(
 
 fn ref_target_to_terms_proto(
     value: &RefTarget,
-) -> Vec<jj_lib::protos::simple_op_store::RefTargetTerm> {
+) -> Vec<crate::protos::simple_op_store::RefTargetTerm> {
     value
-        .as_merge()
         .iter()
         .map(|term| term.as_ref().map(|id| id.to_bytes()))
-        .map(|value| jj_lib::protos::simple_op_store::RefTargetTerm { value })
+        .map(|value| crate::protos::simple_op_store::RefTargetTerm { value })
         .collect()
 }
 
 fn ref_target_from_terms_proto(
-    proto: Vec<jj_lib::protos::simple_op_store::RefTargetTerm>,
+    proto: Vec<crate::protos::simple_op_store::RefTargetTerm>,
 ) -> anyhow::Result<RefTarget> {
     let terms: Vec<_> = proto
         .into_iter()
-        .map(|jj_lib::protos::simple_op_store::RefTargetTerm { value }| value.map(CommitId::new))
+        .map(|crate::protos::simple_op_store::RefTargetTerm { value }| value.map(CommitId::new))
         .collect();
     anyhow::ensure!(
         !terms.len().is_multiple_of(2),
@@ -656,24 +670,24 @@ fn ref_target_from_terms_proto(
         terms.len()
     );
     let small: smallvec::SmallVec<[_; 1]> = terms.into();
-    Ok(RefTarget::from_merge(Merge::from_vec(small)))
+    Ok(Merge::from_vec(small))
 }
 
 fn remote_ref_state_to_proto(state: RemoteRefState) -> i32 {
     let proto_state = match state {
-        RemoteRefState::New => jj_lib::protos::simple_op_store::RemoteRefState::New,
-        RemoteRefState::Tracked => jj_lib::protos::simple_op_store::RemoteRefState::Tracked,
+        RemoteRefState::New => crate::protos::simple_op_store::RemoteRefState::New,
+        RemoteRefState::Tracked => crate::protos::simple_op_store::RemoteRefState::Tracked,
     };
     proto_state as i32
 }
 
 fn remote_ref_state_from_proto(proto_value: i32) -> anyhow::Result<RemoteRefState> {
-    let proto_state: jj_lib::protos::simple_op_store::RemoteRefState = proto_value
+    let proto_state: crate::protos::simple_op_store::RemoteRefState = proto_value
         .try_into()
         .map_err(|prost::UnknownEnumValue(n)| anyhow::anyhow!("invalid remote ref state: {n}"))?;
     Ok(match proto_state {
-        jj_lib::protos::simple_op_store::RemoteRefState::New => RemoteRefState::New,
-        jj_lib::protos::simple_op_store::RemoteRefState::Tracked => RemoteRefState::Tracked,
+        crate::protos::simple_op_store::RemoteRefState::New => RemoteRefState::New,
+        crate::protos::simple_op_store::RemoteRefState::Tracked => RemoteRefState::Tracked,
     })
 }
 
@@ -710,7 +724,7 @@ mod tests {
             std::fs::read(directory.path().join("views").join(view_id.hex())).unwrap();
         assert_eq!(
             view_from_proto(
-                jj_lib::protos::simple_op_store::View::decode(native_view.as_slice()).unwrap()
+                crate::protos::simple_op_store::View::decode(native_view.as_slice()).unwrap()
             )
             .unwrap(),
             view
@@ -729,7 +743,7 @@ mod tests {
         let native_operation =
             std::fs::read(directory.path().join("operations").join(operation_id.hex())).unwrap();
         let decoded = operation_from_proto(
-            jj_lib::protos::simple_op_store::Operation::decode(native_operation.as_slice())
+            crate::protos::simple_op_store::Operation::decode(native_operation.as_slice())
                 .unwrap(),
         )
         .unwrap();
@@ -742,8 +756,80 @@ mod tests {
     }
 
     #[test]
+    fn tree_and_commit_encodings_match_native_simple_backend() {
+        use jj_lib::backend::Backend as _;
+        use jj_lib::repo_path::RepoPath;
+        use jj_lib::simple_backend::SimpleBackend;
+        use pollster::FutureExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let backend = SimpleBackend::init(directory.path());
+
+        let tree = Tree::from_sorted_entries(vec![(
+            RepoPathComponentBuf::new("file.txt".to_owned()).unwrap(),
+            TreeValue::File {
+                id: FileId::new(vec![7; 20]),
+                executable: true,
+                copy_id: CopyId::new(vec![0; 16]),
+            },
+        )]);
+        let tree_id = backend.write_tree(RepoPath::root(), &tree).block_on().unwrap();
+        let native_tree = std::fs::read(directory.path().join("trees").join(tree_id.hex())).unwrap();
+        assert_eq!(tree_to_proto(&tree).encode_to_vec(), native_tree);
+
+        let commit = Commit {
+            parents: vec![
+                CommitId::new(vec![1; 20]),
+                CommitId::new(vec![2; 20]),
+            ],
+            predecessors: vec![CommitId::new(vec![3; 20])],
+            root_tree: Merge::resolved(tree_id.clone()),
+            conflict_labels: Merge::resolved(String::new()),
+            change_id: ChangeId::new(vec![4; 32]),
+            description: "native encoding".to_owned(),
+            author: Signature {
+                name: "Author".to_owned(),
+                email: "author@example.com".to_owned(),
+                timestamp: Timestamp {
+                    timestamp: MillisSinceEpoch(1_700_000_000_000),
+                    tz_offset: 120,
+                },
+            },
+            committer: Signature {
+                name: "Committer".to_owned(),
+                email: "committer@example.com".to_owned(),
+                timestamp: Timestamp {
+                    timestamp: MillisSinceEpoch(1_700_000_001_000),
+                    tz_offset: -60,
+                },
+            },
+            secure_sig: None,
+        };
+        let expected_proto = commit_to_proto(&commit);
+        let (commit_id, _) = backend
+            .write_commit(commit.clone(), None)
+            .block_on()
+            .unwrap();
+        let native_commit = std::fs::read(
+            directory
+                .path()
+                .join("commits")
+                .join(commit_id.hex()),
+        )
+        .unwrap();
+        assert_eq!(expected_proto.encode_to_vec(), native_commit);
+        assert_eq!(
+            commit_from_proto(
+                crate::protos::simple_store::Commit::decode(native_commit.as_slice()).unwrap()
+            ),
+            commit
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
     fn malformed_ref_targets_are_errors_instead_of_panics() {
-        use jj_lib::protos::simple_op_store::{
+        use crate::protos::simple_op_store::{
             ref_target, RefTarget as ProtoRefTarget, View as ProtoView,
         };
         for target in [
@@ -762,10 +848,10 @@ mod tests {
 
     #[test]
     fn canonical_operation_encoding_is_stable() {
-        let proto = jj_lib::protos::simple_op_store::Operation {
+        let proto = crate::protos::simple_op_store::Operation {
             view_id: vec![7; 64],
             parents: vec![vec![3; 64], vec![5; 64]],
-            metadata: Some(jj_lib::protos::simple_op_store::OperationMetadata {
+            metadata: Some(crate::protos::simple_op_store::OperationMetadata {
                 start_time: Some(Default::default()),
                 end_time: Some(Default::default()),
                 description: String::new(),
@@ -787,7 +873,7 @@ mod tests {
 
     #[test]
     fn malformed_operation_ids_are_rejected_at_the_boundary() {
-        let proto = jj_lib::protos::simple_op_store::Operation {
+        let proto = crate::protos::simple_op_store::Operation {
             view_id: vec![0; 64],
             parents: vec![vec![0; 63]],
             ..Default::default()

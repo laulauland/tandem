@@ -189,8 +189,11 @@ fn snapshot_revalidates_an_expired_writer_role_before_publishing() {
     let fx = ServerFixture::start();
     let (root, _) = clone_workspace(&fx, "expired-role", "agent-a");
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut options = jj_tandem_workspace::DaemonOptions::new(&root);
     options.writer_ttl = Duration::ZERO;
     let mut daemon = jj_tandem_workspace::Daemon::open(&settings, &options).unwrap();
@@ -332,8 +335,11 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
     common::assert_ok(&init, "initialize renewal workspace");
     while claims_rx.try_recv().is_ok() {}
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut options = jj_tandem_workspace::DaemonOptions::new(&root);
     options.writer_ttl = Duration::from_secs(1);
     let mut daemon = jj_tandem_workspace::Daemon::open(&settings, &options).unwrap();
@@ -969,8 +975,11 @@ fn normal_snapshot_publishes_one_prepared_graph() {
     let fx = ServerFixture::builder().log_to_file().start();
     let (root, _) = clone_workspace(&fx, "combined-snapshot", "agent-a");
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut daemon = jj_tandem_workspace::Daemon::open(
         &settings,
         &jj_tandem_workspace::DaemonOptions::new(&root),
@@ -1035,8 +1044,11 @@ fn stacked_snapshot_rewrites_preserve_descendant_edits_and_leave_files_owned_by_
     let fx = ServerFixture::builder().log_to_file().start();
     let a = fx.init_workspace("stack-a", Some("agent-a"));
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut daemon_a =
         jj_tandem_workspace::Daemon::open(&settings, &jj_tandem_workspace::DaemonOptions::new(&a))
             .unwrap();
@@ -1140,8 +1152,11 @@ fn a_prepared_snapshot_preserves_an_existing_jj_tree_conflict() {
     assert!(conflict.stdout.windows(5).any(|s| s == b"left\n"));
     assert!(conflict.stdout.windows(6).any(|s| s == b"right\n"));
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut daemon = jj_tandem_workspace::Daemon::open(
         &settings,
         &jj_tandem_workspace::DaemonOptions::new(&root),

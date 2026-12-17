@@ -136,8 +136,11 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
         );
     }
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut options = DaemonOptions::new(&a);
     options.writer_ttl = Duration::from_secs(1);
     let mut daemon = Daemon::open(&settings, &options).unwrap();
@@ -174,7 +177,7 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
         "settle heads without populating daemon tree cache",
     );
     let before = admin.get_heads_state().unwrap();
-    let operation = jj_lib::protos::simple_op_store::Operation::decode(
+    let operation = jj_tandem_jj::protos::simple_op_store::Operation::decode(
         admin
             .get_operation(&before.workspace_heads["b"])
             .unwrap()
@@ -182,7 +185,7 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
     )
     .unwrap();
     let view = jj_tandem_jj::proto_convert::view_from_proto(
-        jj_lib::protos::simple_op_store::View::decode(
+        jj_tandem_jj::protos::simple_op_store::View::decode(
             admin.get_view(&operation.view_id).unwrap().as_slice(),
         )
         .unwrap(),
@@ -190,7 +193,7 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
     .unwrap();
     use jj_lib::object_id::ObjectId as _;
     let b_commit = &view.wc_commit_ids[&jj_lib::ref_name::WorkspaceNameBuf::from("b")];
-    let commit = jj_lib::protos::simple_store::Commit::decode(
+    let commit = jj_tandem_jj::protos::simple_store::Commit::decode(
         admin
             .get_object(jj_tandem_protocol::wire::KIND_COMMIT, b_commit.as_bytes())
             .unwrap()

@@ -15,8 +15,11 @@ fn repeated_snapshots_scan_a_ten_thousand_file_tree_without_losing_the_final_edi
         .unwrap();
     }
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut daemon = jj_tandem_workspace::Daemon::open(
         &settings,
         &jj_tandem_workspace::DaemonOptions::new(&workspace),
@@ -160,8 +163,9 @@ fn concurrent_clones_after_rewrites(seed_name: &str, reattach: bool) {
                 let bytes = format!("first edit in {name}\0\n").into_bytes();
                 std::fs::write(dir.join("payload.bin"), &bytes).unwrap();
                 publish_barrier.wait();
-                let settings = jj_lib::settings::UserSettings::from_config(
+                let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
                     jj_lib::config::StackedConfig::with_defaults(),
+                    None,
                 )
                 .unwrap();
                 let mut daemon = jj_tandem_workspace::Daemon::open(

@@ -1,9 +1,8 @@
 //! Gate for preparing a complete publish with the native local jj engine.
 use jj_lib::backend::{CopyId, TreeValue};
-use jj_lib::merge::Merge;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::ref_name::WorkspaceNameBuf;
+use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::workspace::Workspace;
@@ -35,9 +34,13 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
         .enumerate()
     {
         let local_dir = tempfile::tempdir()?;
-        let (_workspace, repo) =
-            Workspace::init_colocated_git(&settings, local_dir.path(), gix_hash::Kind::Sha1)
-                .block_on()?;
+        let (_workspace, repo) = Workspace::init_colocated_git(
+            &settings,
+            local_dir.path(),
+            WorkspaceName::DEFAULT,
+            gix_hash::Kind::Sha1,
+        )
+        .block_on()?;
         let store = repo.store();
         let root = store.get_commit(store.root_commit_id())?;
         let mut tx = repo.start_transaction();
@@ -58,7 +61,7 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
             let mut tree = MergedTreeBuilder::new(root.tree());
             tree.set_or_remove(
                 path,
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id: file_id,
                     executable: false,
                     copy_id: CopyId::placeholder(),
@@ -82,7 +85,7 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                 data: tree_bytes,
             });
             let builder = match commits.last() {
-                Some(previous) => tx.repo_mut().rewrite_commit(previous),
+                Some(previous) => tx.repo_mut().rewrite_commit(previous).block_on(),
                 None => tx
                     .repo_mut()
                     .new_commit(vec![root.id().clone()], tree.clone()),
@@ -95,8 +98,7 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                 .set_committer(signature.clone())
                 .write()
                 .block_on()?;
-            let data =
-                jj_lib::simple_backend::commit_to_proto(commit.store_commit()).encode_to_vec();
+            let data = proto_convert::commit_to_proto(commit.store_commit()).encode_to_vec();
             objects.push(jj_tandem_protocol::wire::PreparedObject {
                 kind: jj_tandem_protocol::wire::KIND_COMMIT,
                 id: commit.id().to_bytes(),
@@ -121,8 +123,8 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                     jj_lib::backend::CommitId::new(remote_id.clone()).hex(),
                     "e44f9810b723634225bd41ba6142b41b0e4ad430"
                 );
-                let local = jj_lib::protos::simple_store::Commit::decode(data.as_slice())?;
-                let remote = jj_lib::protos::simple_store::Commit::decode(normalized.as_slice())?;
+                let local = jj_tandem_jj::protos::simple_store::Commit::decode(data.as_slice())?;
+                let remote = jj_tandem_jj::protos::simple_store::Commit::decode(normalized.as_slice())?;
                 assert_eq!(remote.predecessors, local.predecessors);
                 let mut expected = local.clone();
                 expected
@@ -139,7 +141,7 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                 // view/operation now identify the server-normalized commit.
                 let at_local_id = server.get_object_sync("commit", commit.id().as_bytes())?;
                 let at_local_id =
-                    jj_lib::protos::simple_store::Commit::decode(at_local_id.as_slice())?;
+                    jj_tandem_jj::protos::simple_store::Commit::decode(at_local_id.as_slice())?;
                 assert_ne!(at_local_id.predecessors, local.predecessors);
                 assert_eq!(
                     server.put_object_sync("commit", &data)?,
@@ -206,9 +208,13 @@ fn locally_prepared_file_tree_commit_view_and_operation_match_server(
     let settings = jj_tandem_test_support::test_settings()?;
     let local_dir = tempfile::tempdir()?;
     let server_dir = tempfile::tempdir()?;
-    let (_workspace, repo) =
-        Workspace::init_colocated_git(&settings, local_dir.path(), gix_hash::Kind::Sha1)
-            .block_on()?;
+    let (_workspace, repo) = Workspace::init_colocated_git(
+        &settings,
+        local_dir.path(),
+        WorkspaceName::DEFAULT,
+        gix_hash::Kind::Sha1,
+    )
+    .block_on()?;
     let server = Repository::new(&settings, server_dir.path().to_owned(), None)?;
     let store = repo.store();
     let parent = store.get_commit(store.root_commit_id())?;
@@ -223,7 +229,7 @@ fn locally_prepared_file_tree_commit_view_and_operation_match_server(
     let mut tree = MergedTreeBuilder::new(parent.tree());
     tree.set_or_remove(
         path,
-        Merge::normal(TreeValue::File {
+        Some(TreeValue::File {
             id: file_id,
             executable: false,
             copy_id: CopyId::placeholder(),
@@ -247,8 +253,7 @@ fn locally_prepared_file_tree_commit_view_and_operation_match_server(
         .set_description("locally prepared edited file")
         .write()
         .block_on()?;
-    let commit_bytes =
-        jj_lib::simple_backend::commit_to_proto(commit.store_commit()).encode_to_vec();
+    let commit_bytes = proto_convert::commit_to_proto(commit.store_commit()).encode_to_vec();
     let (remote_commit, returned) = server.put_object_sync("commit", &commit_bytes)?;
     assert_eq!(remote_commit, commit.id().to_bytes());
     assert_eq!(returned, commit_bytes);

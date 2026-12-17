@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use futures::io::AsyncRead;
 use futures::stream::BoxStream;
 use jj_lib::backend::*;
-use jj_lib::index::Index;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::settings::UserSettings;
@@ -257,7 +256,7 @@ impl Backend for TandemBackend {
                 hash: id.hex(),
                 source: e.into(),
             })?;
-        let proto = jj_lib::protos::simple_store::Tree::decode(&*data)
+        let proto = jj_tandem_jj::protos::simple_store::Tree::decode(&*data)
             .map_err(|e| to_backend_err(e.into()))?;
         Ok(proto_convert::tree_from_proto(proto))
     }
@@ -288,7 +287,7 @@ impl Backend for TandemBackend {
                 hash: id.hex(),
                 source: e.into(),
             })?;
-        let proto = jj_lib::protos::simple_store::Commit::decode(&*data)
+        let proto = jj_tandem_jj::protos::simple_store::Commit::decode(&*data)
             .map_err(|e| to_backend_err(e.into()))?;
         Ok(proto_convert::commit_from_proto(proto))
     }
@@ -308,7 +307,7 @@ impl Backend for TandemBackend {
 
         self.flush_files()?;
 
-        let mut proto = jj_lib::simple_backend::commit_to_proto(&commit);
+        let mut proto = jj_tandem_jj::proto_convert::commit_to_proto(&commit);
         if let Some(sign) = sign_with {
             let data = proto.encode_to_vec();
             let sig = sign(&data).map_err(|e| BackendError::Other(e.into()))?;
@@ -323,7 +322,7 @@ impl Backend for TandemBackend {
             .map_err(to_backend_err)?;
 
         // Decode the normalized data to get the commit as stored
-        let stored_proto = jj_lib::protos::simple_store::Commit::decode(&*normalized_data)
+        let stored_proto = jj_tandem_jj::protos::simple_store::Commit::decode(&*normalized_data)
             .map_err(|e| to_backend_err(e.into()))?;
         let stored_commit = proto_convert::commit_from_proto(stored_proto);
         Ok((CommitId::new(id), stored_commit))
@@ -338,7 +337,7 @@ impl Backend for TandemBackend {
         Ok(Box::pin(futures::stream::empty()))
     }
 
-    fn gc(&self, _index: &dyn Index, _keep_newer: SystemTime) -> BackendResult<()> {
+    async fn gc(&self, _heads: &[CommitId], _keep_newer: SystemTime) -> BackendResult<()> {
         Ok(())
     }
 }

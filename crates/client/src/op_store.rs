@@ -104,7 +104,7 @@ impl OpStore for TandemOpStore {
 
         if let Some((pending_id, data)) = &*self.pending_view.lock().unwrap() {
             if pending_id == id {
-                let proto = jj_lib::protos::simple_op_store::View::decode(data.as_slice())
+                let proto = jj_tandem_jj::protos::simple_op_store::View::decode(data.as_slice())
                     .map_err(|e| to_op_err(e.into()))?;
                 return proto_convert::view_from_proto(proto).map_err(to_op_err);
             }
@@ -118,7 +118,7 @@ impl OpStore for TandemOpStore {
                 source: e.into(),
             })?;
 
-        let proto = jj_lib::protos::simple_op_store::View::decode(&*data)
+        let proto = jj_tandem_jj::protos::simple_op_store::View::decode(&*data)
             .map_err(|e| to_op_err(e.into()))?;
         proto_convert::view_from_proto(proto).map_err(to_op_err)
     }
@@ -162,7 +162,7 @@ impl OpStore for TandemOpStore {
                     source: e.into(),
                 })?;
 
-        let proto = jj_lib::protos::simple_op_store::Operation::decode(&*data)
+        let proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(&*data)
             .map_err(|e| to_op_err(e.into()))?;
         let mut operation = proto_convert::operation_from_proto(proto).map_err(to_op_err)?;
 

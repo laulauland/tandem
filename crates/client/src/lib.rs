@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use jj_lib::repo::StoreFactories;
+use jj_lib::store_factories::StoreFactories;
 
 pub mod backend;
 pub mod cache;

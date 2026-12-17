@@ -121,8 +121,11 @@ fn overlap(rebase: bool, a_first: bool) {
     let host = Host::start(temporary.path());
     let admin = TandemClient::connect_with_cache(&host.addr, &host.token, &[], None).unwrap();
     let settings =
-        jj_lib::settings::UserSettings::from_config(jj_lib::config::StackedConfig::with_defaults())
-            .unwrap();
+        jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
     let mut roots = Vec::new();
     for name in ["a", "b"] {
         let token = admin
@@ -198,12 +201,12 @@ fn overlap(rebase: bool, a_first: bool) {
     use jj_lib::object_id::ObjectId as _;
     let mut diagnosis = String::new();
     for head in &state.heads {
-        let op = jj_lib::protos::simple_op_store::Operation::decode(
+        let op = jj_tandem_jj::protos::simple_op_store::Operation::decode(
             admin.get_operation(head).unwrap().as_slice(),
         )
         .unwrap();
         let view = jj_tandem_jj::proto_convert::view_from_proto(
-            jj_lib::protos::simple_op_store::View::decode(
+            jj_tandem_jj::protos::simple_op_store::View::decode(
                 admin.get_view(&op.view_id).unwrap().as_slice(),
             )
             .unwrap(),
@@ -211,7 +214,7 @@ fn overlap(rebase: bool, a_first: bool) {
         .unwrap();
         diagnosis.push_str(&format!("op={}\n", jj_tandem_protocol::hex::to_hex(head)));
         for (name, id) in &view.wc_commit_ids {
-            let commit = jj_lib::protos::simple_store::Commit::decode(
+            let commit = jj_tandem_jj::protos::simple_store::Commit::decode(
                 admin
                     .get_object(jj_tandem_protocol::wire::KIND_COMMIT, id.as_bytes())
                     .unwrap()
@@ -242,7 +245,7 @@ fn overlap(rebase: bool, a_first: bool) {
         if id == admin.repo_info().root_operation_id || !reachable.insert(id.clone()) {
             continue;
         }
-        let operation = jj_lib::protos::simple_op_store::Operation::decode(
+        let operation = jj_tandem_jj::protos::simple_op_store::Operation::decode(
             admin.get_operation(&id).unwrap().as_slice(),
         )
         .unwrap();
@@ -297,12 +300,12 @@ fn overlap(rebase: bool, a_first: bool) {
     if rebase {
         let operation_id = &state.workspace_heads["b"];
         assert!(reachable.contains(operation_id));
-        let operation = jj_lib::protos::simple_op_store::Operation::decode(
+        let operation = jj_tandem_jj::protos::simple_op_store::Operation::decode(
             admin.get_operation(operation_id).unwrap().as_slice(),
         )
         .unwrap();
         let view = jj_tandem_jj::proto_convert::view_from_proto(
-            jj_lib::protos::simple_op_store::View::decode(
+            jj_tandem_jj::protos::simple_op_store::View::decode(
                 admin.get_view(&operation.view_id).unwrap().as_slice(),
             )
             .unwrap(),
@@ -310,7 +313,7 @@ fn overlap(rebase: bool, a_first: bool) {
         .unwrap();
         use jj_lib::object_id::ObjectId as _;
         let commit_id = &view.wc_commit_ids[&jj_lib::ref_name::WorkspaceNameBuf::from("b")];
-        let commit = jj_lib::protos::simple_store::Commit::decode(
+        let commit = jj_tandem_jj::protos::simple_store::Commit::decode(
             admin
                 .get_object(jj_tandem_protocol::wire::KIND_COMMIT, commit_id.as_bytes())
                 .unwrap()
@@ -338,7 +341,7 @@ fn overlap(rebase: bool, a_first: bool) {
         assert_eq!(read.stdout, b_bytes);
     }
     if let Some(b_ack) = &b_ack {
-        let b_commit = jj_lib::protos::simple_store::Commit::decode(
+        let b_commit = jj_tandem_jj::protos::simple_store::Commit::decode(
             admin
                 .get_object(
                     jj_tandem_protocol::wire::KIND_COMMIT,
@@ -350,12 +353,12 @@ fn overlap(rebase: bool, a_first: bool) {
         .unwrap();
         let mut commits = Vec::new();
         for head in &state.heads {
-            let op = jj_lib::protos::simple_op_store::Operation::decode(
+            let op = jj_tandem_jj::protos::simple_op_store::Operation::decode(
                 admin.get_operation(head).unwrap().as_slice(),
             )
             .unwrap();
             let view = jj_tandem_jj::proto_convert::view_from_proto(
-                jj_lib::protos::simple_op_store::View::decode(
+                jj_tandem_jj::protos::simple_op_store::View::decode(
                     admin.get_view(&op.view_id).unwrap().as_slice(),
                 )
                 .unwrap(),
@@ -370,7 +373,7 @@ fn overlap(rebase: bool, a_first: bool) {
             if id == admin.repo_info().root_commit_id || !seen.insert(id.clone()) {
                 continue;
             }
-            let commit = jj_lib::protos::simple_store::Commit::decode(
+            let commit = jj_tandem_jj::protos::simple_store::Commit::decode(
                 admin
                     .get_object(jj_tandem_protocol::wire::KIND_COMMIT, &id)
                     .unwrap()

@@ -3,3 +3,4 @@
 pub mod ids;
 pub mod placeholder;
 pub mod proto_convert;
+pub mod protos;

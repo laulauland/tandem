@@ -1000,7 +1000,8 @@ mod admission_tests {
             .await
             .unwrap();
         let mut operation =
-            jj_lib::protos::simple_op_store::Operation::decode(operation_bytes).unwrap();
+            jj_tandem_repository::protos::simple_op_store::Operation::decode(operation_bytes)
+                .unwrap();
         operation.parents = vec![from_hex(old).unwrap()];
         operation.metadata.get_or_insert_default().description = description.to_owned();
         let upload = router

@@ -68,7 +68,8 @@ fn validate(request: &PreparedPublish) -> Result<()> {
                 std::str::from_utf8(&object.data)?;
             }
             wire::KIND_TREE => {
-                let tree = jj_lib::protos::simple_store::Tree::decode(object.data.as_slice())?;
+                let tree =
+                    jj_tandem_jj::protos::simple_store::Tree::decode(object.data.as_slice())?;
                 let mut previous = None;
                 for entry in tree.entries {
                     jj_lib::repo_path::RepoPathComponentBuf::new(entry.name.clone())?;
@@ -76,7 +77,7 @@ fn validate(request: &PreparedPublish) -> Result<()> {
                         bail!("unsorted tree");
                     }
                     previous = Some(entry.name);
-                    use jj_lib::protos::simple_store::tree_value::Value;
+                    use jj_tandem_jj::protos::simple_store::tree_value::Value;
                     match entry.value.and_then(|value| value.value) {
                         Some(Value::TreeId(id) | Value::SymlinkId(id)) if id.len() == 20 => {}
                         Some(Value::File(file)) if file.id.len() == 20 => {}
@@ -85,7 +86,8 @@ fn validate(request: &PreparedPublish) -> Result<()> {
                 }
             }
             wire::KIND_COMMIT => {
-                let commit = jj_lib::protos::simple_store::Commit::decode(object.data.as_slice())?;
+                let commit =
+                    jj_tandem_jj::protos::simple_store::Commit::decode(object.data.as_slice())?;
                 if commit.parents.is_empty()
                     || commit.parents.iter().any(|id| id.len() != 20)
                     || commit.predecessors.iter().any(|id| id.len() != 20)

@@ -48,10 +48,13 @@ mod tests {
         use jj_lib::repo_path::RepoPath;
         use jj_lib::settings::UserSettings;
 
-        let settings = UserSettings::from_config(StackedConfig::with_defaults()).unwrap();
+        let settings =
+            UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
+        let git_settings =
+            jj_lib::default_backend_factories::git_backend_settings(&settings).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let backend =
-            GitBackend::init_internal(&settings, dir.path(), gix_hash::Kind::Sha1).unwrap();
+            GitBackend::init_internal(&git_settings, dir.path(), gix_hash::Kind::Sha1).unwrap();
         let payloads = [
             Vec::new(),
             b"hello\n".to_vec(),

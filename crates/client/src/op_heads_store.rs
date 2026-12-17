@@ -184,7 +184,7 @@ impl TandemOpHeadsStore {
 
     fn operation_view_id(&self, op_id: &[u8]) -> Option<Vec<u8>> {
         let data = self.client.get_operation(op_id).ok()?;
-        let proto = jj_lib::protos::simple_op_store::Operation::decode(&*data).ok()?;
+        let proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(&*data).ok()?;
         Some(proto.view_id)
     }
 

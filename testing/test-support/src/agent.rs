@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 use jj_lib::backend::{CommitId, CopyId, FileId, TreeValue};
 use jj_lib::commit::Commit;
-use jj_lib::merge::Merge;
 use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::WorkspaceNameBuf;
@@ -71,18 +70,15 @@ impl Agent {
     /// memory. A fresh loader means a fresh cache, and a read that really goes
     /// to the server.
     fn loader(&self) -> Result<RepoLoader> {
-        RepoLoader::init_from_file_system(
-            &self.settings,
-            &self.repo_dir,
-            &tandem_factories_with_defaults(),
-        )
-        .with_context(|| format!("{}: load the repo", self.name))
+        tandem_factories_with_defaults()
+            .load_repo(&self.settings, &self.repo_dir)
+            .with_context(|| format!("{}: load the repo", self.name))
     }
 
     /// The repo as it is right now, which means as the server says it is.
     pub fn head(&self) -> Result<std::sync::Arc<ReadonlyRepo>> {
         self.loader()?
-            .load_at_head()
+            .load_at_head(None)
             .block_on()
             .with_context(|| format!("{}: load at head", self.name))
     }
@@ -142,7 +138,7 @@ impl Agent {
                 .with_context(|| format!("{}: write {path}", self.name))?;
             builder.set_or_remove(
                 repo_path,
-                Merge::normal(TreeValue::File {
+                Some(TreeValue::File {
                     id,
                     executable: false,
                     copy_id: CopyId::placeholder(),
@@ -218,6 +214,7 @@ impl Agent {
         let rewritten = tx
             .repo_mut()
             .rewrite_commit(&target)
+            .block_on()
             .set_description(description)
             .write()
             .block_on()
@@ -248,7 +245,7 @@ impl Agent {
         // before it would describe a state that no longer exists by the time
         // anything is asserted about it.
         let repo = loader
-            .load_at_head()
+            .load_at_head(None)
             .block_on()
             .with_context(|| format!("{}: load at head", self.name))?;
         let op_heads: BTreeSet<String> = loader

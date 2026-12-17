@@ -375,7 +375,8 @@ fn user_settings() -> Result<jj_lib::settings::UserSettings> {
     let config = config_env
         .resolve_config(&config)
         .context("resolve jj config")?;
-    jj_lib::settings::UserSettings::from_config(config).context("create jj settings")
+    jj_lib::settings::UserSettings::from_config_and_home_dir(config, None)
+        .context("create jj settings")
 }
 
 #[allow(dead_code)]

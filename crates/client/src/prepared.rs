@@ -58,8 +58,9 @@ impl Preparation {
         if self.native.is_none() {
             let directory =
                 tempfile::tempdir().context("create disposable native preparation store")?;
+            let git_settings = jj_lib::default_backend_factories::git_backend_settings(settings)?;
             let backend =
-                GitBackend::init_internal(settings, directory.path(), gix_hash::Kind::Sha1)?;
+                GitBackend::init_internal(&git_settings, directory.path(), gix_hash::Kind::Sha1)?;
             self.native = Some(Native {
                 backend,
                 _directory: directory,
@@ -93,7 +94,7 @@ impl Preparation {
             ),
             wire::KIND_TREE => {
                 let tree = proto_convert::tree_from_proto(
-                    jj_lib::protos::simple_store::Tree::decode(data)?,
+                    jj_tandem_jj::protos::simple_store::Tree::decode(data)?,
                 );
                 (
                     block_on(backend.write_tree(RepoPath::root(), &tree))?.to_bytes(),
@@ -102,7 +103,7 @@ impl Preparation {
             }
             wire::KIND_COMMIT => {
                 let commit = proto_convert::commit_from_proto(
-                    jj_lib::protos::simple_store::Commit::decode(data)?,
+                    jj_tandem_jj::protos::simple_store::Commit::decode(data)?,
                 );
                 ensure!(
                     commit.secure_sig.is_none(),
@@ -111,7 +112,7 @@ impl Preparation {
                 let (id, normalized) = block_on(backend.write_commit(commit, None))?;
                 (
                     id.to_bytes(),
-                    jj_lib::simple_backend::commit_to_proto(&normalized).encode_to_vec(),
+                    proto_convert::commit_to_proto(&normalized).encode_to_vec(),
                 )
             }
             _ => anyhow::bail!("unsupported prepared object kind"),
@@ -166,7 +167,7 @@ impl Graph {
         let operation = self
             .read(NAMESPACE_OPERATION, &id)
             .context("snapshot operation was not prepared")?;
-        let proto = jj_lib::protos::simple_op_store::Operation::decode(operation.as_slice())?;
+        let proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(operation.as_slice())?;
         let view = self
             .read(NAMESPACE_VIEW, &proto.view_id)
             .context("snapshot view was not prepared")?;
