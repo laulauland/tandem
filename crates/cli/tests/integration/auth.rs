@@ -28,6 +28,7 @@ const ADMIN_IP: &str = "100.64.0.2";
 const AGENT_IP: &str = "100.64.0.3";
 const CI_IP: &str = "100.64.0.4";
 const UNKNOWN_IP: &str = "100.64.0.5";
+const SCOPED_HUMAN_IP: &str = "100.64.0.6";
 
 // ─── Mock tailscaled ──────────────────────────────────────────────────────────
 
@@ -100,6 +101,13 @@ fn whois_body(peer_ip: &str) -> String {
                 "Node": {"ComputedName": "ci-runner", "Name": "ci-runner.tailnet.ts.net.", "Tags": ["tag:ci"]}
             }"#
         .to_string(),
+        SCOPED_HUMAN_IP => format!(
+            r#"{{
+                "Node": {{"ComputedName": "laptop", "Name": "laptop.tailnet.ts.net.", "Tags": []}},
+                "UserProfile": {{"LoginName": "scoped@example.com"}},
+                "CapMap": {{"{CAP_KEY}": [{{"role": "workspace", "repos": ["allowed"], "workspace": "laptop"}}]}}
+            }}"#
+        ),
         _ => format!(
             r#"{{
                 "Node": {{"ComputedName": "database-node", "Name": "database-node.tailnet.ts.net.", "Tags": ["tag:database"]}},
@@ -108,6 +116,26 @@ fn whois_body(peer_ip: &str) -> String {
             }}"#
         ),
     }
+}
+
+fn decode_percent_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn serve_whois(mut stream: UnixStream) {
@@ -129,7 +157,18 @@ fn serve_whois(mut stream: UnixStream) {
     let peer_ip = text
         .split_whitespace()
         .find_map(|part| part.strip_prefix("/localapi/v0/whois?addr="))
-        .and_then(|addr| addr.rsplit_once(':').map(|(host, _)| host.to_string()))
+        .map(decode_percent_basic)
+        .map(|addr| {
+            if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+                sock.ip().to_string()
+            } else if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+                ip.to_string()
+            } else {
+                addr.rsplit_once(':')
+                    .map(|(host, _)| host.trim_matches(['[', ']']).to_string())
+                    .unwrap_or(addr)
+            }
+        })
         .unwrap_or_default();
     let body = whois_body(&peer_ip);
     let response = format!(
@@ -1353,4 +1392,286 @@ fn nothing_user_facing_says_lease() {
         .split(|c: char| !c.is_ascii_alphabetic())
         .any(|word| matches!(word, "lease" | "leases" | "leased" | "leasing"));
     assert!(!says_lease, "something user-facing says \"lease\":\n{seen}");
+}
+
+#[test]
+fn loopback_forwarded_for_enforces_capmap_over_tailscale_user_login() {
+    let fx = TailscaleFixture::start();
+    for repo in ["allowed", "denied"] {
+        let out = fx.run(&["repo", "create", "--server", &fx.admin.addr, repo]);
+        common::assert_ok(&out, &format!("create repo {repo}"));
+    }
+
+    let client = reqwest::blocking::Client::new();
+    let get = |path: &str| {
+        client
+            .get(format!("http://{}{}", fx.server.addr, path))
+            .header("X-Forwarded-For", SCOPED_HUMAN_IP)
+            .header("Tailscale-User-Login", "scoped@example.com")
+            .send()
+            .unwrap()
+    };
+
+    let who = get("/api/whoami");
+    assert_eq!(who.status(), 200);
+    let who_json: serde_json::Value = who.json().unwrap();
+    assert_eq!(who_json["role"], "workspace");
+    assert_eq!(who_json["workspace"], "laptop");
+
+    assert_eq!(get("/repos/allowed/api/info").status(), 200);
+    assert_eq!(get("/repos/denied/api/info").status(), 403);
+}
+
+#[test]
+fn live_tailscale_end_to_end_self_hosting_smoke() {
+    if std::env::var_os("TANDEM_TEST_LIVE_TAILSCALE").is_none() {
+        return;
+    }
+
+    let ip_output = std::process::Command::new("tailscale")
+        .args(["ip", "-4"])
+        .output()
+        .expect("run tailscale ip -4");
+    assert!(
+        ip_output.status.success(),
+        "tailscale ip -4 failed: {}",
+        String::from_utf8_lossy(&ip_output.stderr)
+    );
+    let ts_ip = String::from_utf8_lossy(&ip_output.stdout)
+        .lines()
+        .next()
+        .expect("tailscale IPv4")
+        .trim()
+        .to_string();
+
+    let free_port_on = |host: &str| -> u16 {
+        let listener = TcpListener::bind(format!("{host}:0")).expect("bind free port");
+        listener.local_addr().unwrap().port()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = common::isolated_home(tmp.path());
+    let bucket = tmp.path().join("bucket");
+    let cache1 = tmp.path().join("cache-1");
+    let cache2 = tmp.path().join("cache-2");
+    let client_cache = tmp.path().join("client-cache");
+    std::fs::create_dir_all(&bucket).unwrap();
+    std::fs::create_dir_all(&cache1).unwrap();
+    std::fs::create_dir_all(&cache2).unwrap();
+    std::fs::create_dir_all(&client_cache).unwrap();
+
+    let port1 = free_port_on(&ts_ip);
+    let addr1 = format!("{ts_ip}:{port1}");
+    let bucket_text = bucket.to_string_lossy().into_owned();
+    let mut server1 = ServerGuard {
+        child: common::spawn_forge_server(
+            &cache1,
+            &addr1,
+            &["--auth", "tailscale", "--bucket", &bucket_text],
+            &[],
+            &home,
+        ),
+        addr: addr1.clone(),
+    };
+    common::wait_for_forge_server(&addr1, &mut server1.child);
+
+    let who_out = common::run_tandem_in(
+        tmp.path(),
+        &["whoami", "--server", &format!("http://{addr1}"), "--json"],
+        &home,
+    );
+    common::assert_ok(&who_out, "live td whoami");
+    let who = parse_json(&who_out, "live whoami");
+    assert_eq!(who["authMode"], "tailscale");
+    assert!(!who["identity"].as_str().unwrap_or_default().is_empty());
+
+    let source = tmp.path().join("live-src");
+    std::fs::create_dir_all(&source).unwrap();
+    common::assert_ok(
+        &common::run_git_in(&source, &["init", "-q", "-b", "main"]),
+        "git init",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "user.name", "Live Smoke"]),
+        "git config name",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "user.email", "live@example.com"]),
+        "git config email",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "commit.gpgsign", "false"]),
+        "git config gpgsign",
+    );
+    let live_bytes = b"live tailscale bundle bytes\n".to_vec();
+    std::fs::write(source.join("live.txt"), &live_bytes).unwrap();
+    common::assert_ok(&common::run_git_in(&source, &["add", "--all"]), "git add");
+    common::assert_ok(
+        &common::run_git_in(&source, &["commit", "-q", "-m", "initial live commit"]),
+        "git commit",
+    );
+
+    common::assert_ok(
+        &common::run_tandem_in(
+            tmp.path(),
+            &[
+                "repo",
+                "import",
+                "--server",
+                &format!("http://{addr1}"),
+                source.to_str().unwrap(),
+                "live-smoke",
+                "--json",
+            ],
+            &home,
+        ),
+        "live td repo import",
+    );
+
+    let clone_dir = tmp.path().join("live-clone");
+    let env = [("TANDEM_CACHE_DIR", client_cache.to_str().unwrap())];
+    common::assert_ok(
+        &common::run_tandem_in_with_env(
+            tmp.path(),
+            &[
+                "clone",
+                &format!("http://{addr1}/live-smoke"),
+                clone_dir.to_str().unwrap(),
+                "--workspace",
+                "live-agent",
+            ],
+            &env,
+            &home,
+        ),
+        "live td clone",
+    );
+    let updated_bytes = b"updated over real tailscale\n".to_vec();
+    std::fs::write(clone_dir.join("updated.txt"), &updated_bytes).unwrap();
+    common::assert_ok(
+        &common::run_tandem_in_with_env(&clone_dir, &["describe", "-m", "live update"], &env, &home),
+        "live td describe",
+    );
+    common::assert_ok(
+        &common::run_tandem_in_with_env(
+            &clone_dir,
+            &["bookmark", "set", "main", "-r", "@"],
+            &env,
+            &home,
+        ),
+        "live bookmark set main",
+    );
+    common::assert_ok(
+        &common::run_tandem_in(
+            tmp.path(),
+            &[
+                "repo",
+                "compact",
+                "--server",
+                &format!("http://{addr1}"),
+                "live-smoke",
+                "--gc",
+                "--json",
+            ],
+            &home,
+        ),
+        "live td repo compact --gc",
+    );
+    drop(server1);
+
+    let port2 = free_port_on(&ts_ip);
+    let addr2 = format!("{ts_ip}:{port2}");
+    let mut server2 = ServerGuard {
+        child: common::spawn_forge_server(
+            &cache2,
+            &addr2,
+            &["--auth", "tailscale", "--bucket", &bucket_text],
+            &[],
+            &home,
+        ),
+        addr: addr2.clone(),
+    };
+    common::wait_for_forge_server(&addr2, &mut server2.child);
+
+    let export_dir = tmp.path().join("live-export");
+    common::assert_ok(
+        &common::run_tandem_in(
+            tmp.path(),
+            &[
+                "repo",
+                "export",
+                "--server",
+                &format!("http://{addr2}/live-smoke"),
+                export_dir.to_str().unwrap(),
+                "--json",
+            ],
+            &home,
+        ),
+        "live td repo export",
+    );
+    assert_eq!(std::fs::read(export_dir.join("live.txt")).unwrap(), live_bytes);
+    assert_eq!(std::fs::read(export_dir.join("updated.txt")).unwrap(), updated_bytes);
+
+    // Confirm loopback X-Forwarded-For queries real tailscaled and ignores spoofed login header.
+    let loopback_addr = common::free_addr();
+    let loopback_cache = tmp.path().join("cache-loopback");
+    std::fs::create_dir_all(&loopback_cache).unwrap();
+    let mut loopback_server = ServerGuard {
+        child: common::spawn_forge_server(
+            &loopback_cache,
+            &loopback_addr,
+            &["--auth", "tailscale", "--bucket", &bucket_text],
+            &[],
+            &home,
+        ),
+        addr: loopback_addr.clone(),
+    };
+    common::wait_for_forge_server(&loopback_addr, &mut loopback_server.child);
+    let resp = reqwest::blocking::Client::new()
+        .get(format!("http://{loopback_addr}/api/whoami"))
+        .header("X-Forwarded-For", &ts_ip)
+        .header("Tailscale-User-Login", "fake-ignored@example.com")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let forwarded_who: serde_json::Value = resp.json().unwrap();
+    assert_eq!(forwarded_who["authMode"], "tailscale");
+    assert_ne!(forwarded_who["identity"], "fake-ignored@example.com");
+    drop(loopback_server);
+
+    common::assert_ok(
+        &common::run_tandem_in(
+            tmp.path(),
+            &[
+                "repo",
+                "delete",
+                "--server",
+                &format!("http://{addr2}"),
+                "live-smoke",
+                "--purge",
+            ],
+            &home,
+        ),
+        "live td repo delete --purge",
+    );
+    fn remaining_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(remaining_files(&path));
+            } else if path.file_name().and_then(|name| name.to_str()) != Some(".tandem-bucket-lock")
+            {
+                out.push(path);
+            }
+        }
+        out
+    }
+    let remaining = remaining_files(&bucket.join("repos/live-smoke"));
+    assert!(
+        remaining.is_empty(),
+        "live purge left files behind: {remaining:?}"
+    );
 }

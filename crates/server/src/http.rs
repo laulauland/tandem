@@ -110,6 +110,7 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/checks", get(list_checks).post(report_check))
         .route("/api/storage", get(get_storage_stats))
         .route("/api/compact", post(compact_repository))
+        .route("/api/export/git-bundle", get(export_git_bundle))
         .route("/api/openapi.json", get(openapi_json))
         // Every route above, the handshake included. A server that answered
         // one question to an unauthenticated caller would be telling a
@@ -1388,7 +1389,38 @@ async fn openapi_json() -> Json<serde_json::Value> {
     Json(crate::openapi::openapi_document())
 }
 
-// ─── Handlers: storage ────────────────────────────────────────────────────────
+// ─── Handlers: storage and export ─────────────────────────────────────────────
+
+#[derive(serde::Deserialize, Default)]
+struct ExportGitBundleQuery {
+    #[serde(default)]
+    rev: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+async fn export_git_bundle(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<ExportGitBundleQuery>,
+) -> ApiResult<Response> {
+    let bytes = blocking(&server, move |server| {
+        server.export_git_bundle_sync(query.rev.as_deref(), query.branch.as_deref())
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, wire::CONTENT_TYPE_OCTETS),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"repo.bundle\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
 
 async fn get_storage_stats(
     State(server): State<Arc<Server>>,

@@ -61,7 +61,11 @@ empty-cache recovery against that provider before admitting real work.
 In `--auth tailscale` mode (the default), Tandem inspects connecting peers via
 the local `tailscaled` `WhoIs` socket (`/var/run/tailscale/tailscaled.sock`, or
 `tailscale serve` headers on loopback) and evaluates structured Tailscale App
-Capability grants under `tandem.dev/cap/forge`:
+Capability grants under `tandem.dev/cap/forge`. When a loopback request from
+`tailscale serve` includes a non-loopback `X-Forwarded-For` header, Tandem
+always runs `WhoIs` for that client IP (taking precedence over
+`Tailscale-User-Login`) so per-repository `CapMap` grants are enforced.
+`WhoIs` queries omit `:0` for bare IPs and percent-encode IPv6 addresses:
 
 ```jsonc
 {
@@ -117,8 +121,10 @@ These examples use a Linux machine with Rust, Cargo, a native C toolchain,
 `pkg-config`, OpenSSL development headers, `tailscaled`, and systemd.
 
 ```bash
-cargo build --locked --release -p jj-tandem --bin tandem
-sudo install -m 0755 target/release/tandem /usr/local/bin/tandem
+deploy/self-hosted/install-host.sh
+# Or manually:
+cargo build --locked --release -p jj-tandem --bins
+sudo install -m 0755 target/release/tandem target/release/td /usr/local/bin/
 sudo useradd --system --user-group --home-dir /var/cache/tandem \
   --shell /usr/sbin/nologin tandem
 sudo install -d -m 0755 /etc/tandem
@@ -126,16 +132,21 @@ sudo install -m 0600 deploy/self-hosted/host.env.example /etc/tandem/host.env
 sudoedit /etc/tandem/host.env
 ```
 
+`deploy/self-hosted/install-host.sh` installs both `tandem` and `td` to
+`${PREFIX:-/usr/local/bin}`, preserves any existing `/etc/tandem/host.env`, and
+checks `tailscaled.sock` permissions.
+
 In `/etc/tandem/host.env`, supply `TANDEM_BUCKET` and your S3 credentials. Ensure
 the `tandem` service user has read/write permission to `TANDEM_TAILSCALE_SOCKET`
 (by default `/var/run/tailscale/tailscaled.sock`, or configure `tailscale serve`
 to proxy HTTPS to loopback). Optionally tune the host Storage v2 NVMe object
-cache with `TANDEM_NVME_CACHE_MAX_BYTES` (bytes; default 2 GiB); keep the value
-within the space available to the disposable repository cache. The cache only
-accelerates segment reads and can be wiped safely. Storage v2 uses
-zstd-compressed WAL v2 frames, zstd CAS segments, and O(1) checkpoint cold
-recovery; see [operations](operations.md) for storage status, compaction, and
-recovery checks.
+cache with `TANDEM_NVME_CACHE_MAX_BYTES` (bytes; default 2 GiB) and enable
+periodic background compaction/GC with `TANDEM_COMPACT_INTERVAL_SECS` (seconds;
+`0` disables it). Keep the NVMe cache limit within the space available to the
+disposable repository cache. The cache only accelerates segment reads and can be
+wiped safely. Storage v2 uses zstd-compressed WAL v2 frames, zstd CAS segments,
+and O(1) checkpoint cold recovery; see [operations](operations.md) for storage
+status, compaction, and recovery checks.
 
 Install the [service definition](../deploy/self-hosted/tandem.service):
 
@@ -160,8 +171,12 @@ Silicon macOS) joined to your tailnet:
 ```bash
 td whoami --server https://forge.tailnet.ts.net
 td repo create --server https://forge.tailnet.ts.net project
-# Or import an existing local Git repository:
+# Or upload a local Git repository as a bundle (use --server-local if the path lives on the host):
 td repo import --server https://forge.tailnet.ts.net /path/to/repo project
+# Export bookmarks (or --rev <rev> --branch <name>) back to a Git repo or --bundle file:
+td repo export --server https://forge.tailnet.ts.net/project ./exported-git
+# Delete from the catalog only, or pass --purge to remove repos/<name>/ from the bucket:
+td repo delete --server https://forge.tailnet.ts.net project --purge
 td clone https://forge.tailnet.ts.net/project ./project --workspace agent-a
 cd project
 td daemon

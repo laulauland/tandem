@@ -260,6 +260,20 @@ pub async fn authenticate_request(
             };
 
             if addr.ip().is_loopback() {
+                let forwarded = headers
+                    .get("x-forwarded-for")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(',').next())
+                    .and_then(|value| value.trim().parse::<IpAddr>().ok());
+                if let Some(ip) = forwarded.filter(|ip| !ip.is_loopback()) {
+                    return resolve_tailscale_peer(
+                        resolver.as_ref(),
+                        SocketAddr::new(ip, 0),
+                        repo,
+                    )
+                    .await;
+                }
+
                 if let Some(login) = nonempty_header(headers, "tailscale-user-login") {
                     let node_name = nonempty_header(headers, "tailscale-node-name");
                     let grants = wildcard_grant(ForgeRole::Admin, None);
@@ -272,15 +286,7 @@ pub async fn authenticate_request(
                     });
                 }
 
-                let forwarded = headers
-                    .get("x-forwarded-for")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.split(',').next())
-                    .and_then(|value| value.trim().parse::<IpAddr>().ok());
-                let target = forwarded
-                    .map(|ip| SocketAddr::new(ip, 0))
-                    .unwrap_or(addr);
-                resolve_tailscale_peer(resolver.as_ref(), target, repo).await
+                resolve_tailscale_peer(resolver.as_ref(), addr, repo).await
             } else {
                 resolve_tailscale_peer(resolver.as_ref(), addr, repo).await
             }
@@ -690,6 +696,46 @@ mod tests {
             Some(SocketAddr::new("100.64.0.10".parse().unwrap(), 4000)),
             &headers,
             None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn tailscale_loopback_forwarded_for_takes_precedence_over_user_login_for_capmap() {
+        let resolver = Arc::new(RecordingResolver::new(Ok(persona(vec![ForgeGrant {
+            role: ForgeRole::Workspace,
+            repos: vec!["allowed".to_string()],
+            workspace: Some("laptop".to_string()),
+            status_write: false,
+        }]))));
+        let mode = tailscale_mode(resolver.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "100.64.0.7, 10.0.0.1".parse().unwrap(),
+        );
+        headers.insert("tailscale-user-login", "human@example.com".parse().unwrap());
+        let ctx = authenticate_request(
+            &mode,
+            Some(SocketAddr::from(([127, 0, 0, 1], 5000))),
+            &headers,
+            Some("allowed"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx.authority, Authority::Workspace("laptop".to_string()));
+        assert_eq!(
+            resolver.requested(),
+            vec![SocketAddr::new("100.64.0.7".parse().unwrap(), 0)]
+        );
+
+        let (status, _) = authenticate_request(
+            &mode,
+            Some(SocketAddr::from(([127, 0, 0, 1], 5000))),
+            &headers,
+            Some("other"),
         )
         .await
         .unwrap_err();

@@ -63,8 +63,8 @@ for await (const event of adminRepo.events(controller.signal)) {
 }
 ```
 
-`TandemClient` serves the forge control plane (`whoami`, repository catalog, imports, and the OpenAPI document). `client.repo(name)` returns a `RepoClient` for `/repos/<name>`; pass `singleRepo: true` or omit the name to use the root repository API.
+`TandemClient` serves the forge control plane (`whoami`, repository catalog, `importLocalGit`, `importGitBundle`, `deleteRepo(name, { purge })`, and the OpenAPI document). `client.repo(name)` returns a `RepoClient` for `/repos/<name>`; pass `singleRepo: true` or omit the name to use the root repository API.
 
 `TandemApiError` carries the HTTP `status` and any `conflictedPaths` returned by a conflicting `land` operation.
 
-`repo.storageStats()` returns checkpoint and segment statistics, and `repo.compact({ gc: true })` compacts storage with garbage collection.
+`repo.storageStats()` returns checkpoint and segment statistics, `repo.compact({ gc: true })` compacts storage with garbage collection, and `repo.exportGitBundle({ rev, branch })` downloads a portable Git bundle.

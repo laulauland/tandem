@@ -16,8 +16,8 @@ pub mod repo_link;
 mod sessions;
 
 pub use http_client::{
-    forge_create_repo, forge_delete_repo, forge_import_local_git, forge_list_repos, forge_whoami,
-    PrefetchResult, TandemClient,
+    forge_create_repo, forge_delete_repo, forge_delete_repo_with_purge, forge_import_git_bundle,
+    forge_import_local_git, forge_list_repos, forge_whoami, PrefetchResult, TandemClient,
 };
 pub use jj_tandem_protocol::forge::*;
 

@@ -7,8 +7,8 @@
 //!   tandem <jj args>                             → stock jj via CliRunner
 
 use jj_tandem_client::{
-    forge_create_repo, forge_delete_repo, forge_import_local_git, forge_list_repos, forge_whoami,
-    LandRequest, TandemClient,
+    forge_create_repo, forge_delete_repo_with_purge, forge_import_git_bundle,
+    forge_import_local_git, forge_list_repos, forge_whoami, LandRequest, TandemClient,
 };
 use jj_tandem_protocol::forge::{
     CheckRun, CheckStatus, ForgeRole, ReportCheckRequest,
@@ -77,6 +77,9 @@ ENVIRONMENT:
     TANDEM_NVME_CACHE_MAX_BYTES
                             Maximum bytes the server keeps in its local NVMe
                             cache of immutable objects. Defaults to 2 GiB
+    TANDEM_COMPACT_INTERVAL_SECS
+                            Interval in seconds for background compaction and GC
+                            in `td serve` (0 disables background compaction)
 
 SETUP:
     # Start a multi-repository forge authenticated by Tailscale
@@ -85,6 +88,10 @@ SETUP:
     # Check who you are and create a repository
     td whoami --server forge.ts.net
     td repo create --server forge.ts.net monorepo
+
+    # Import a local Git repo over HTTP (or --server-local on the host), export back to Git
+    td repo import --server forge.ts.net ./existing-git project
+    td repo export --server forge.ts.net/project ./exported-git
 
     # Clone a repository into a workspace (add --create to create it on demand)
     td clone forge.ts.net/monorepo ./work --workspace agent-a
@@ -260,6 +267,9 @@ enum Commands {
         /// forge
         #[arg(long)]
         single_repo: bool,
+        /// Interval in seconds for background compaction and GC (0 disables)
+        #[arg(long, env = "TANDEM_COMPACT_INTERVAL_SECS", default_value_t = 0)]
+        compact_interval_secs: u64,
     },
 
     /// Initialize a tandem-backed workspace
@@ -489,6 +499,9 @@ enum RepoCommands {
         server: String,
         /// Repository name
         name: String,
+        /// Also delete all bucket objects under repos/<name>/
+        #[arg(long)]
+        purge: bool,
     },
     /// Import a local Git repository as a named forge repository
     Import {
@@ -502,7 +515,33 @@ enum RepoCommands {
         /// Git branch to import (defaults to the default branch)
         #[arg(long)]
         branch: Option<String>,
+        /// Read the Git repository directly from the server's filesystem instead of uploading a bundle
+        #[arg(long)]
+        server_local: bool,
         /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a forge repository (or a single revision) as a Git repository or bundle
+    Export {
+        /// Server address (host:port or URL) or repository address (<host>/<repo>)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge (omit if included in --server)
+        #[arg(long)]
+        name: Option<String>,
+        /// Destination directory for the Git repository (or output file with --bundle)
+        dest: String,
+        /// Export a specific revision instead of all bookmarks
+        #[arg(long)]
+        rev: Option<String>,
+        /// Branch name to use when --rev is specified (default: main)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Write the raw .bundle file instead of unpacking a Git repository
+        #[arg(long)]
+        bundle: bool,
+        /// Output summary as JSON
         #[arg(long)]
         json: bool,
     },
@@ -653,6 +692,7 @@ pub fn main() -> ExitCode {
             tailscale_socket,
             cap_key,
             single_repo,
+            compact_interval_secs,
         }) => run_serve(
             &listen,
             &repo,
@@ -666,6 +706,7 @@ pub fn main() -> ExitCode {
             &tailscale_socket,
             &cap_key,
             single_repo,
+            compact_interval_secs,
         ),
         Some(Commands::Init {
             server,
@@ -772,14 +813,36 @@ pub fn main() -> ExitCode {
                 description,
                 json,
             } => run_repo_create(&server, &name, description.as_deref(), json),
-            RepoCommands::Delete { server, name } => run_repo_delete(&server, &name),
+            RepoCommands::Delete {
+                server,
+                name,
+                purge,
+            } => run_repo_delete(&server, &name, purge),
             RepoCommands::Import {
                 server,
                 path,
                 name,
                 branch,
+                server_local,
                 json,
-            } => run_repo_import(&server, &path, &name, branch.as_deref(), json),
+            } => run_repo_import(&server, &path, &name, branch.as_deref(), server_local, json),
+            RepoCommands::Export {
+                server,
+                name,
+                dest,
+                rev,
+                branch,
+                bundle,
+                json,
+            } => run_repo_export(
+                &server,
+                name.as_deref(),
+                &dest,
+                rev.as_deref(),
+                branch.as_deref(),
+                bundle,
+                json,
+            ),
             RepoCommands::Status { server, name, json } => {
                 run_repo_status(&server, name.as_deref(), json)
             }
@@ -922,10 +985,14 @@ fn run_repo_create(
     }
 }
 
-fn run_repo_delete(server_addr: &str, name: &str) -> ExitCode {
-    match forge_delete_repo(server_addr, name, None) {
+fn run_repo_delete(server_addr: &str, name: &str, purge: bool) -> ExitCode {
+    match forge_delete_repo_with_purge(server_addr, name, purge, None) {
         Ok(()) => {
-            println!("deleted repository {name}");
+            if purge {
+                println!("deleted and purged repository {name}");
+            } else {
+                println!("deleted repository {name}");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -935,14 +1002,72 @@ fn run_repo_delete(server_addr: &str, name: &str) -> ExitCode {
     }
 }
 
+fn is_local_git_repository(path: &Path) -> bool {
+    path.exists()
+        && (path.join(".git").exists()
+            || (path.join("HEAD").is_file() && path.join("objects").is_dir()))
+}
+
 fn run_repo_import(
     server_addr: &str,
     path: &str,
     name: &str,
     branch: Option<&str>,
+    server_local: bool,
     json: bool,
 ) -> ExitCode {
-    match forge_import_local_git(server_addr, name, path, branch, None) {
+    let result = if server_local {
+        forge_import_local_git(server_addr, name, path, branch, None)
+    } else {
+        let local_path = Path::new(path);
+        if !is_local_git_repository(local_path) {
+            eprintln!(
+                "error: local path {path:?} is not a Git repository; pass --server-local if it lives on the server"
+            );
+            return ExitCode::FAILURE;
+        }
+        let temp = match tempfile::TempDir::new() {
+            Ok(temp) => temp,
+            Err(error) => {
+                eprintln!("error: create temporary directory for Git bundle: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let bundle_path = temp.path().join("import.bundle");
+        let output = match std::process::Command::new("git")
+            .arg("-C")
+            .arg(local_path)
+            .args(["bundle", "create"])
+            .arg(&bundle_path)
+            .arg("--branches")
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("error: failed to run git bundle create on {path:?}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if !output.status.success() {
+            eprintln!(
+                "error: git bundle create failed for {path:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return ExitCode::FAILURE;
+        }
+        let bundle_bytes = match std::fs::read(&bundle_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "error: read temporary Git bundle {}: {error}",
+                    bundle_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        forge_import_git_bundle(server_addr, name, bundle_bytes, branch, None)
+    };
+    match result {
         Ok(imported) => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&imported).unwrap());
@@ -962,6 +1087,191 @@ fn run_repo_import(
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_repo_export(
+    server_addr: &str,
+    name: Option<&str>,
+    dest: &str,
+    rev: Option<&str>,
+    branch: Option<&str>,
+    bundle: bool,
+    json: bool,
+) -> ExitCode {
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bundle_bytes = match client.forge_export_git_bundle(rev, branch) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let dest_path = Path::new(dest);
+    if bundle {
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    eprintln!(
+                        "error: create parent directory {}: {error}",
+                        parent.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if let Err(error) = std::fs::write(dest_path, &bundle_bytes) {
+            eprintln!("error: write Git bundle {}: {error}", dest_path.display());
+            return ExitCode::FAILURE;
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dest": dest,
+                    "bundle": true,
+                    "bytes": bundle_bytes.len(),
+                }))
+                .unwrap()
+            );
+        } else {
+            println!("exported Git bundle to {dest} ({} bytes)", bundle_bytes.len());
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if dest_path.exists() {
+        if !dest_path.is_dir() {
+            eprintln!("error: export destination {dest:?} already exists and is not a directory");
+            return ExitCode::FAILURE;
+        }
+        match std::fs::read_dir(dest_path) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    eprintln!("error: export destination directory {dest:?} is not empty");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(error) => {
+                eprintln!("error: inspect export destination {dest:?}: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Err(error) = std::fs::create_dir_all(dest_path) {
+        eprintln!(
+            "error: create export destination {}: {error}",
+            dest_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let temp = match tempfile::TempDir::new() {
+        Ok(temp) => temp,
+        Err(error) => {
+            eprintln!("error: create temporary directory for Git export: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bundle_path = temp.path().join("export.bundle");
+    if let Err(error) = std::fs::write(&bundle_path, &bundle_bytes) {
+        eprintln!(
+            "error: write temporary Git bundle {}: {error}",
+            bundle_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let run_git = |args: &[&str]| -> Result<String, String> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .output()
+            .map_err(|error| format!("failed to run git {args:?}: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("git {args:?} failed: {stderr}"));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let dest_str = dest_path.to_string_lossy();
+    let bundle_str = bundle_path.to_string_lossy();
+    if let Err(message) = run_git(&["init", "--quiet", &dest_str])
+        .and_then(|_| {
+            run_git(&[
+                "-C",
+                &dest_str,
+                "fetch",
+                "--quiet",
+                "--update-head-ok",
+                &bundle_str,
+                "+refs/heads/*:refs/heads/*",
+            ])
+        })
+    {
+        eprintln!("error: {message}");
+        return ExitCode::FAILURE;
+    }
+    let branches: Vec<String> = match run_git(&[
+        "-C",
+        &dest_str,
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/heads",
+    ]) {
+        Ok(output) => output
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let checked_out = branch
+        .filter(|requested| branches.iter().any(|name| name == requested))
+        .or_else(|| branches.iter().find(|name| name.as_str() == "main").map(String::as_str))
+        .or_else(|| branches.iter().find(|name| name.as_str() == "master").map(String::as_str))
+        .or_else(|| branches.first().map(String::as_str))
+        .map(str::to_string);
+    if let Some(selected) = checked_out.as_deref() {
+        if let Err(message) = run_git(&["-C", &dest_str, "checkout", "--quiet", selected]) {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dest": dest,
+                "bundle": false,
+                "bytes": bundle_bytes.len(),
+                "branches": branches,
+                "checkedOut": checked_out,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("exported Git repository to {dest}");
+        if !branches.is_empty() {
+            println!("branches: {}", branches.join(", "));
+        }
+        if let Some(selected) = checked_out.as_deref() {
+            println!("checked out: {selected}");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn resolve_storage_base_url(server: &str, name: Option<&str>) -> Result<String, String> {
@@ -1101,6 +1411,7 @@ fn run_serve(
     tailscale_socket: &str,
     cap_key: &str,
     single_repo: bool,
+    compact_interval_secs: u64,
 ) -> ExitCode {
     // In daemon mode, stdout/stderr are already redirected to the log file
     // by `run_up` before spawning this process. Nothing extra needed here.
@@ -1131,6 +1442,7 @@ fn run_serve(
         bucket: bucket.map(|s| s.to_string()),
         auth: auth_config,
         single_repo,
+        compact_interval_secs,
     };
 
     if let Err(err) = rt.block_on(server::run_serve(opts)) {
@@ -2368,5 +2680,103 @@ mod tests {
 
         let error = resolve_storage_base_url("", None).expect_err("empty address");
         assert!(error.contains("address"), "{error}");
+    }
+
+    #[test]
+    fn cli_parses_self_hosting_bundle_purge_and_compaction_flags() {
+        let export = Cli::try_parse_from([
+            "td",
+            "repo",
+            "export",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--name",
+            "demo",
+            "--rev",
+            "main",
+            "--branch",
+            "backup",
+            "--bundle",
+            "--json",
+            "./out.bundle",
+        ])
+        .expect("parse repo export");
+        match export.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Export {
+                        server,
+                        name,
+                        dest,
+                        rev,
+                        branch,
+                        bundle,
+                        json,
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(name.as_deref(), Some("demo"));
+                assert_eq!(dest, "./out.bundle");
+                assert_eq!(rev.as_deref(), Some("main"));
+                assert_eq!(branch.as_deref(), Some("backup"));
+                assert!(bundle);
+                assert!(json);
+            }
+            _ => panic!("expected repo export"),
+        }
+
+        let import = Cli::try_parse_from([
+            "td",
+            "repo",
+            "import",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--server-local",
+            "/srv/git/demo",
+            "demo",
+        ])
+        .expect("parse repo import --server-local");
+        match import.command {
+            Some(Commands::Repo {
+                command: RepoCommands::Import { server_local, .. },
+            }) => assert!(server_local),
+            _ => panic!("expected repo import"),
+        }
+
+        let delete = Cli::try_parse_from([
+            "td",
+            "repo",
+            "delete",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--purge",
+            "demo",
+        ])
+        .expect("parse repo delete --purge");
+        match delete.command {
+            Some(Commands::Repo {
+                command: RepoCommands::Delete { purge, .. },
+            }) => assert!(purge),
+            _ => panic!("expected repo delete"),
+        }
+
+        let serve = Cli::try_parse_from([
+            "td",
+            "serve",
+            "--listen",
+            "127.0.0.1:13013",
+            "--repo",
+            "/tmp/repo",
+            "--compact-interval-secs",
+            "120",
+        ])
+        .expect("parse serve --compact-interval-secs");
+        match serve.command {
+            Some(Commands::Serve {
+                compact_interval_secs,
+                ..
+            }) => assert_eq!(compact_interval_secs, 120),
+            _ => panic!("expected serve"),
+        }
     }
 }

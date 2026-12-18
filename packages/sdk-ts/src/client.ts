@@ -318,6 +318,38 @@ class ApiTransport {
     return this.fetchImpl(`${this.baseUrl}/api/events`, init);
   }
 
+  binaryHeaders(contentType?: string): Record<string, string> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (contentType !== undefined) {
+      headers["Content-Type"] = contentType;
+    }
+    if (this.asIdentity !== undefined) {
+      headers["X-Tandem-As"] = this.asIdentity;
+    }
+    return headers;
+  }
+
+  rawFetch(url: string, init: RequestInit): Promise<Response> {
+    return this.fetchImpl(url, init);
+  }
+
+  async exportGitBundle(
+    options: { rev?: string; branch?: string } = {},
+  ): Promise<Uint8Array> {
+    const url = appendQuery(`${this.baseUrl}/api/export/git-bundle`, {
+      rev: options.rev,
+      branch: options.branch,
+    });
+    const response = await this.fetchImpl(url, {
+      method: "GET",
+      headers: this.headers("application/octet-stream"),
+    });
+    if (!response.ok) {
+      await this.fail(response);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  }
+
   async failResponse(response: Response): Promise<never> {
     return this.fail(response);
   }
@@ -365,10 +397,14 @@ export class TandemClient {
     });
   }
 
-  async deleteRepo(name: string): Promise<void> {
+  async deleteRepo(
+    name: string,
+    options: { purge?: boolean } = {},
+  ): Promise<void> {
     await this.transport.requestVoid(
       "DELETE",
       `/api/repos/${encodeURIComponent(name)}`,
+      { query: options.purge ? { purge: true } : undefined },
     );
   }
 
@@ -381,6 +417,28 @@ export class TandemClient {
       `/api/repos/${encodeURIComponent(name)}/import-local`,
       { body: req },
     );
+  }
+
+  async importGitBundle(
+    name: string,
+    bundle: Uint8Array,
+    options: { branch?: string } = {},
+  ): Promise<ImportLocalGitResponse> {
+    const url = appendQuery(
+      `${this.transport.baseUrl}/api/repos/${encodeURIComponent(name)}/import-bundle`,
+      { branch: options.branch },
+    );
+    const body = new Uint8Array(bundle);
+    const headers = this.transport.binaryHeaders("application/octet-stream");
+    const response = await this.transport.rawFetch(url, {
+      method: "POST",
+      headers,
+      body,
+    });
+    if (!response.ok) {
+      await this.transport.failResponse(response);
+    }
+    return (await response.json()) as ImportLocalGitResponse;
   }
 
   openApiSpec(): Promise<Record<string, unknown>> {
@@ -606,6 +664,12 @@ export class RepoClient {
     return this.transport.request<CompactResponse>("POST", "/api/compact", {
       body: { gc: Boolean(req.gc) },
     });
+  }
+
+  exportGitBundle(
+    options: { rev?: string; branch?: string } = {},
+  ): Promise<Uint8Array> {
+    return this.transport.exportGitBundle(options);
   }
 
   events(signal?: AbortSignal): AsyncGenerator<ForgeEvent> {

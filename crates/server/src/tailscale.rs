@@ -77,8 +77,9 @@ impl TailscaleSocketResolver {
                 )
             })?;
 
+        let addr = whois_addr_query_value(peer);
         let request = format!(
-            "GET /localapi/v0/whois?addr={peer} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+            "GET /localapi/v0/whois?addr={addr} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
         );
 
         let response = tokio::time::timeout(WHOIS_TIMEOUT, async {
@@ -223,7 +224,7 @@ struct RawWhoIs {
     #[serde(default, rename = "UserProfile")]
     user_profile: Option<RawUserProfile>,
     #[serde(default, rename = "CapMap")]
-    cap_map: BTreeMap<String, Vec<serde_json::Value>>,
+    cap_map: Option<BTreeMap<String, Vec<serde_json::Value>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -274,7 +275,7 @@ fn parse_whois(raw: RawWhoIs, cap_key: &str) -> TailscalePeer {
     let tags = node.tags.unwrap_or_default();
 
     let mut grants = Vec::new();
-    if let Some(entries) = cap_map.get(cap_key) {
+    if let Some(entries) = cap_map.as_ref().and_then(|map| map.get(cap_key)) {
         for entry in entries {
             match serde_json::from_value::<ForgeGrant>(entry.clone()) {
                 Ok(grant) => grants.push(grant),
@@ -291,6 +292,15 @@ fn parse_whois(raw: RawWhoIs, cap_key: &str) -> TailscalePeer {
         tags,
         grants,
     }
+}
+
+fn whois_addr_query_value(peer: SocketAddr) -> String {
+    let raw = if peer.port() == 0 {
+        peer.ip().to_string()
+    } else {
+        peer.to_string()
+    };
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
 
 fn parse_http_body(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -480,9 +490,9 @@ mod tests {
         }"#;
 
         let mock = mock_tailscale(move |request| {
-            if request.contains("addr=100.64.0.1:0") {
+            if request.contains("addr=100.64.0.1 ") {
                 http_response(admin_body)
-            } else if request.contains("addr=100.64.0.2:0") {
+            } else if request.contains("addr=100.64.0.2 ") {
                 chunked_response(&[
                     r#"{"Node": {"ComputedName": "agent-7", "Name": "agent-7.tailnet."},"#,
                     r#""UserProfile": {"LoginName": "agent@example.com"},"CapMap": {"tandem.dev/cap/forge": [{"role": "workspace", "repos": ["monorepo"], "workspace": "$node"}]}}"#,
@@ -533,7 +543,7 @@ mod tests {
 
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
-        assert!(requests[0].starts_with("GET /localapi/v0/whois?addr=100.64.0.1:0 HTTP/1.1\r\n"));
+        assert!(requests[0].starts_with("GET /localapi/v0/whois?addr=100.64.0.1 HTTP/1.1\r\n"));
         assert!(requests[0].contains("Host: local-tailscaled.sock\r\n"));
     }
 
@@ -565,7 +575,7 @@ mod tests {
             ]}
         }"#;
         let mock = mock_tailscale(move |request| {
-            if request.contains("addr=100.64.0.10:0") {
+            if request.contains("addr=100.64.0.10 ") {
                 http_response(body)
             } else {
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_string()
@@ -590,15 +600,15 @@ mod tests {
     #[tokio::test]
     async fn zero_config_defaults_are_tag_and_login_based_and_fail_closed() {
         let mock = mock_tailscale(move |request| {
-            let body = if request.contains("addr=100.64.1.1:0") {
+            let body = if request.contains("addr=100.64.1.1 ") {
                 r#"{"Node": {"ComputedName": "ci-box", "Tags": ["tag:ci"]}}"#
-            } else if request.contains("addr=100.64.1.2:0") {
+            } else if request.contains("addr=100.64.1.2 ") {
                 r#"{"Node": {"ComputedName": "agent-box", "Tags": ["tag:agent"]}}"#
-            } else if request.contains("addr=100.64.1.3:0") {
+            } else if request.contains("addr=100.64.1.3 ") {
                 r#"{"Node": {"ComputedName": "sandbox-box", "Tags": ["tag:sandbox"]}}"#
-            } else if request.contains("addr=100.64.1.4:0") {
+            } else if request.contains("addr=100.64.1.4 ") {
                 r#"{"Node": {"ComputedName": "laptop"}, "UserProfile": {"LoginName": "human@example.com"}}"#
-            } else if request.contains("addr=100.64.1.5:0") {
+            } else if request.contains("addr=100.64.1.5 ") {
                 r#"{"Node": {"ComputedName": "unknown", "Tags": ["tag:database"]}, "UserProfile": {"LoginName": "human@example.com"}}"#
             } else {
                 r#"{"Node": {"ComputedName": "no-identity"}}"#
@@ -765,5 +775,44 @@ mod tests {
         };
         assert!(!context.can_write_checks());
         assert!(!context.to_whoami().can_write_checks);
+    }
+
+    #[test]
+    fn whois_addr_encodes_bare_ips_and_ipv6_safely() {
+        let ipv4_port: SocketAddr = "100.64.0.5:41234".parse().unwrap();
+        assert_eq!(whois_addr_query_value(ipv4_port), "100.64.0.5%3A41234");
+
+        let ipv4_bare: SocketAddr = "100.64.0.5:0".parse().unwrap();
+        assert_eq!(whois_addr_query_value(ipv4_bare), "100.64.0.5");
+
+        let ipv6_port: SocketAddr = "[fd7a:115c:a1e0::1]:41234".parse().unwrap();
+        assert_eq!(
+            whois_addr_query_value(ipv6_port),
+            "%5Bfd7a%3A115c%3Aa1e0%3A%3A1%5D%3A41234"
+        );
+
+        let ipv6_bare: SocketAddr = "[fd7a:115c:a1e0::1]:0".parse().unwrap();
+        assert_eq!(
+            whois_addr_query_value(ipv6_bare),
+            "fd7a%3A115c%3Aa1e0%3A%3A1"
+        );
+    }
+
+    #[test]
+    fn parse_whois_accepts_null_cap_map_from_real_tailscaled() {
+        let raw: RawWhoIs = serde_json::from_str(
+            r#"{
+                "Node": {"ComputedName": "gondor", "Name": "gondor.example.ts.net."},
+                "UserProfile": {"LoginName": "human@example.com"},
+                "CapMap": null
+            }"#,
+        )
+        .expect("decode null CapMap");
+        let peer = parse_whois(raw, DEFAULT_CAP_KEY);
+        assert_eq!(peer.node_name, "gondor");
+        assert_eq!(peer.login_name.as_deref(), Some("human@example.com"));
+        assert!(peer.grants.is_empty());
+        let (authority, _) = resolve_peer_authority(&peer, Some("project")).unwrap();
+        assert_eq!(authority, Authority::Admin);
     }
 }

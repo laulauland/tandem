@@ -1243,7 +1243,37 @@ impl TandemClient {
         )?;
         response.json().context("decode compact response")
     }
+
+    pub fn forge_export_git_bundle(
+        &self,
+        rev: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let mut query = Vec::new();
+        if let Some(rev) = rev {
+            query.push(("rev", rev.to_string()));
+        }
+        if let Some(branch) = branch {
+            query.push(("branch", branch.to_string()));
+        }
+        let url = self.forge_url(&["api", "export", "git-bundle"], &query)?;
+        let http = build_http_client(Some(BUNDLE_TIMEOUT))?;
+        let mut request = http.get(url);
+        if let Some(identity) = self.as_identity.as_deref() {
+            request = request.header("X-Tandem-As", identity);
+        }
+        let response = Self::check(
+            request
+                .send()
+                .with_context(|| format!("export git bundle from {}", self.server_addr()))?,
+            "export git bundle",
+        )?;
+        let bytes = response.bytes().context("read git bundle response body")?;
+        Ok(bytes.to_vec())
+    }
 }
+
+const BUNDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ─── Forge control plane ──────────────────────────────────────────────────────
 
@@ -1338,16 +1368,45 @@ pub fn forge_create_repo(
 }
 
 pub fn forge_delete_repo(server_addr: &str, name: &str, as_identity: Option<&str>) -> Result<()> {
+    forge_delete_repo_with_purge(server_addr, name, false, as_identity)
+}
+
+pub fn forge_delete_repo_with_purge(
+    server_addr: &str,
+    name: &str,
+    purge: bool,
+    as_identity: Option<&str>,
+) -> Result<()> {
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(Some(REQUEST_TIMEOUT))?;
-    let request = forge_request(
-        &http,
-        reqwest::Method::DELETE,
-        format!("{}/api/repos/{name}", target.base_url()),
-        as_identity,
-    );
+    let mut url = format!("{}/api/repos/{name}", target.base_url());
+    if purge {
+        url.push_str("?purge=true");
+    }
+    let request = forge_request(&http, reqwest::Method::DELETE, url, as_identity);
     forge_check(request, server_addr, "delete repo")?;
     Ok(())
+}
+
+pub fn forge_import_git_bundle(
+    server_addr: &str,
+    name: &str,
+    bundle_bytes: Vec<u8>,
+    branch: Option<&str>,
+    as_identity: Option<&str>,
+) -> Result<ImportLocalGitResponse> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(BUNDLE_TIMEOUT))?;
+    let mut url = reqwest::Url::parse(&format!("{}/api/repos/{name}/import-bundle", target.base_url()))
+        .with_context(|| format!("build import-bundle URL for {server_addr}"))?;
+    if let Some(branch) = branch {
+        url.query_pairs_mut().append_pair("branch", branch);
+    }
+    let request = forge_request(&http, reqwest::Method::POST, url.to_string(), as_identity)
+        .header(reqwest::header::CONTENT_TYPE, wire::CONTENT_TYPE_OCTETS)
+        .body(bundle_bytes);
+    let response = forge_check(request, server_addr, "import git bundle")?;
+    response.json().context("decode import-bundle response")
 }
 
 pub fn forge_import_local_git(
@@ -3028,5 +3087,67 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/repos/monorepo/api/compact");
+    }
+
+    #[test]
+    fn forge_import_export_bundle_and_delete_purge_send_expected_requests() {
+        let imported = ImportLocalGitResponse {
+            repo: RepoSummary {
+                name: "demo".to_string(),
+                description: None,
+                created_at: 1,
+            },
+            imported_bookmarks: vec!["main".to_string()],
+            head_commit_id: Some("abc".to_string()),
+        };
+        let bundle = b"# v2 git bundle\n".to_vec();
+        let server = ForgeServer::start(HashMap::from([
+            (
+                (
+                    "POST".to_string(),
+                    "/api/repos/demo/import-bundle?branch=main".to_string(),
+                ),
+                (201, serde_json::to_vec(&imported).unwrap()),
+            ),
+            (
+                (
+                    "DELETE".to_string(),
+                    "/api/repos/demo?purge=true".to_string(),
+                ),
+                (204, Vec::new()),
+            ),
+            (
+                (
+                    "GET".to_string(),
+                    "/repos/demo/api/export/git-bundle?rev=main&branch=release".to_string(),
+                ),
+                (200, bundle.clone()),
+            ),
+        ]));
+        let base = format!("http://{}", server.addr);
+
+        let result = forge_import_git_bundle(&base, "demo", bundle.clone(), Some("main"), None)
+            .expect("import bundle");
+        assert_eq!(result, imported);
+
+        let client = forge_base_client(&format!("{base}/repos/demo"));
+        let exported = client
+            .forge_export_git_bundle(Some("main"), Some("release"))
+            .expect("export bundle");
+        assert_eq!(exported, bundle);
+
+        forge_delete_repo_with_purge(&base, "demo", true, None).expect("delete purge");
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/repos/demo/import-bundle?branch=main");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].path,
+            "/repos/demo/api/export/git-bundle?rev=main&branch=release"
+        );
+        assert_eq!(requests[2].method, "DELETE");
+        assert_eq!(requests[2].path, "/api/repos/demo?purge=true");
     }
 }

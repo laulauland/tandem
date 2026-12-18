@@ -1433,6 +1433,84 @@ impl Repository {
         })
     }
 
+    pub fn needs_background_compaction(&self) -> Result<bool> {
+        let manifest = match self.bucket.get(MANIFEST_KEY)? {
+            Some(bytes) => Some(StorageManifest::decode(&bytes)?),
+            None => None,
+        };
+        let index = match self.bucket.get(wal::INDEX_KEY)? {
+            Some(bytes) => Some(wal::IndexObject::decode(&bytes).context("decode bucket index")?),
+            None => None,
+        };
+
+        let Some(manifest) = manifest else {
+            return Ok(index.is_some()
+                || !self.bucket.list_prefix("wal/")?.is_empty()
+                || !self.bucket.list_prefix("workspaces/")?.is_empty());
+        };
+
+        if let Some(index) = &index {
+            if manifest.version != index.version || manifest.checkpoint_op_heads != index.op_heads {
+                return Ok(true);
+            }
+        }
+
+        let checkpoint_heads: HashSet<&str> = manifest
+            .checkpoint_op_heads
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for key in self.bucket.list_prefix("wal/")? {
+            if let Some(op_hex) = key.strip_prefix("wal/") {
+                if !checkpoint_heads.contains(op_hex) {
+                    return Ok(true);
+                }
+            }
+        }
+
+        for key in self.bucket.list_prefix("workspaces/")? {
+            let Some(rest) = key.strip_prefix("workspaces/") else {
+                continue;
+            };
+            let Some(stem) = rest.strip_suffix(".json") else {
+                continue;
+            };
+            if stem.is_empty() || stem.contains('/') {
+                continue;
+            }
+            let Some(bytes) = self.bucket.get(&key)? else {
+                continue;
+            };
+            let shard: crate::WorkspaceShard = serde_json::from_slice(&bytes)
+                .with_context(|| format!("decode workspace shard metadata {key}"))?;
+            if !shard.commit_id.is_empty() {
+                if let Ok(id_bytes) = from_hex(&shard.commit_id) {
+                    if !self.catalog.contains(KIND_COMMIT, &id_bytes) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        {
+            let shards = self
+                .workspace_shards
+                .lock()
+                .map_err(|e| anyhow!("workspace shards lock: {e}"))?;
+            for shard in shards.values() {
+                if !shard.commit_id.is_empty() {
+                    if let Ok(id_bytes) = from_hex(&shard.commit_id) {
+                        if !self.catalog.contains(KIND_COMMIT, &id_bytes) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(false)
+    }
+
     pub fn storage_stats_sync(&self) -> Result<StorageStatsResponse> {
         let replay = self.boot_replay();
         let stats = self.nvme.stats();
@@ -2020,5 +2098,70 @@ mod tests {
             .read_file_sync("main", "root.txt")
             .expect("read main root");
         assert_eq!(root_bytes, first_root);
+    }
+
+    #[test]
+    fn needs_background_compaction_tracks_writes_and_shards() {
+        let root = TestTempDir::new("bg-compact");
+        let bucket = root.path().join("bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let spec = bucket.to_string_lossy().into_owned();
+        let settings = UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("settings");
+
+        let repo = Repository::new(&settings, root.path().join("cache"), Some(&spec)).unwrap();
+        repo.durably_initialize().unwrap();
+        assert!(repo.needs_background_compaction().unwrap());
+
+        repo.compact_sync(true).unwrap();
+        assert!(!repo.needs_background_compaction().unwrap());
+
+        let snap = repo
+            .snapshot_workspace_sync(
+                "agent-a",
+                &SnapshotRequest {
+                    expected_version: None,
+                    base_rev: None,
+                    description: Some("dirty shard".to_string()),
+                    changes: vec![FileChange {
+                        path: "note.txt".to_string(),
+                        action: FileChangeAction::Upsert,
+                        content_base64: Some(
+                            base64::Engine::encode(
+                                &base64::engine::general_purpose::STANDARD,
+                                b"hello\n",
+                            ),
+                        ),
+                        file_id: None,
+                        executable: Some(false),
+                        symlink_target: None,
+                    }],
+                    sparse_paths: None,
+                },
+                &crate::PublishAuthority::Admin,
+            )
+            .unwrap();
+        assert!(repo.needs_background_compaction().unwrap());
+
+        repo.compact_sync(true).unwrap();
+        assert!(!repo.needs_background_compaction().unwrap());
+
+        repo.land_sync(
+            jj_tandem_protocol::forge::LandRequest {
+                source: snap.commit_id,
+                target_bookmark: Some("main".to_string()),
+                allow_conflicts: Some(false),
+                message: None,
+            },
+            &crate::PublishAuthority::Admin,
+        )
+        .unwrap();
+        assert!(repo.needs_background_compaction().unwrap());
+
+        repo.compact_sync(true).unwrap();
+        assert!(!repo.needs_background_compaction().unwrap());
     }
 }

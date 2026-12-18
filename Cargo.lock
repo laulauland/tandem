@@ -3031,6 +3031,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "zstd",

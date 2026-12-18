@@ -663,11 +663,30 @@ test(
     expect(compactDenied).toBeInstanceOf(TandemApiError);
     expect((compactDenied as TandemApiError).status).toBe(403);
 
+    const exportedBundle = await adminRepo.exportGitBundle();
+    expect(exportedBundle.length).toBeGreaterThan(0);
+    expect(
+      new TextDecoder().decode(exportedBundle.subarray(0, 16)),
+    ).toBe("# v2 git bundle\n");
+    const clonedImport = await admin.importGitBundle(
+      "monorepo-copy",
+      exportedBundle,
+      { branch: "main" },
+    );
+    expect(clonedImport.repo.name).toBe("monorepo-copy");
+    expect(
+      await admin.repo("monorepo-copy").readFileText("hello.txt", "main"),
+    ).toBe(textA);
+    await admin.deleteRepo("monorepo-copy", { purge: true });
+    expect(
+      (await admin.listRepos()).some((repo) => repo.name === "monorepo-copy"),
+    ).toBe(false);
+
     controller.abort();
     await eventsTask;
     expect(streamError).toBeNull();
 
-    await admin.deleteRepo("monorepo");
+    await admin.deleteRepo("monorepo", { purge: true });
     expect((await admin.listRepos()).some((repo) => repo.name === "monorepo")).toBe(
       false,
     );

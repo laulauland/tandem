@@ -29,6 +29,7 @@ jj-tandem-protocol.workspace = true
 jj-tandem-server.workspace = true
 jj-tandem-workspace.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 
@@ -44,7 +45,6 @@ jj-tandem-wal.workspace = true
 jj-tandem-test-support.workspace = true
 libc.workspace = true
 reqwest.workspace = true
-tempfile.workspace = true
 
 
 [lints]

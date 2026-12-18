@@ -63,8 +63,10 @@ materialization and its supposed backup.
 
 In `--auth tailscale` mode, authentication and authorization are resolved per
 request from the peer's Tailscale `WhoIs` record (or trusted `tailscale serve`
-headers on loopback) and `tandem.dev/cap/forge` App Capability grants. There are
-no workspace bearer tokens or local credential files.
+headers on loopback, preferring `X-Forwarded-For` `WhoIs` lookup over
+`Tailscale-User-Login` when a non-loopback client IP is forwarded) and
+`tandem.dev/cap/forge` App Capability grants. There are no workspace bearer
+tokens or local credential files.
 
 Give each active agent a distinct workspace identity matching its Tailscale
 grant (for example `"workspace": "$node"`). See the
@@ -122,8 +124,20 @@ checkpoint, and compare-and-swap `manifest/v2.json`. Adding `--gc` (or
 the new manifest is durable. Compaction requires admin authority, takes the
 repository publish admission slot, and is safe to run while serving; prefer a
 low-traffic window and verify `checkpointLoaded` and `replayedEntries` on the
-next cold restart. Never delete bucket objects or apply bucket lifecycle rules
-outside this protocol.
+next cold restart. Set `TANDEM_COMPACT_INTERVAL_SECS` (or pass
+`--compact-interval-secs`) to run automatic background compaction with `--gc`
+only for repositories with new publishes, WAL entries, or unpacked workspace
+shards; `0` disables the background loop. Never delete bucket objects or apply
+bucket lifecycle rules outside this protocol.
+
+`td repo import` uploads a Git bundle from the client machine by default; pass
+`--server-local` when importing a Git directory already on the server host.
+`td repo export` downloads a portable Git bundle (`GET /api/export/git-bundle`)
+and unpacks all bookmarks (or `--rev` into `--branch`) into a Git repository, or
+writes the raw bundle with `--bundle`. `td repo delete` removes the repository
+from `_forge/catalog.json` and deletes the host cache while leaving bucket
+objects intact; add `--purge` (`?purge=true`) to also delete all objects under
+`repos/<name>/`.
 
 ## Backups
 

@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -320,6 +320,97 @@ impl ForgeServer {
         Ok((server, summary))
     }
 
+    fn import_bundle_engine(
+        &self,
+        name: &str,
+        bundle_bytes: &[u8],
+        branch: Option<&str>,
+    ) -> Result<(Arc<Server>, ImportLocalGitSummary)> {
+        let settings = crate::user_settings()?;
+        let cache = self.repo_cache_dir(name);
+        let bucket_spec = repository_bucket_spec(&self.bucket_spec, name);
+        let (repository, summary) = Repository::import_git_bundle_with_faults_and_budget(
+            &settings,
+            cache,
+            Some(&bucket_spec),
+            bundle_bytes,
+            branch,
+            self.faults.clone(),
+            self.staging_budget.clone(),
+        )?;
+        let server = Arc::new(Server::from_repository_with_admissions(
+            repository,
+            self.auth_mode.clone(),
+            self.body_admission.clone(),
+            self.control_body_admission.clone(),
+            self.publish_admission.clone(),
+        ));
+        Ok((server, summary))
+    }
+
+    pub async fn compact_due_repos(self: &Arc<Self>) -> usize {
+        let repo_names = match blocking(Arc::clone(self), |server| {
+            Ok(server
+                .read_catalog()?
+                .0
+                .repos
+                .into_iter()
+                .filter(|(_, record)| record.state == RepoState::Ready)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>())
+        })
+        .await
+        {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(%error, "could not read forge catalog for background compaction");
+                return 0;
+            }
+        };
+
+        let mut compacted = 0usize;
+        for name in repo_names {
+            let loaded = blocking(Arc::clone(self), {
+                let name = name.clone();
+                move |server| {
+                    if server.engines.at_capacity() {
+                        server.engines.evict_idle();
+                    }
+                    server
+                        .engines
+                        .load(name.clone(), || server.open_engine(&name, false))
+                }
+            })
+            .await;
+            let engine = match loaded {
+                Ok(engine) => engine,
+                Err(error) => {
+                    tracing::warn!(repository = %name, %error, "could not open repository for background compaction");
+                    continue;
+                }
+            };
+            match engine.compact_if_due().await {
+                Ok(Some(stats)) => {
+                    compacted += 1;
+                    tracing::info!(
+                        repository = %name,
+                        checkpoint_id = %stats.checkpoint_id,
+                        packed_objects = stats.packed_objects,
+                        swept_wal_entries = stats.swept_wal_entries,
+                        "background forge compaction completed"
+                    );
+                }
+                Ok(None) => {
+                    tracing::debug!(repository = %name, "background forge compaction skipped; repository is up to date");
+                }
+                Err(error) => {
+                    tracing::warn!(repository = %name, %error, "background forge compaction failed");
+                }
+            }
+        }
+        compacted
+    }
+
     fn install_engine(&self, name: &str, engine: Arc<Server>) {
         if !self
             .engines
@@ -577,6 +668,7 @@ pub fn router(server: Arc<ForgeServer>) -> Router {
         .route("/api/repos", get(list_repos).post(create_repo))
         .route("/api/repos/{name}", delete(delete_repo))
         .route("/api/repos/{name}/import-local", post(import_local_repo))
+        .route("/api/repos/{name}/import-bundle", post(import_bundle_repo))
         .fallback(forward_repository)
         .layer(axum::extract::DefaultBodyLimit::max(
             wire::MAX_REQUEST_BODY_BYTES,
@@ -872,9 +964,22 @@ async fn create_repo(
         .into_response())
 }
 
+#[derive(Deserialize, Default)]
+struct DeleteRepoQuery {
+    #[serde(default)]
+    purge: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ImportBundleQuery {
+    #[serde(default)]
+    branch: Option<String>,
+}
+
 async fn delete_repo(
     State(server): State<Arc<ForgeServer>>,
     AxumPath(name): AxumPath<String>,
+    Query(query): Query<DeleteRepoQuery>,
     request: Request,
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
@@ -897,10 +1002,25 @@ async fn delete_repo(
     server.remove_engine(name.as_str());
     let server_for_cleanup = Arc::clone(&server);
     let cleanup_name = name.as_str().to_string();
-    let _ = tokio::task::spawn_blocking(move || {
+    let purge = query.purge;
+    let purge_result = tokio::task::spawn_blocking(move || -> Result<()> {
         server_for_cleanup.remove_cache_dir(&cleanup_name);
+        if purge {
+            let prefix = format!("repos/{cleanup_name}/");
+            for key in server_for_cleanup.bucket.list_prefix(&prefix)? {
+                server_for_cleanup
+                    .bucket
+                    .delete(&key)
+                    .with_context(|| format!("purge bucket object {key}"))?;
+            }
+        }
+        Ok(())
     })
-    .await;
+    .await
+    .map_err(|error| ForgeError::internal(format!("cleanup task failed: {error}")))?;
+    if let Err(error) = purge_result {
+        return Err(ForgeError::internal(error));
+    }
     Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
@@ -980,6 +1100,108 @@ async fn import_local_repo(
         Ok(imported) => imported,
         Err(error) => {
             cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            return Err(ForgeError::internal(error));
+        }
+    };
+
+    server.install_engine(name.as_str(), engine);
+    let marked_result = blocking(Arc::clone(&server), {
+        let name = name.as_str().to_string();
+        move |server| server.mark_ready(&name)
+    })
+    .await;
+    match marked_result {
+        Ok(true) => {}
+        Ok(false) => {
+            server.remove_engine(name.as_str());
+            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            return Err(ForgeError::new(
+                axum::http::StatusCode::CONFLICT,
+                format!("repository {name} disappeared from the catalog while importing"),
+            ));
+        }
+        Err(error) => {
+            server.remove_engine(name.as_str());
+            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            return Err(ForgeError::internal(error));
+        }
+    }
+
+    let response = ImportLocalGitResponse {
+        repo: repo_summary(&record),
+        imported_bookmarks: summary.imported_bookmarks,
+        head_commit_id: summary.head_commit_id,
+    };
+    Ok((axum::http::StatusCode::CREATED, Json(response)).into_response())
+}
+
+async fn import_bundle_repo(
+    State(server): State<Arc<ForgeServer>>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<ImportBundleQuery>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let context = authenticate(&server, connect_info, &headers, None).await?;
+    require_admin(&context)?;
+    let name = RepositoryName::parse(&name)
+        .map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    let bundle_bytes = request_body(request).await?;
+    if bundle_bytes.is_empty() {
+        return Err(ForgeError::bad_request("Git bundle payload is empty"));
+    }
+
+    let exists = blocking(Arc::clone(&server), {
+        let name = name.as_str().to_string();
+        move |server| {
+            Ok(server
+                .read_catalog()?
+                .0
+                .repos
+                .contains_key(&name))
+        }
+    })
+    .await
+    .map_err(ForgeError::internal)?;
+    if exists {
+        return Err(ForgeError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} already exists"),
+        ));
+    }
+
+    let record = CatalogRepo {
+        name: name.as_str().to_string(),
+        description: None,
+        created_at: unix_now(),
+        state: RepoState::Provisioning,
+    };
+    let inserted = blocking(Arc::clone(&server), {
+        let record = record.clone();
+        move |server| server.insert_provisioning(record)
+    })
+    .await
+    .map_err(ForgeError::internal)?;
+    if matches!(inserted, CatalogInsert::AlreadyExists) {
+        return Err(ForgeError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} already exists"),
+        ));
+    }
+
+    let import_result = blocking(Arc::clone(&server), {
+        let name = name.as_str().to_string();
+        let branch = query.branch.clone();
+        move |server| server.import_bundle_engine(&name, &bundle_bytes, branch.as_deref())
+    })
+    .await;
+    let (engine, summary) = match import_result {
+        Ok(imported) => imported,
+        Err(error) => {
+            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            if let Some(invalid) = error.downcast_ref::<jj_tandem_repository::InvalidRequest>() {
+                return Err(ForgeError::bad_request(invalid.0.clone()));
+            }
             return Err(ForgeError::internal(error));
         }
     };
@@ -2209,5 +2431,143 @@ mod tests {
         );
         assert_eq!(harness.forge.evict_idle(), 1);
         assert_eq!(harness.forge.evict_idle(), 0);
+    }
+
+    #[tokio::test]
+    async fn forge_import_bundle_export_purge_and_compact_due_repos() {
+        let harness = harness();
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        for args in [
+            vec!["init", "--quiet", "-b", "main"],
+            vec!["config", "user.name", "Forge Bundle Test"],
+            vec!["config", "user.email", "bundle@example.com"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = Command::new("git").arg("-C").arg(&source).args(&args).status().unwrap();
+            assert!(status.success());
+        }
+        std::fs::write(source.join("file.txt"), b"hello bundle\n").unwrap();
+        assert!(Command::new("git").arg("-C").arg(&source).args(["add", "--all"]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&source).args(["commit", "--quiet", "-m", "init"]).status().unwrap().success());
+        let bundle_path = temp.path().join("src.bundle");
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["bundle", "create", bundle_path.to_str().unwrap(), "--branches"])
+            .status()
+            .unwrap()
+            .success());
+        let bundle_bytes = std::fs::read(&bundle_path).unwrap();
+
+        let call_bytes = |method: Method, uri: &str, body: Body, as_id: Option<&str>| {
+            let router = harness.router.clone();
+            let as_id = as_id.map(str::to_string);
+            let uri = uri.to_string();
+            async move {
+                let mut builder = HttpRequest::builder().method(method).uri(uri);
+                if let Some(id) = as_id {
+                    builder = builder.header("X-Tandem-As", id);
+                }
+                let response = router.oneshot(builder.body(body).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, bytes)
+            }
+        };
+
+        // Readonly and workspace identities are refused.
+        for as_id in ["readonly", "workspace:agent-a"] {
+            let (status, _) = call_bytes(
+                Method::POST,
+                "/api/repos/bundle-app/import-bundle",
+                Body::from(bundle_bytes.clone()),
+                Some(as_id),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Corrupt bundle returns 400 and cleans up catalog entry.
+        let (status, _) = call_bytes(
+            Method::POST,
+            "/api/repos/bundle-app/import-bundle",
+            Body::from(&b"corrupt"[..]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            !harness.forge.read_catalog().unwrap().0.repos.contains_key("bundle-app")
+        );
+
+        // Admin import succeeds, duplicate returns 409.
+        let (status, body) = call_bytes(
+            Method::POST,
+            "/api/repos/bundle-app/import-bundle?branch=main",
+            Body::from(bundle_bytes.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        let (status, _) = call_bytes(
+            Method::POST,
+            "/api/repos/bundle-app/import-bundle",
+            Body::from(bundle_bytes),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Readonly export works.
+        let (status, exported) = call_bytes(
+            Method::GET,
+            "/repos/bundle-app/api/export/git-bundle?rev=main&branch=exported",
+            Body::empty(),
+            Some("readonly"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(exported.starts_with(b"# v2 git bundle"));
+
+        // Background compaction compacts dirty repo once, then idles cleanly.
+        assert_eq!(harness.forge.compact_due_repos().await, 1);
+        assert_eq!(harness.forge.compact_due_repos().await, 0);
+
+        // Soft delete keeps bucket objects; purge deletes every prefix object.
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "soft-repo"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(
+            !harness.forge.bucket.list_prefix("repos/soft-repo/").unwrap().is_empty()
+        );
+        let (status, _) =
+            call_bytes(Method::DELETE, "/api/repos/soft-repo", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            !harness.forge.bucket.list_prefix("repos/soft-repo/").unwrap().is_empty()
+        );
+
+        assert!(
+            !harness.forge.bucket.list_prefix("repos/bundle-app/").unwrap().is_empty()
+        );
+        let (status, _) = call_bytes(
+            Method::DELETE,
+            "/api/repos/bundle-app?purge=true",
+            Body::empty(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            harness.forge.bucket.list_prefix("repos/bundle-app/").unwrap().is_empty()
+        );
     }
 }

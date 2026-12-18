@@ -20,6 +20,7 @@ mod bucket;
 mod checks;
 mod faults;
 mod forge_api;
+mod git_bundle;
 mod repair;
 mod scope;
 pub mod storage_v2;

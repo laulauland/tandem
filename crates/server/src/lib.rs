@@ -454,6 +454,34 @@ impl Server {
     ) -> Result<jj_tandem_protocol::forge::CompactResponse> {
         self.repository.compact_sync(gc)
     }
+
+    pub fn export_git_bundle_sync(
+        &self,
+        rev: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        self.repository.export_git_bundle_sync(rev, branch)
+    }
+
+    pub fn needs_background_compaction(&self) -> Result<bool> {
+        self.repository.needs_background_compaction()
+    }
+
+    pub async fn compact_if_due(
+        self: &Arc<Self>,
+    ) -> Result<Option<jj_tandem_protocol::forge::CompactResponse>> {
+        let permit = self.acquire_publish().await?;
+        let server = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if !server.needs_background_compaction()? {
+                return Ok(None);
+            }
+            server.compact_sync(true).map(Some)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("background compaction task failed: {error}"))?
+    }
 }
 
 // Compatibility test hooks belong to the host, not the repository authority.
@@ -511,6 +539,7 @@ pub struct ServeOptions {
     pub bucket: Option<String>,
     pub auth: AuthConfig,
     pub single_repo: bool,
+    pub compact_interval_secs: u64,
 }
 
 pub async fn run_serve(opts: ServeOptions) -> Result<()> {
@@ -532,14 +561,14 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
 
     let cache_root = PathBuf::from(&opts.repo_path);
     let auth_mode = opts.auth.into_mode();
-    let (router, bucket_status) = if opts.single_repo {
+    let (router, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
         let server = Arc::new(Server::new(
             cache_root,
             opts.bucket.as_deref(),
             auth_mode,
         )?);
         let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
-        (http::router(server), bucket_status)
+        (http::router(Arc::clone(&server)), bucket_status, Some(server), None)
     } else {
         let bucket_spec = opts.bucket.clone().unwrap_or_else(|| {
             cache_root
@@ -561,7 +590,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             replayed_entries: 0,
             replay_ms: 0,
         };
-        (forge::router(forge), bucket_status)
+        (forge::router(Arc::clone(&forge)), bucket_status, None, Some(forge))
     };
 
     let listener = tokio::net::TcpListener::bind(&opts.listen_addr)
@@ -609,6 +638,50 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             }
         }
     });
+    let (compact_stop_tx, mut compact_stop_rx) = tokio::sync::watch::channel(false);
+    let compact_task = if opts.compact_interval_secs > 0 {
+        let interval_secs = opts.compact_interval_secs;
+        tracing::info!(interval_secs, "starting background compaction loop");
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if let Some(forge) = &forge_compactor {
+                            let compacted = forge.compact_due_repos().await;
+                            tracing::debug!(compacted, "background forge compaction tick complete");
+                        } else if let Some(server) = &single_compactor {
+                            match server.compact_if_due().await {
+                                Ok(Some(stats)) => {
+                                    tracing::info!(
+                                        checkpoint_id = %stats.checkpoint_id,
+                                        packed_objects = stats.packed_objects,
+                                        swept_wal_entries = stats.swept_wal_entries,
+                                        "background compaction completed"
+                                    );
+                                }
+                                Ok(None) => {
+                                    tracing::debug!("background compaction skipped; repository is up to date");
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "background compaction failed");
+                                }
+                            }
+                        }
+                    }
+                    changed = compact_stop_rx.changed() => {
+                        if changed.is_err() || *compact_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
     let serve = tokio::spawn(std::future::IntoFuture::into_future(
         axum::serve(
@@ -623,7 +696,15 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         _ = signal_rx.recv() => tracing::info!("signal received, draining connections"),
         _ = shutdown_rx.recv() => tracing::info!("shutdown requested via control socket, draining connections"),
     }
+    let _ = compact_stop_tx.send(true);
     let _ = drain_tx.send(());
+    if let Some(task) = compact_task {
+        match tokio::time::timeout(Duration::from_secs(5), task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "background compaction task failed"),
+            Err(_) => tracing::warn!("background compaction shutdown timeout reached"),
+        }
+    }
     match tokio::time::timeout(Duration::from_secs(5), serve).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(error))) => tracing::error!(%error, "http server error"),

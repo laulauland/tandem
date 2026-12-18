@@ -156,6 +156,15 @@ const OPENAPI_JSON: &str = r##"{
                 "delete": {
                     "operationId": "deleteRepo",
                     "summary": "Delete a repository",
+                    "parameters": [
+                        {
+                            "name": "purge",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "boolean", "default": false},
+                            "description": "When true, delete all bucket objects under repos/{name}/."
+                        }
+                    ],
                     "responses": {
                         "204": {"description": "Repository deleted"},
                         "400": {
@@ -232,6 +241,114 @@ const OPENAPI_JSON: &str = r##"{
                         },
                         "409": {
                             "description": "Repository already exists",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/repos/{name}/import-bundle": {
+                "parameters": [
+                    {
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    },
+                    {
+                        "name": "branch",
+                        "in": "query",
+                        "required": false,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "importBundleRepo",
+                    "summary": "Import an uploaded Git bundle as a new repository",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Repository imported",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ImportLocalGitResponse"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid bundle or repository name",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Repository already exists",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/export/git-bundle": {
+                "get": {
+                    "operationId": "exportGitBundle",
+                    "summary": "Export repository bookmarks or a revision as a Git bundle",
+                    "parameters": [
+                        {
+                            "name": "rev",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "branch",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Git bundle bytes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid revision or branch name",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "404": {
+                            "description": "Revision not found",
                             "content": {
                                 "application/json": {
                                     "schema": {"$ref": "#/components/schemas/ErrorBody"}
