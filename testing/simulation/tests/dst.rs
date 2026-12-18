@@ -376,6 +376,396 @@ fn crash_windows() {
     });
 }
 
+struct TestRoot {
+    path: std::path::PathBuf,
+}
+
+impl TestRoot {
+    fn new(label: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "tandem-simulation-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("create simulation temp directory");
+        Self { path }
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Storage v2 compaction and mark-before-sweep GC must keep every reachable byte
+/// — historical commits, bookmarks, and both sharded workspaces — readable
+/// through a cold boot with a bounded 64 KiB NVMe cache. A post-GC commit proves
+/// writes still append a WAL delta on top of the checkpoint.
+#[test]
+fn storage_v2_compaction_gc_and_cold_recovery_preserve_all_reachable_bytes() -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
+
+    use jj_tandem_protocol::forge::{
+        FileChange, FileChangeAction, NewCommitRequest, SnapshotRequest,
+    };
+    use jj_tandem_repository::{PublishAuthority, Repository};
+
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let combined = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((combined >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((combined >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((combined >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(combined & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn upsert(path: &str, bytes: &[u8]) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            action: FileChangeAction::Upsert,
+            content_base64: Some(b64_encode(bytes)),
+            file_id: None,
+            executable: Some(false),
+            symlink_target: None,
+        }
+    }
+
+    fn snapshot_request(
+        expected_version: Option<u64>,
+        description: Option<&str>,
+        changes: Vec<FileChange>,
+    ) -> SnapshotRequest {
+        SnapshotRequest {
+            expected_version,
+            base_rev: None,
+            description: description.map(str::to_string),
+            sparse_paths: None,
+            changes,
+        }
+    }
+
+    fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push((state >> 24) as u8);
+        }
+        out
+    }
+
+    const CACHE_LIMIT: u64 = 64 * 1024;
+
+    let settings = support::test_settings()?;
+    let root = TestRoot::new("storage-v2-gc-cold");
+    let bucket = root.path.join("bucket");
+    std::fs::create_dir_all(&bucket)?;
+    let bucket_spec = bucket.to_string_lossy().into_owned();
+    let cache_dir = root.path.join("cache");
+
+    let repo = Repository::new_with_cache_limit(
+        &settings,
+        cache_dir.clone(),
+        Some(&bucket_spec),
+        CACHE_LIMIT,
+    )?;
+    let admin = PublishAuthority::Admin;
+    let mut expected_commits: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+
+    // Agent s1: three commits with nested paths and more than 100 KiB of data
+    // across the history, including explicit supersessions of a text file.
+    let s1_root = b"agent-s1 root\n".to_vec();
+    let s1_note_1 = b"needle one\noriginal line\n".to_vec();
+    let s1_note_2 = b"needle two\nupdated line\n".to_vec();
+    let s1_note_3 = b"needle three\nfinal line\n".to_vec();
+    let s1_a = pseudo_random(32 * 1024, 11);
+    let s1_b = pseudo_random(32 * 1024, 12);
+    let s1_c = pseudo_random(32 * 1024, 13);
+    let s1_tail = pseudo_random(17 * 1024, 14);
+
+    let s1_c1 = repo.snapshot_workspace_sync(
+        "agent-s1",
+        &snapshot_request(
+            Some(0),
+            Some("s1 first"),
+            vec![
+                upsert("root.txt", &s1_root),
+                upsert("dir/a.bin", &s1_a),
+                upsert("dir/nested/b.bin", &s1_b),
+                upsert("src/note.txt", &s1_note_1),
+            ],
+        ),
+        &admin,
+    )?;
+    let s1_files_1 = BTreeMap::from([
+        ("root.txt".to_string(), s1_root),
+        ("dir/a.bin".to_string(), s1_a),
+        ("dir/nested/b.bin".to_string(), s1_b),
+        ("src/note.txt".to_string(), s1_note_1),
+    ]);
+    expected_commits.insert(s1_c1.commit_id.clone(), s1_files_1.clone());
+
+    repo.new_workspace_commit_sync(
+        "agent-s1",
+        &NewCommitRequest {
+            expected_version: Some(1),
+            parents: None,
+            description: Some("s1 second base".to_string()),
+        },
+        &admin,
+    )?;
+    let s1_c2 = repo.snapshot_workspace_sync(
+        "agent-s1",
+        &snapshot_request(
+            Some(2),
+            None,
+            vec![
+                upsert("dir/nested/c.dat", &s1_c),
+                upsert("src/note.txt", &s1_note_2),
+            ],
+        ),
+        &admin,
+    )?;
+    let mut s1_files_2 = s1_files_1.clone();
+    s1_files_2.insert("dir/nested/c.dat".to_string(), s1_c);
+    s1_files_2.insert("src/note.txt".to_string(), s1_note_2);
+    expected_commits.insert(s1_c2.commit_id.clone(), s1_files_2.clone());
+
+    repo.new_workspace_commit_sync(
+        "agent-s1",
+        &NewCommitRequest {
+            expected_version: Some(3),
+            parents: None,
+            description: Some("s1 third base".to_string()),
+        },
+        &admin,
+    )?;
+    let s1_c3 = repo.snapshot_workspace_sync(
+        "agent-s1",
+        &snapshot_request(
+            Some(4),
+            None,
+            vec![
+                upsert("dir/deeper/tail.bin", &s1_tail),
+                upsert("src/note.txt", &s1_note_3),
+            ],
+        ),
+        &admin,
+    )?;
+    let mut s1_files_3 = s1_files_2.clone();
+    s1_files_3.insert("dir/deeper/tail.bin".to_string(), s1_tail);
+    s1_files_3.insert("src/note.txt".to_string(), s1_note_3);
+    expected_commits.insert(s1_c3.commit_id.clone(), s1_files_3.clone());
+
+    // Agent s2: a second sharded workspace with its own history and nested files.
+    let s2_doc_1 = b"agent-s2 document one\n".to_vec();
+    let s2_doc_2 = b"agent-s2 document two\n".to_vec();
+    let s2_blob = pseudo_random(40 * 1024, 21);
+    let s2_extra = pseudo_random(16 * 1024, 22);
+
+    let s2_c1 = repo.snapshot_workspace_sync(
+        "agent-s2",
+        &snapshot_request(
+            Some(0),
+            Some("s2 first"),
+            vec![
+                upsert("docs/s2.txt", &s2_doc_1),
+                upsert("data/s2_blob.bin", &s2_blob),
+            ],
+        ),
+        &admin,
+    )?;
+    let s2_files_1 = BTreeMap::from([
+        ("docs/s2.txt".to_string(), s2_doc_1),
+        ("data/s2_blob.bin".to_string(), s2_blob),
+    ]);
+    expected_commits.insert(s2_c1.commit_id.clone(), s2_files_1.clone());
+
+    repo.new_workspace_commit_sync(
+        "agent-s2",
+        &NewCommitRequest {
+            expected_version: Some(1),
+            parents: None,
+            description: Some("s2 second base".to_string()),
+        },
+        &admin,
+    )?;
+    let s2_c2 = repo.snapshot_workspace_sync(
+        "agent-s2",
+        &snapshot_request(
+            Some(2),
+            None,
+            vec![
+                upsert("data/s2_extra.bin", &s2_extra),
+                upsert("docs/s2.txt", &s2_doc_2),
+            ],
+        ),
+        &admin,
+    )?;
+    let mut s2_files_2 = s2_files_1.clone();
+    s2_files_2.insert("data/s2_extra.bin".to_string(), s2_extra);
+    s2_files_2.insert("docs/s2.txt".to_string(), s2_doc_2);
+    expected_commits.insert(s2_c2.commit_id.clone(), s2_files_2.clone());
+
+    repo.set_bookmark_sync("main", "workspace:agent-s1", &admin)?;
+    repo.set_bookmark_sync("s2-topic", "workspace:agent-s2", &admin)?;
+    assert_eq!(
+        repo.get_workspace_sync("agent-s1")?.commit_id,
+        s1_c3.commit_id
+    );
+    assert_eq!(
+        repo.get_workspace_sync("agent-s2")?.commit_id,
+        s2_c2.commit_id
+    );
+
+    let compact_resp = repo.compact_sync(true)?;
+    assert!(
+        compact_resp.live_segments >= 1,
+        "compaction must publish at least one live segment: {compact_resp:?}"
+    );
+    assert!(
+        compact_resp.swept_wal_entries > 0,
+        "mark-before-sweep GC must sweep superseded WAL entries: {compact_resp:?}"
+    );
+
+    // A post-GC commit and global bookmark operation must still work and append
+    // a new WAL delta above the checkpoint.
+    let post_gc_bytes = b"post gc durable bytes \x00\xff\n".to_vec();
+    repo.new_workspace_commit_sync(
+        "agent-s1",
+        &NewCommitRequest {
+            expected_version: Some(5),
+            parents: None,
+            description: Some("post-gc base".to_string()),
+        },
+        &admin,
+    )?;
+    let post_gc = repo.snapshot_workspace_sync(
+        "agent-s1",
+        &snapshot_request(Some(6), None, vec![upsert("post_gc.bin", &post_gc_bytes)]),
+        &admin,
+    )?;
+    let mut post_files = s1_files_3.clone();
+    post_files.insert("post_gc.bin".to_string(), post_gc_bytes);
+    expected_commits.insert(post_gc.commit_id.clone(), post_files.clone());
+    repo.set_bookmark_sync("post-gc", "workspace:agent-s1", &admin)?;
+
+    drop(repo);
+    std::fs::remove_dir_all(&cache_dir)?;
+    assert!(
+        !cache_dir.exists(),
+        "local repo cache directory must be gone"
+    );
+
+    let cold =
+        Repository::new_with_cache_limit(&settings, cache_dir, Some(&bucket_spec), CACHE_LIMIT)?;
+    let stats = cold.storage_stats_sync()?;
+    assert!(
+        stats.checkpoint_loaded,
+        "cold boot must load the compacted checkpoint: {stats:?}"
+    );
+    assert_eq!(
+        stats.checkpoint_id.as_deref(),
+        Some(compact_resp.checkpoint_id.as_str())
+    );
+    assert_eq!(stats.nvme_cache_max_bytes, CACHE_LIMIT);
+    assert_eq!(
+        stats.replayed_entries, 1,
+        "only the post-GC bookmark WAL entry may replay on top of the checkpoint: {stats:?}"
+    );
+
+    for (commit_id, files) in &expected_commits {
+        for (path, expected) in files {
+            let (actual_commit, _, _, actual_bytes) = cold.read_file_sync(commit_id, path)?;
+            assert_eq!(
+                &actual_commit, commit_id,
+                "commit {commit_id} path {path} resolved to {actual_commit}"
+            );
+            assert_eq!(
+                &actual_bytes, expected,
+                "cold read of commit {commit_id} path {path} did not match exact bytes"
+            );
+        }
+    }
+
+    let head_expectations: [(&str, &str, &BTreeMap<String, Vec<u8>>); 3] = [
+        ("main", s1_c3.commit_id.as_str(), &s1_files_3),
+        ("s2-topic", s2_c2.commit_id.as_str(), &s2_files_2),
+        ("post-gc", post_gc.commit_id.as_str(), &post_files),
+    ];
+    for (rev, expected_commit, files) in head_expectations {
+        for (path, expected) in files {
+            let (actual_commit, _, _, actual_bytes) = cold.read_file_sync(rev, path)?;
+            assert_eq!(
+                actual_commit, expected_commit,
+                "head {rev} path {path} resolved to {actual_commit}"
+            );
+            assert_eq!(
+                &actual_bytes, expected,
+                "head {rev} path {path} did not match exact bytes"
+            );
+        }
+    }
+
+    let ws_s1 = cold.get_workspace_sync("agent-s1")?;
+    assert_eq!(ws_s1.commit_id, post_gc.commit_id);
+    assert!(ws_s1.sharded, "agent-s1 must remain a sharded workspace");
+    let ws_s2 = cold.get_workspace_sync("agent-s2")?;
+    assert_eq!(ws_s2.commit_id, s2_c2.commit_id);
+    assert!(ws_s2.sharded, "agent-s2 must remain a sharded workspace");
+
+    let workspace_expectations: [(&str, &str, &BTreeMap<String, Vec<u8>>); 2] = [
+        ("agent-s1", post_gc.commit_id.as_str(), &post_files),
+        ("agent-s2", s2_c2.commit_id.as_str(), &s2_files_2),
+    ];
+    for (workspace, expected_commit, files) in workspace_expectations {
+        let rev = format!("workspace:{workspace}");
+        for (path, expected) in files {
+            let (actual_commit, _, _, actual_bytes) = cold.read_file_sync(&rev, path)?;
+            assert_eq!(
+                actual_commit, expected_commit,
+                "workspace {workspace} path {path} resolved to {actual_commit}"
+            );
+            assert_eq!(
+                &actual_bytes, expected,
+                "workspace {workspace} path {path} did not match exact bytes"
+            );
+        }
+    }
+
+    let final_stats = cold.storage_stats_sync()?;
+    assert!(
+        final_stats.nvme_cache_used_bytes <= CACHE_LIMIT,
+        "NVMe cache used {} bytes exceeds cap {CACHE_LIMIT}: {final_stats:?}",
+        final_stats.nvme_cache_used_bytes
+    );
+    assert!(
+        final_stats.nvme_cache_evictions > 0,
+        "reading all historical bytes through a 64 KiB cache must evict: {final_stats:?}"
+    );
+    Ok(())
+}
+
 /// An object that lands between two attempts of a retried publish, every run.
 ///
 /// The generator reaches this by chance, and "by chance" is not a coverage

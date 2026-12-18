@@ -30,11 +30,18 @@ need more than one seam only when each adds a distinct kind of evidence.
 
 ## Reliability coverage
 
-The property suite owns WAL and wire round-trips, corruption rejection, and
-allocation safety. The DST owns the invariant oracle: client convergence,
-non-divergent change IDs, real stored heads, equality between the API view and
-jj head authority, index-to-WAL reachability, local state never claiming to be
-ahead of durable state, and byte-identical reads from every actor.
+The property suite owns WAL v1/v2 and wire round-trips, corruption rejection,
+and allocation safety; segment codec property tests in
+`testing/simulation/tests/properties/segments.rs` plus unit tests in
+`crates/storage/src/segments.rs` cover zstd CAS round-trips, sorting,
+compression bounds, bit-flip rejection, and corrupt/truncated rejection. The DST
+owns the invariant oracle: client convergence, non-divergent change IDs, real
+stored heads, equality between the API view and jj head authority, index-to-WAL
+reachability, local state never claiming to be ahead of durable state, and
+byte-identical reads from every actor. Storage v2 compaction/GC cold recovery
+and bounded NVMe cache behavior are exercised by the generated schedules and
+fixed recovery/compaction cases under `testing/simulation`, and by the Storage
+v2 repository tests in `crates/repository/src/storage_v2.rs`.
 
 Fixed DST schedules cover every publish crash window, objects arriving between
 CAS attempts, and objects drained by a failed WAL write. Every schedule ends by
@@ -55,7 +62,18 @@ validation, including protobuf encodings with unchanged semantic jj hashes.
 Integration coverage remains where reality adds evidence: authentication and
 scope at HTTP/CLI boundaries, clone and daemon lifecycle, cache and baked-image
 behavior, process contention, control sockets, Git shipping, API cache/CAS
-semantics, unclean process death, and filesystem/S3 replay.
+semantics, unclean process death, and filesystem/S3 replay. Forge v2
+integration coverage in `crates/cli/tests/integration/forge_v2.rs` adds sparse
+clones, ephemeral CI checkouts, server-side search and queries, concurrent
+sharded workspace snapshots with cold recovery, landing and conflict scope, CI
+checks and `tag:ci`/`statusWrite` permissions, and the OpenAPI document.
+Storage v2 CLI integration coverage in `crates/cli/tests/integration/storage_v2.rs`
+exercises `td repo status`/`compact --gc`, bounded NVMe cache eviction, O(1)
+cold recovery, sharded workspace reads, and admin-only compaction; repository
+tests in `crates/repository/src/storage_v2.rs` cover compaction, GC, and
+post-checkpoint WAL delta replay. The TypeScript SDK under `packages/sdk-ts`
+has Bun integration tests against a local forge plus `tsc --noEmit`
+typechecking.
 
 Use `cargo test --workspace -- --list` to find current test names.
 
@@ -76,6 +94,14 @@ TANDEM_TEST_S3_BUCKET=<isolated-s3-url> cargo test -p jj-tandem-storage --featur
 
 # Deterministic crash and concurrency schedules
 cargo test -p jj-tandem-simulation
+
+# Forge v2 and Storage v2 focused coverage
+cargo test -p jj-tandem --test integration forge_v2
+cargo test -p jj-tandem --test integration storage_v2
+cargo test -p jj-tandem-repository storage_v2
+
+# TypeScript SDK tests and typecheck (Bun and tsc)
+(cd packages/sdk-ts && bun test && bun run typecheck)
 
 # Full local suite
 cargo test --workspace

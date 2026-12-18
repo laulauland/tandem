@@ -647,6 +647,22 @@ test(
     expect(denied).toBeInstanceOf(TandemApiError);
     expect((denied as TandemApiError).status).toBe(403);
 
+    const storageStats = await adminRepo.storageStats();
+    expect(storageStats.backend.length).toBeGreaterThan(0);
+    expect(storageStats.segmentCount).toBeGreaterThanOrEqual(0);
+    const compacted = await adminRepo.compact({ gc: true });
+    expect(compacted.checkpointId.length).toBeGreaterThan(0);
+    expect(compacted.liveSegments).toBeGreaterThanOrEqual(1);
+
+    let compactDenied: unknown = null;
+    try {
+      await readonlyRepo.compact({ gc: true });
+    } catch (error) {
+      compactDenied = error;
+    }
+    expect(compactDenied).toBeInstanceOf(TandemApiError);
+    expect((compactDenied as TandemApiError).status).toBe(403);
+
     controller.abort();
     await eventsTask;
     expect(streamError).toBeNull();

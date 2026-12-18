@@ -94,7 +94,7 @@ fn validate_wal_entry(op_hex: &str, entry: &wal::WalEntry) -> Result<()> {
 /// A server whose disk is a cache boots by reading history it does not have, so
 /// how much of it had to come back is the one number that tells an operator
 /// whether this start was a warm restart or a rebuild from nothing.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct BootReplay {
     /// Op heads the bucket named that the local repo did not have.
     pub heads: u64,
@@ -102,6 +102,10 @@ pub(super) struct BootReplay {
     pub entries: u64,
     /// How long the whole recovery took.
     pub millis: u64,
+    /// Whether the local repo was materialized from a Storage v2 checkpoint.
+    pub checkpoint_loaded: bool,
+    /// The checkpoint id loaded at startup, if any.
+    pub checkpoint_id: Option<String>,
 }
 
 /// How much decoded WAL the replay may hold between reading an entry and
@@ -520,10 +524,11 @@ impl Repository {
     /// just built are not in it.
     fn put_wal_entry(&self, op_hex: &str, entry: &wal::WalEntry) -> Result<bool> {
         let profile_started = std::time::Instant::now();
-        let encoded_len = checked_wal_size(entry)
+        checked_wal_size(entry)
             .with_context(|| format!("size WAL entry for operation {op_hex}"))?;
-        let encoded = entry.encode()?;
-        debug_assert_eq!(encoded.len(), encoded_len);
+        let encoded = entry
+            .encode_compressed()
+            .with_context(|| format!("compress WAL entry for operation {op_hex}"))?;
         tracing::debug!(
             profile_phase = "wal_encode",
             duration_us = profile_started.elapsed().as_micros() as u64,
@@ -1238,23 +1243,39 @@ impl Repository {
     /// the first ancestor it already has.
     pub(super) fn recover_from_bucket(&self) -> Result<()> {
         let started = Instant::now();
-        let local = self.read_heads_metadata()?;
+        let mut local = self.read_heads_metadata()?;
         let index = self.reload_index()?;
+        let mut replay = BootReplay::default();
+
+        let mut restored_checkpoint = false;
+        if self.bootstrapped {
+            if let Some(manifest_bytes) = self
+                .bucket
+                .get(super::storage_v2::MANIFEST_KEY)
+                .context("read Storage v2 manifest")?
+            {
+                let manifest = super::storage_v2::StorageManifest::decode(&manifest_bytes)?;
+                self.restore_from_checkpoint(&manifest)?;
+                replay.checkpoint_loaded = true;
+                replay.checkpoint_id = Some(manifest.checkpoint_id.clone());
+                local = self.read_heads_metadata()?;
+                restored_checkpoint = true;
+            }
+        }
 
         let Some(index) = index else {
-            // Fresh bucket. Seed it from local state so the first publish has
-            // something to compare against.
-            self.seed_bucket_from_local(&local)?;
+            if !restored_checkpoint {
+                // Fresh bucket. Seed it from local state so the first publish has
+                // something to compare against.
+                self.seed_bucket_from_local(&local)?;
+            }
             self.recover_workspace_shards()?;
-            self.record_boot_replay(BootReplay {
-                millis: started.elapsed().as_millis() as u64,
-                ..BootReplay::default()
-            });
+            replay.millis = started.elapsed().as_millis() as u64;
+            self.record_boot_replay(replay);
             return Ok(());
         };
 
-        let mut replay = BootReplay::default();
-        if index.version > local.version || self.bootstrapped {
+        if index.version > local.version || (self.bootstrapped && !restored_checkpoint) {
             // A repo that was just created has no history at all, so its
             // version-0 metadata says nothing about what the bucket holds: the
             // comparison that guards a warm boot would read an empty disk as
@@ -1612,7 +1633,7 @@ impl Repository {
     pub(super) fn boot_replay(&self) -> BootReplay {
         self.boot_replay
             .lock()
-            .map(|slot| *slot)
+            .map(|slot| slot.clone())
             .unwrap_or_default()
     }
 }

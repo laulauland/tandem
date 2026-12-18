@@ -50,6 +50,10 @@ try {
   }
 }
 
+const stats = await adminRepo.storageStats();
+const compacted = await adminRepo.compact({ gc: true });
+console.log(stats.segmentCount, compacted.liveSegments);
+
 const controller = new AbortController();
 for await (const event of adminRepo.events(controller.signal)) {
   console.log(event.kind);
@@ -62,3 +66,5 @@ for await (const event of adminRepo.events(controller.signal)) {
 `TandemClient` serves the forge control plane (`whoami`, repository catalog, imports, and the OpenAPI document). `client.repo(name)` returns a `RepoClient` for `/repos/<name>`; pass `singleRepo: true` or omit the name to use the root repository API.
 
 `TandemApiError` carries the HTTP `status` and any `conflictedPaths` returned by a conflicting `land` operation.
+
+`repo.storageStats()` returns checkpoint and segment statistics, and `repo.compact({ gc: true })` compacts storage with garbage collection.

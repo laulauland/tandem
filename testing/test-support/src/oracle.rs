@@ -119,6 +119,15 @@ pub fn assert_bytes_in_some_wal_entry(cluster: &Cluster, bytes: &[u8], what: &st
         if contains(&raw, bytes) {
             return Ok(());
         }
+        if let Ok(decoded) = wal::WalEntry::decode(&raw) {
+            if decoded
+                .records
+                .iter()
+                .any(|record| contains(&record.data, bytes))
+            {
+                return Ok(());
+            }
+        }
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
     names.sort();

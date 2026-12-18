@@ -8,8 +8,10 @@ description = "Durable write-ahead log and index formats for Tandem"
 
 [dependencies]
 anyhow.workspace = true
+blake2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

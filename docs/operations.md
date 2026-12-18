@@ -12,7 +12,10 @@ local Docker storage example.
 Run one active native host under a service manager. The forge stores its
 repository catalog (`_forge/catalog.json`) and published history in the
 bucket. Each repository has a disposable colocated jj/Git cache beneath the
-host cache root. Repository engines load independently with bounded concurrent
+host cache root, including a bounded local NVMe object cache controlled by
+`TANDEM_NVME_CACHE_MAX_BYTES` (2 GiB by default). The cache is disposable and
+only accelerates segment reads; wiping it costs re-fetches, not durability.
+Repository engines load independently with bounded concurrent
 recovery and stay resident up to the configured cap (`64` by default, evicting
 idle engines as needed). The host admits at most four concurrent cold opens,
 three general decoded request bodies plus one bounded writer control body, and
@@ -20,6 +23,10 @@ four active publishes across the host; each repository has one active publish an
 up to eight queued. Staged objects stop below 64 MiB per repository to reserve
 WAL framing and metadata, and at 512 MiB across the host. An encoded WAL entry
 is capped at 64 MiB before its output allocation.
+
+Storage v2 keeps immutable zstd segments, an active zstd checkpoint named by
+`manifest/v2.json`, and post-checkpoint WAL delta entries in the bucket. A clean
+cold boot loads the checkpoint and replays only the post-checkpoint delta.
 
 Keep your S3 bucket credentials, Tailscale configuration, and systemd service
 definition backed up outside the host. Never run a replacement alongside an
@@ -41,7 +48,8 @@ publish. Apply the same readiness gate before rollback.
 Before admitting clients:
 
 1. Create and access-test a dedicated S3-compatible bucket or prefix. Do not
-   apply object-expiration rules.
+   apply external object-expiration or lifecycle rules; reclaim space only with
+   Tandem's mark-before-sweep compaction GC.
 2. Run `tandem serve --auth tailscale` on your tailnet host (or `--auth none` for
    isolated local loopback testing).
 3. Configure Tailscale ACL grants (`tandem.dev/cap/forge`) before admitting
@@ -77,6 +85,11 @@ not expose `--auth none` on a shared or untrusted network.
 
 - `tandem server status --json` is the machine-readable liveness and startup
   replay surface.
+- `GET /api/storage` (and `td repo status`) reports the storage backend,
+  active `checkpointId`, `checkpointLoaded`, `replayedEntries`, segment and
+  indexed-object counts, and NVMe cache capacity, usage, hits, misses, and
+  evictions. A clean checkpoint cold boot reports `checkpointLoaded: true` with
+  only the post-checkpoint WAL delta in `replayedEntries`.
 - `tandem server logs --json` streams structured daemon events. Persist service
   logs and apply retention outside Tandem.
 - Run the server at normal verbosity and raise the streaming filter during an
@@ -88,19 +101,41 @@ not expose `--auth none` on a shared or untrusted network.
   object-store count. Publish events report admission wait and queue depth;
   repository coordination reports lock wait and hold time.
 - Alert on repeated publish failures, index conflicts that do not settle,
-  writer-lease churn, restart loops, storage errors, disk pressure, and an
-  unexpectedly large cold replay.
+  writer-lease churn, restart loops, storage errors, disk pressure, an
+  unexpectedly large cold replay, and a checkpoint boot with high
+  `replayedEntries`.
 
 The local control socket is unauthenticated by design and depends on filesystem
 permissions. Do not expose it through a network proxy.
 
+## Storage administration
+
+Use `td repo status` or read-only `GET /api/storage` to inspect checkpoint,
+segment, and NVMe cache health before and after maintenance. The server's NVMe
+cache size is host-tuned with `TANDEM_NVME_CACHE_MAX_BYTES` (bytes; default
+2 GiB); set it in the service environment with room for other host disk users.
+
+Run `td repo compact` through an admin identity, or `POST /api/compact`
+directly, to pack reachable objects into a new zstd segment, write a zstd
+checkpoint, and compare-and-swap `manifest/v2.json`. Adding `--gc` (or
+`{"gc": true}`) sweeps stale segments, checkpoints, and WAL entries only after
+the new manifest is durable. Compaction requires admin authority, takes the
+repository publish admission slot, and is safe to run while serving; prefer a
+low-traffic window and verify `checkpointLoaded` and `replayedEntries` on the
+next cold restart. Never delete bucket objects or apply bucket lifecycle rules
+outside this protocol.
+
 ## Backups
 
 Back up or replicate the bucket with versioning where available. A consistent
-recovery point needs both the head index and every WAL object reachable from
-it. Because publishes write WAL before the index, copying an index before its
-referenced entries is unsafe; prefer object-store versioning/snapshots or stop
-publishes while taking a manual copy.
+recovery point needs the head index, `manifest/v2.json` with its active
+checkpoint, live segments, post-checkpoint WAL entries, and workspace shard
+metadata and bundles together. Because publishes write WAL before the index,
+copying an index before its referenced entries is unsafe; prefer object-store
+versioning/snapshots or stop publishes and compaction while taking a manual
+copy. Compaction with `--gc` deletes only stale objects after publishing the new
+manifest, so an older versioned snapshot keeps its own consistent recovery
+point.
 
 Also preserve the server's operational state separately: Git remote
 configuration, service definition, Tailscale ACL policy, and S3 bucket
@@ -125,9 +160,13 @@ walks plus exact file bytes. A backup that has not been replayed is untested.
 7. Admit a disposable workspace, publish a uniquely named file, restart once,
    and read those bytes back before reopening normal traffic.
 
-Replay is incremental on a warm disk and reconstructive on an empty one. It is
-idempotent, so retrying startup after correcting an external storage or
-credential problem is safe.
+Replay is incremental on a warm disk and reconstructive on an empty one. A cold
+disk restores the Storage v2 checkpoint named by `manifest/v2.json` and then
+replays only the post-checkpoint WAL delta; a bucket without a manifest falls
+back to full WAL ancestry replay. Replay is idempotent, so retrying startup
+after correcting an external storage or credential problem is safe. Inspect
+`GET /api/storage` for `checkpointLoaded` and `replayedEntries` when confirming
+recovery behavior.
 
 ## Respond to suspected bucket damage
 
@@ -138,6 +177,8 @@ local materialization.
 - A missing index loses the authoritative current head set even if WAL entries
   remain.
 - An index that names a missing or corrupt WAL entry cannot be safely replayed.
+- A manifest that names a missing or corrupt checkpoint or segment, or a
+  workspace pointer naming a missing shard bundle, cannot be safely replayed.
 - A local repo ahead of an empty bucket is not a supported full-history
   backfill path.
 
@@ -150,7 +191,10 @@ comparison.
 
 Before upgrading the embedded jj engine, test cold recovery from a copy of the
 existing bucket with the candidate binary. jj upgrades can change operation
-and view identities even when their serialized data remains readable.
+and view identities even when their serialized data remains readable. After
+Storage v2 compaction with `--gc`, history may live only in zstd segments and
+the active checkpoint, so retain a rollback binary that can read the same
+Storage v2 formats.
 
 The jj 0.48.0 engine cold-recovers WAL written by Tandem's jj 0.45.1 engine,
 but cannot replay WAL written by Tandem's former jj 0.38.0 engine. There is no

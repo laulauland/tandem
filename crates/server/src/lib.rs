@@ -441,6 +441,19 @@ impl Server {
     ) -> Result<ListChecksResponse> {
         self.repository.list_checks_sync(change_id, commit_id, rev)
     }
+
+    pub(crate) fn storage_stats_sync(
+        &self,
+    ) -> Result<jj_tandem_protocol::forge::StorageStatsResponse> {
+        self.repository.storage_stats_sync()
+    }
+
+    pub(crate) fn compact_sync(
+        &self,
+        gc: bool,
+    ) -> Result<jj_tandem_protocol::forge::CompactResponse> {
+        self.repository.compact_sync(gc)
+    }
 }
 
 // Compatibility test hooks belong to the host, not the repository authority.

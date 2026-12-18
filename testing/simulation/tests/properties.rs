@@ -9,3 +9,6 @@ use jj_tandem_test_support as support;
 
 #[path = "properties/roundtrip.rs"]
 mod roundtrip;
+
+#[path = "properties/segments.rs"]
+mod segments;

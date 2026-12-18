@@ -2,6 +2,8 @@ import { parseSseStream } from "./sse.ts";
 import type {
   BookmarkSummary,
   CheckRun,
+  CompactRequest,
+  CompactResponse,
   CreateRepoRequest,
   DescribeRequest,
   DiffResponse,
@@ -24,6 +26,7 @@ import type {
   SnapshotRequest,
   SnapshotResponse,
   SquashRequest,
+  StorageStatsResponse,
   TreeListResponse,
   WhoAmIResponse,
   WorkspaceSummary,
@@ -592,6 +595,16 @@ export class RepoClient {
   reportCheck(req: ReportCheckRequest): Promise<CheckRun> {
     return this.transport.request<CheckRun>("POST", "/api/checks", {
       body: req,
+    });
+  }
+
+  storageStats(): Promise<StorageStatsResponse> {
+    return this.transport.request<StorageStatsResponse>("GET", "/api/storage");
+  }
+
+  compact(req: CompactRequest = {}): Promise<CompactResponse> {
+    return this.transport.request<CompactResponse>("POST", "/api/compact", {
+      body: { gc: Boolean(req.gc) },
     });
   }
 

@@ -13,6 +13,7 @@ use jj_tandem_client::{
 use jj_tandem_protocol::forge::{
     CheckRun, CheckStatus, ForgeRole, ReportCheckRequest,
 };
+use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_server::{self as server, control, resolve_control_socket};
 use jj_tandem_workspace::{
     checkout_ephemeral, clone_tandem_workspace_with_options, init_tandem_workspace, is_running,
@@ -73,6 +74,9 @@ ENVIRONMENT:
                             Defaults to $XDG_CACHE_HOME/tandem, else
                             $HOME/.cache/tandem
     TANDEM_DISABLE_CACHE    Set to 1/true to read everything from the server
+    TANDEM_NVME_CACHE_MAX_BYTES
+                            Maximum bytes the server keeps in its local NVMe
+                            cache of immutable objects. Defaults to 2 GiB
 
 SETUP:
     # Start a multi-repository forge authenticated by Tailscale
@@ -502,6 +506,31 @@ enum RepoCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Show repository storage statistics
+    Status {
+        /// Server address (host:port or URL) or repository address
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge
+        name: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compact repository storage and optionally delete stale data
+    Compact {
+        /// Server address (host:port or URL) or repository address
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge
+        name: Option<String>,
+        /// Delete stale WAL entries, segments, and checkpoints
+        #[arg(long)]
+        gc: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -751,6 +780,15 @@ pub fn main() -> ExitCode {
                 branch,
                 json,
             } => run_repo_import(&server, &path, &name, branch.as_deref(), json),
+            RepoCommands::Status { server, name, json } => {
+                run_repo_status(&server, name.as_deref(), json)
+            }
+            RepoCommands::Compact {
+                server,
+                name,
+                gc,
+                json,
+            } => run_repo_compact(&server, name.as_deref(), gc, json),
         },
         Some(Commands::Daemon {
             path,
@@ -916,6 +954,118 @@ fn run_repo_import(
                 if let Some(head) = imported.head_commit_id.as_deref() {
                     println!("head: {head}");
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn resolve_storage_base_url(server: &str, name: Option<&str>) -> Result<String, String> {
+    let target = CloneTarget::parse(server)?;
+    match name {
+        Some(repo_name) => {
+            let repo_name = RepositoryName::parse(repo_name)
+                .map_err(|error| format!("invalid repository name {repo_name:?}: {error}"))?;
+            Ok(format!("{}/repos/{}", target.forge_url, repo_name.as_str()))
+        }
+        None => Ok(target.base_url),
+    }
+}
+
+fn run_repo_status(server_addr: &str, name: Option<&str>, json: bool) -> ExitCode {
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_storage_stats() {
+        Ok(stats) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats).unwrap());
+            } else {
+                println!("backend: {}", stats.backend);
+                println!("location: {}", stats.location);
+                println!(
+                    "checkpoint: {} ({})",
+                    if stats.checkpoint_loaded {
+                        "loaded"
+                    } else {
+                        "not loaded"
+                    },
+                    stats.checkpoint_id.as_deref().unwrap_or("-")
+                );
+                println!("segments: {}", stats.segment_count);
+                println!("indexed objects: {}", stats.indexed_objects);
+                println!("replayed entries: {}", stats.replayed_entries);
+                println!(
+                    "nvme cache: {}/{} bytes ({} entries)",
+                    stats.nvme_cache_used_bytes,
+                    stats.nvme_cache_max_bytes,
+                    stats.nvme_cache_entries
+                );
+                println!(
+                    "nvme hits/misses/evictions: {}/{}/{}",
+                    stats.nvme_cache_hits, stats.nvme_cache_misses, stats.nvme_cache_evictions
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_compact(server_addr: &str, name: Option<&str>, gc: bool, json: bool) -> ExitCode {
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_compact(gc) {
+        Ok(compact) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&compact).unwrap());
+            } else {
+                println!("checkpointId: {}", compact.checkpoint_id);
+                println!(
+                    "newSegmentId: {}",
+                    compact.new_segment_id.as_deref().unwrap_or("-")
+                );
+                println!(
+                    "packed: {} objects, {} -> {} bytes",
+                    compact.packed_objects,
+                    compact.packed_raw_bytes,
+                    compact.packed_compressed_bytes
+                );
+                println!("live segments: {}", compact.live_segments);
+                println!(
+                    "swept: {} wal entries, {} segments, {} checkpoints",
+                    compact.swept_wal_entries, compact.swept_segments, compact.swept_checkpoints
+                );
             }
             ExitCode::SUCCESS
         }
@@ -2098,5 +2248,125 @@ mod tests {
             error.contains("--server") && error.contains("TANDEM_SERVER"),
             "missing-server error should name --server and TANDEM_SERVER: {error}"
         );
+    }
+
+    #[test]
+    fn cli_parses_repo_status_and_compact_commands() {
+        let cli = Cli::try_parse_from([
+            "td",
+            "repo",
+            "status",
+            "--server",
+            "http://127.0.0.1:13013",
+            "monorepo",
+            "--json",
+        ])
+        .expect("parse repo status");
+        match cli.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Status {
+                        server,
+                        name,
+                        json,
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(name.as_deref(), Some("monorepo"));
+                assert!(json);
+            }
+            _ => panic!("expected repo status"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "td",
+            "repo",
+            "status",
+            "--server",
+            "http://127.0.0.1:13013/monorepo",
+        ])
+        .expect("parse repo status without name");
+        match cli.command {
+            Some(Commands::Repo {
+                command: RepoCommands::Status { name, json, .. },
+            }) => {
+                assert!(name.is_none());
+                assert!(!json);
+            }
+            _ => panic!("expected repo status"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "td",
+            "repo",
+            "compact",
+            "--server",
+            "http://127.0.0.1:13013",
+            "monorepo",
+            "--gc",
+            "--json",
+        ])
+        .expect("parse repo compact");
+        match cli.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Compact {
+                        server,
+                        name,
+                        gc,
+                        json,
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(name.as_deref(), Some("monorepo"));
+                assert!(gc);
+                assert!(json);
+            }
+            _ => panic!("expected repo compact"),
+        }
+    }
+
+    #[test]
+    fn storage_base_url_resolution_validates_names_and_accepts_forge_or_single_repo_addresses() {
+        assert_eq!(
+            resolve_storage_base_url("http://127.0.0.1:13013", Some("monorepo"))
+                .expect("forge name"),
+            "http://127.0.0.1:13013/repos/monorepo"
+        );
+        assert_eq!(
+            resolve_storage_base_url("https://forge.ts.net", Some("my.repo_2"))
+                .expect("forge name"),
+            "https://forge.ts.net/repos/my.repo_2"
+        );
+        assert_eq!(
+            resolve_storage_base_url("http://127.0.0.1:13013/monorepo", None)
+                .expect("repo address"),
+            "http://127.0.0.1:13013/repos/monorepo"
+        );
+        assert_eq!(
+            resolve_storage_base_url("http://127.0.0.1:13013/repos/monorepo", None)
+                .expect("repos address"),
+            "http://127.0.0.1:13013/repos/monorepo"
+        );
+        assert_eq!(
+            resolve_storage_base_url("127.0.0.1:13013", None).expect("single repo address"),
+            "http://127.0.0.1:13013"
+        );
+
+        for bad in ["BadName", "a/b", "-leading", "trailing-", "bad name"] {
+            let error = resolve_storage_base_url("http://127.0.0.1:13013", Some(bad))
+                .expect_err("invalid repository name");
+            assert!(
+                error.contains(bad) && error.contains("repository name"),
+                "invalid-name error should name {bad:?}: {error}"
+            );
+        }
+        let too_long = "x".repeat(65);
+        let error = resolve_storage_base_url("http://127.0.0.1:13013", Some(&too_long))
+            .expect_err("too-long repository name");
+        assert!(error.contains("repository name"), "{error}");
+
+        let error = resolve_storage_base_url("", None).expect_err("empty address");
+        assert!(error.contains("address"), "{error}");
     }
 }

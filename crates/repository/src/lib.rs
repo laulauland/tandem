@@ -22,6 +22,7 @@ mod faults;
 mod forge_api;
 mod repair;
 mod scope;
+pub mod storage_v2;
 
 pub use faults::{CrashWindow, FaultPoints};
 pub use forge_api::WorkspaceShard;
@@ -70,8 +71,18 @@ pub struct Repository {
     op_store_path: PathBuf,
     /// jj-lib op heads store — single authority for operation heads.
     op_heads_store: Arc<dyn jj_lib::op_heads_store::OpHeadsStore>,
+    /// Path to `.jj/repo/` for jj repository state.
+    repo_dir: PathBuf,
     /// Path to `.jj/repo/tandem/` for tandem metadata sidecar (CAS/workspace map).
     tandem_dir: PathBuf,
+    /// Demand-paged segment catalog for Storage v2 objects.
+    catalog: Arc<storage_v2::SegmentCatalog>,
+    /// Bounded local NVMe object cache.
+    nvme: Arc<jj_tandem_storage::nvme_cache::NvmeCache>,
+    /// Etag of the Storage v2 manifest as this server last saw it.
+    manifest_etag: Mutex<Option<String>>,
+    /// Configured NVMe cache capacity in bytes.
+    nvme_cache_max_bytes: u64,
     /// The durable source of truth: WAL entries plus the CAS'd index object.
     bucket: Arc<dyn ObjectStore>,
     /// Whether the bucket was proven to enforce conditional puts at startup.
@@ -410,7 +421,29 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
     ) -> Result<Self> {
-        Self::new_with_faults(settings, repo, bucket_spec, FaultPoints::from_environment())
+        Self::new_with_faults_and_cache_limit(
+            settings,
+            repo,
+            bucket_spec,
+            FaultPoints::from_environment(),
+            jj_tandem_storage::nvme_cache::max_bytes_from_env(),
+        )
+    }
+
+    /// A server with an explicit NVMe cache capacity in bytes.
+    pub fn new_with_cache_limit(
+        settings: &jj_lib::settings::UserSettings,
+        repo: PathBuf,
+        bucket_spec: Option<&str>,
+        cache_max_bytes: u64,
+    ) -> Result<Self> {
+        Self::new_with_faults_and_cache_limit(
+            settings,
+            repo,
+            bucket_spec,
+            FaultPoints::from_environment(),
+            cache_max_bytes,
+        )
     }
 
     /// The same, under a fault set a test can drive from the same process.
@@ -420,12 +453,29 @@ impl Repository {
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
     ) -> Result<Self> {
-        Self::new_with_faults_and_budget(
+        Self::new_with_faults_and_cache_limit(
+            settings,
+            repo,
+            bucket_spec,
+            faults,
+            jj_tandem_storage::nvme_cache::max_bytes_from_env(),
+        )
+    }
+
+    fn new_with_faults_and_cache_limit(
+        settings: &jj_lib::settings::UserSettings,
+        repo: PathBuf,
+        bucket_spec: Option<&str>,
+        faults: Arc<FaultPoints>,
+        cache_max_bytes: u64,
+    ) -> Result<Self> {
+        Self::new_with_faults_and_budget_and_cache_limit(
             settings,
             repo,
             bucket_spec,
             faults,
             Arc::new(StagingBudget::default()),
+            cache_max_bytes,
         )
     }
 
@@ -436,8 +486,32 @@ impl Repository {
         faults: Arc<FaultPoints>,
         staging_budget: Arc<StagingBudget>,
     ) -> Result<Self> {
-        let server =
-            Self::open_with_faults_and_budget(settings, repo, bucket_spec, faults, staging_budget)?;
+        Self::new_with_faults_and_budget_and_cache_limit(
+            settings,
+            repo,
+            bucket_spec,
+            faults,
+            staging_budget,
+            jj_tandem_storage::nvme_cache::max_bytes_from_env(),
+        )
+    }
+
+    fn new_with_faults_and_budget_and_cache_limit(
+        settings: &jj_lib::settings::UserSettings,
+        repo: PathBuf,
+        bucket_spec: Option<&str>,
+        faults: Arc<FaultPoints>,
+        staging_budget: Arc<StagingBudget>,
+        cache_max_bytes: u64,
+    ) -> Result<Self> {
+        let server = Self::open_with_faults_and_budget_and_cache_limit(
+            settings,
+            repo,
+            bucket_spec,
+            faults,
+            staging_budget,
+            cache_max_bytes,
+        )?;
         server.recover_from_bucket()?;
         Ok(server)
     }
@@ -451,6 +525,24 @@ impl Repository {
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
         staging_budget: Arc<StagingBudget>,
+    ) -> Result<Self> {
+        Self::open_with_faults_and_budget_and_cache_limit(
+            settings,
+            repo,
+            bucket_spec,
+            faults,
+            staging_budget,
+            jj_tandem_storage::nvme_cache::max_bytes_from_env(),
+        )
+    }
+
+    fn open_with_faults_and_budget_and_cache_limit(
+        settings: &jj_lib::settings::UserSettings,
+        repo: PathBuf,
+        bucket_spec: Option<&str>,
+        faults: Arc<FaultPoints>,
+        staging_budget: Arc<StagingBudget>,
+        nvme_cache_max_bytes: u64,
     ) -> Result<Self> {
         fs::create_dir_all(&repo)?;
 
@@ -490,11 +582,6 @@ impl Repository {
         let repo_dir = dunce::canonicalize(repo.join(".jj/repo"))
             .with_context(|| format!("cannot canonicalize .jj/repo at {}", repo.display()))?;
         let op_store_path = repo_dir.join("op_store");
-
-        let factories = jj_lib::default_backend_factories::default_backend_factories();
-        let loader = factories
-            .load_repo(settings, &repo_dir)
-            .context("load jj repo state")?;
 
         // Create tandem-specific directory for CAS/version/workspace metadata.
         let tandem_dir = repo_dir.join("tandem");
@@ -542,13 +629,36 @@ impl Repository {
             );
         }
 
+        // The NVMe cache lives inside the disposable repo cache directory so
+        // wiping the local repo wipes the cache cleanly too.
+        let nvme = Arc::new(
+            jj_tandem_storage::nvme_cache::NvmeCache::open(
+                tandem_dir.join("nvme-cache"),
+                nvme_cache_max_bytes,
+            )
+            .context("open NVMe cache")?,
+        );
+        let catalog = Arc::new(storage_v2::SegmentCatalog::new(
+            bucket.clone(),
+            nvme.clone(),
+        ));
+        let factories = storage_v2::store_factories(catalog.clone());
+        let loader = factories
+            .load_repo(settings, &repo_dir)
+            .context("load jj repo state")?;
+
         let op_heads_store = loader.op_heads_store().clone();
         let server = Self {
             store: loader.store().clone(),
             repo_loader: loader,
             op_store_path,
             op_heads_store,
+            repo_dir,
             tandem_dir,
+            catalog,
+            nvme,
+            manifest_etag: Mutex::new(None),
+            nvme_cache_max_bytes,
             bucket,
             bucket_conditional_put,
             index_etag: Mutex::new(None),
@@ -1190,10 +1300,7 @@ impl Repository {
             }
             "commit" => {
                 if let Some(raw) = data.strip_prefix(RAW_GIT_COMMIT_MAGIC) {
-                    let git_backend = self
-                        .store
-                        .backend_impl::<jj_lib::git_backend::GitBackend>()
-                        .context("raw Git commit replay requires the Git backend")?;
+                    let git_backend = self.git_backend()?;
                     let id = Self::write_raw_git_commit(git_backend, raw)?;
                     return Ok((id, data.to_vec()));
                 }
@@ -1223,12 +1330,18 @@ impl Repository {
         }
     }
 
+    fn git_backend(&self) -> Result<&jj_lib::git_backend::GitBackend> {
+        let backend = self.store.backend();
+        backend
+            .downcast_ref::<storage_v2::DemandPagedBackend>()
+            .map(|backend| backend.git_backend())
+            .or_else(|| backend.downcast_ref::<jj_lib::git_backend::GitBackend>())
+            .context("Git operation requires the Git backend")
+    }
+
     /// Read the raw Git commit bytes for an imported commit.
     fn raw_git_commit_bytes(&self, id: &CommitId) -> Result<Vec<u8>> {
-        let backend = self
-            .store
-            .backend_impl::<jj_lib::git_backend::GitBackend>()
-            .context("raw Git commit access requires the Git backend")?;
+        let backend = self.git_backend()?;
         let git_repo = backend.git_repo();
         let oid = gix_hash::ObjectId::from_hex(id.hex().as_bytes())
             .map_err(|e| anyhow!("invalid Git commit id {}: {e}", id.hex()))?;
@@ -1238,7 +1351,7 @@ impl Repository {
         Ok(object.data.clone())
     }
 
-    fn write_raw_git_commit(
+    pub(crate) fn write_raw_git_commit(
         git_backend: &jj_lib::git_backend::GitBackend,
         raw: &[u8],
     ) -> Result<Vec<u8>> {
@@ -1289,7 +1402,19 @@ impl Repository {
     pub fn get_operation_sync(&self, id: &[u8]) -> Result<Vec<u8>> {
         let hex = to_hex(id);
         let path = self.op_store_path.join("operations").join(&hex);
-        fs::read(&path).map_err(|e| file_read_error(e, "operation", &hex))
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(bytes) =
+                    self.catalog.fetch(storage_v2::KIND_OPERATION, id)?
+                {
+                    Ok(bytes)
+                } else {
+                    Err(file_read_error(err, "operation", &hex))
+                }
+            }
+            Err(err) => Err(file_read_error(err, "operation", &hex)),
+        }
     }
 
     pub fn put_operation_sync(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -1329,7 +1454,17 @@ impl Repository {
     pub fn get_view_sync(&self, id: &[u8]) -> Result<Vec<u8>> {
         let hex = to_hex(id);
         let path = self.op_store_path.join("views").join(&hex);
-        fs::read(&path).map_err(|e| file_read_error(e, "view", &hex))
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(bytes) = self.catalog.fetch(storage_v2::KIND_VIEW, id)? {
+                    Ok(bytes)
+                } else {
+                    Err(file_read_error(err, "view", &hex))
+                }
+            }
+            Err(err) => Err(file_read_error(err, "view", &hex)),
+        }
     }
 
     pub fn put_view_sync(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -1350,7 +1485,7 @@ impl Repository {
     // ─── Operation prefix resolution ──────────────────────────────────
 
     pub fn resolve_operation_id_prefix_sync(&self, hex_prefix: &str) -> Result<PrefixResolution> {
-        let mut matches = Vec::new();
+        let mut matches: std::collections::HashSet<String> = std::collections::HashSet::new();
         let dir = self.op_store_path.join("operations");
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries {
@@ -1358,10 +1493,16 @@ impl Repository {
                 let file_name = entry.file_name();
                 let file_name = file_name.to_string_lossy();
                 if file_name.starts_with(hex_prefix) {
-                    matches.push(file_name.to_string());
+                    matches.insert(file_name.to_string());
                 }
             }
         }
+        for hex in self.catalog.operation_ids_with_prefix(hex_prefix) {
+            if hex.starts_with(hex_prefix) {
+                matches.insert(hex);
+            }
+        }
+        let mut matches: Vec<String> = matches.into_iter().collect();
         matches.sort();
         match matches.len() {
             0 => Ok(PrefixResolution::NoMatch),

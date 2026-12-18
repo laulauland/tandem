@@ -443,6 +443,49 @@ pub struct ListChecksResponse {
     pub checks: Vec<CheckRun>,
 }
 
+// ─── Storage v2 ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStatsResponse {
+    pub backend: String,
+    pub location: String,
+    pub checkpoint_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    pub segment_count: usize,
+    pub indexed_objects: usize,
+    pub replayed_entries: u64,
+    pub nvme_cache_used_bytes: u64,
+    pub nvme_cache_max_bytes: u64,
+    pub nvme_cache_entries: usize,
+    pub nvme_cache_hits: u64,
+    pub nvme_cache_misses: u64,
+    pub nvme_cache_evictions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactRequest {
+    #[serde(default)]
+    pub gc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactResponse {
+    pub checkpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_segment_id: Option<String>,
+    pub packed_objects: usize,
+    pub packed_raw_bytes: u64,
+    pub packed_compressed_bytes: u64,
+    pub live_segments: usize,
+    pub swept_wal_entries: usize,
+    pub swept_segments: usize,
+    pub swept_checkpoints: usize,
+}
+
 // ─── Events ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1091,5 +1134,108 @@ mod tests {
         assert_eq!(json["check"]["changeId"], "ch");
         assert_eq!(json["check"]["status"], "running");
         assert_eq!(serde_json::from_value::<ForgeEvent>(json).unwrap(), event);
+    }
+
+    #[test]
+    fn storage_stats_serializes_camel_case_and_roundtrips() {
+        let stats = StorageStatsResponse {
+            backend: "s3".to_string(),
+            location: "bucket/prefix".to_string(),
+            checkpoint_loaded: true,
+            checkpoint_id: Some("cp-1".to_string()),
+            segment_count: 4,
+            indexed_objects: 120,
+            replayed_entries: 300,
+            nvme_cache_used_bytes: 1024,
+            nvme_cache_max_bytes: 4096,
+            nvme_cache_entries: 8,
+            nvme_cache_hits: 50,
+            nvme_cache_misses: 5,
+            nvme_cache_evictions: 2,
+        };
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["backend"], "s3");
+        assert_eq!(json["location"], "bucket/prefix");
+        assert_eq!(json["checkpointLoaded"], true);
+        assert_eq!(json["checkpointId"], "cp-1");
+        assert_eq!(json["segmentCount"], 4);
+        assert_eq!(json["indexedObjects"], 120);
+        assert_eq!(json["replayedEntries"], 300);
+        assert_eq!(json["nvmeCacheUsedBytes"], 1024);
+        assert_eq!(json["nvmeCacheMaxBytes"], 4096);
+        assert_eq!(json["nvmeCacheEntries"], 8);
+        assert_eq!(json["nvmeCacheHits"], 50);
+        assert_eq!(json["nvmeCacheMisses"], 5);
+        assert_eq!(json["nvmeCacheEvictions"], 2);
+        assert_eq!(
+            serde_json::from_value::<StorageStatsResponse>(json).unwrap(),
+            stats
+        );
+
+        let no_checkpoint = StorageStatsResponse {
+            checkpoint_id: None,
+            ..stats
+        };
+        let json = serde_json::to_value(&no_checkpoint).unwrap();
+        assert!(json.get("checkpointId").is_none());
+        assert_eq!(
+            serde_json::from_value::<StorageStatsResponse>(json).unwrap(),
+            no_checkpoint
+        );
+    }
+
+    #[test]
+    fn compact_request_defaults_gc_to_false_and_roundtrips() {
+        let defaulted: CompactRequest = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(defaulted, CompactRequest { gc: false });
+        assert_eq!(
+            serde_json::from_str::<CompactRequest>(r#"{"gc":false}"#).unwrap(),
+            CompactRequest { gc: false }
+        );
+
+        let gc = CompactRequest { gc: true };
+        let json = serde_json::to_value(&gc).unwrap();
+        assert_eq!(json, serde_json::json!({ "gc": true }));
+        assert_eq!(serde_json::from_value::<CompactRequest>(json).unwrap(), gc);
+    }
+
+    #[test]
+    fn compact_response_serializes_camel_case_and_roundtrips() {
+        let response = CompactResponse {
+            checkpoint_id: "cp-2".to_string(),
+            new_segment_id: Some("seg-9".to_string()),
+            packed_objects: 30,
+            packed_raw_bytes: 9000,
+            packed_compressed_bytes: 3000,
+            live_segments: 5,
+            swept_wal_entries: 40,
+            swept_segments: 3,
+            swept_checkpoints: 2,
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["checkpointId"], "cp-2");
+        assert_eq!(json["newSegmentId"], "seg-9");
+        assert_eq!(json["packedObjects"], 30);
+        assert_eq!(json["packedRawBytes"], 9000);
+        assert_eq!(json["packedCompressedBytes"], 3000);
+        assert_eq!(json["liveSegments"], 5);
+        assert_eq!(json["sweptWalEntries"], 40);
+        assert_eq!(json["sweptSegments"], 3);
+        assert_eq!(json["sweptCheckpoints"], 2);
+        assert_eq!(
+            serde_json::from_value::<CompactResponse>(json).unwrap(),
+            response
+        );
+
+        let no_segment = CompactResponse {
+            new_segment_id: None,
+            ..response
+        };
+        let json = serde_json::to_value(&no_segment).unwrap();
+        assert!(json.get("newSegmentId").is_none());
+        assert_eq!(
+            serde_json::from_value::<CompactResponse>(json).unwrap(),
+            no_segment
+        );
     }
 }

@@ -36,11 +36,11 @@ use tracing::Instrument as _;
 
 use super::Server;
 use jj_tandem_protocol::forge::{
-    CheckRun, DescribeRequest, ForgeEvent, LandConflictBody, LandRequest, LandResponse,
-    ListBookmarksResponse, ListChecksResponse, ListWorkspacesResponse, LogResponse,
-    NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, SearchResponse,
-    SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest, TreeListResponse,
-    WorkspaceSummary,
+    CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, LandConflictBody,
+    LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse, ListWorkspacesResponse,
+    LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest,
+    SearchResponse, SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
+    StorageStatsResponse, TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
@@ -108,6 +108,8 @@ pub fn router(server: Arc<Server>) -> Router {
         )
         .route("/api/land", post(land_change))
         .route("/api/checks", get(list_checks).post(report_check))
+        .route("/api/storage", get(get_storage_stats))
+        .route("/api/compact", post(compact_repository))
         .route("/api/openapi.json", get(openapi_json))
         // Every route above, the handshake included. A server that answered
         // one question to an unauthenticated caller would be telling a
@@ -201,7 +203,7 @@ async fn require_authority(
     let is_publish = (request.method() == axum::http::Method::POST
         && matches!(
             request.uri().path(),
-            "/api/heads" | "/api/publish" | "/api/land"
+            "/api/heads" | "/api/publish" | "/api/land" | "/api/compact"
         ))
         || (matches!(
             request.method(),
@@ -1386,6 +1388,46 @@ async fn openapi_json() -> Json<serde_json::Value> {
     Json(crate::openapi::openapi_document())
 }
 
+// ─── Handlers: storage ────────────────────────────────────────────────────────
+
+async fn get_storage_stats(
+    State(server): State<Arc<Server>>,
+) -> ApiResult<Json<StorageStatsResponse>> {
+    let response = blocking(&server, |server| server.storage_stats_sync())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(response))
+}
+
+async fn compact_repository(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Json(request): Json<CompactRequest>,
+) -> ApiResult<Json<CompactResponse>> {
+    if !authority_of(&extensions)?.is_admin() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin authority is required to compact repository storage",
+        ));
+    }
+    let cell = extensions
+        .get::<Arc<super::PublishPermitCell>>()
+        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publish admission missing")))?;
+    let publish_permit = cell
+        .0
+        .lock()
+        .map_err(|error| ApiError::internal(anyhow::anyhow!("publish admission lock: {error}")))?
+        .take()
+        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publish admission already used")))?;
+    let response = blocking(&server, move |server| {
+        let _publish_permit = publish_permit;
+        server.compact_sync(request.gc)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
 // ─── Handlers: events ─────────────────────────────────────────────────────────
 
 /// Best-effort wake-ups. A slow reader misses versions rather than holding
@@ -2218,6 +2260,8 @@ mod forge_v2_tests {
         for path in [
             "/api/land",
             "/api/checks",
+            "/api/storage",
+            "/api/compact",
             "/api/workspaces/{id}/snapshot",
             "/api/trees:prefetch",
             "/api/search",
@@ -2227,6 +2271,116 @@ mod forge_v2_tests {
                 "OpenAPI document is missing path {path}"
             );
         }
+        assert!(doc["paths"]["/api/storage"]["get"].is_object());
+        assert!(doc["paths"]["/api/compact"]["post"].is_object());
+        for schema in [
+            "StorageStatsResponse",
+            "CompactRequest",
+            "CompactResponse",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "OpenAPI document is missing schema {schema}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_stats_allows_admin_and_readonly() {
+        let (_directory, app) = test_app();
+        seed_default_workspace(&app).await;
+
+        for actor in [None, Some("admin"), Some("readonly")] {
+            let (status, _, bytes) = call(
+                &app,
+                Method::GET,
+                "/api/storage",
+                Body::empty(),
+                actor,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "GET /api/storage as {actor:?}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let stats: StorageStatsResponse = serde_json::from_slice(&bytes).unwrap();
+            assert!(!stats.backend.is_empty());
+            assert!(!stats.location.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_requires_admin_and_updates_storage_stats() {
+        let (_directory, app) = test_app();
+        seed_default_workspace(&app).await;
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::GET,
+            "/api/storage",
+            Body::empty(),
+            Some("readonly"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let before: StorageStatsResponse = serde_json::from_slice(&bytes).unwrap();
+
+        for actor in ["readonly", "ci", "workspace:agent-a"] {
+            let (status, _, bytes) = call(
+                &app,
+                Method::POST,
+                "/api/compact",
+                json_body(serde_json::json!({"gc": true})),
+                Some(actor),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "POST /api/compact as {actor}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/compact",
+            json_body(serde_json::json!({"gc": true})),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "POST /api/compact as admin: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let compact: CompactResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(!compact.checkpoint_id.is_empty());
+        assert!(compact.live_segments >= 1);
+        assert!(compact.packed_objects >= 1);
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::GET,
+            "/api/storage",
+            Body::empty(),
+            Some("readonly"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after: StorageStatsResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            after.checkpoint_id.as_deref(),
+            Some(compact.checkpoint_id.as_str())
+        );
+        assert_eq!(after.segment_count, compact.live_segments);
+        assert_eq!(after.indexed_objects, compact.packed_objects);
+        assert!(after.segment_count > before.segment_count);
+        assert!(after.indexed_objects > before.indexed_objects);
     }
 
     #[tokio::test]

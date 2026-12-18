@@ -66,6 +66,31 @@ td daemon .
 
 For pre-built `tandem` usage and current command reference, run `tandem --help`.
 
+## Forge v2 capabilities
+
+- **Sparse workspaces:** `td clone --sparse <path>` materializes only selected
+  paths while history and server-side queries still cover the full revision.
+- **Ephemeral CI checkouts:** `td checkout` writes a revision without creating
+  `.jj`, workspace metadata, or head writes; use it on zero-write CI nodes.
+- **Server-side queries:** `td search` queries the whole revision, including
+  paths outside a sparse checkout, through `/api/log`, `/api/diff`, `/api/tree`,
+  and the search endpoint.
+- **Server-executed workspace intents:** snapshots and edits use sharded
+  per-workspace state (`workspaces/*.json` plus immutable `shards/<commit_hex>`),
+  so private workspace saves avoid global `heads.json` contention. `td land`
+  merges a workspace onto a target bookmark with conflict checks.
+- **Change-ID CI checks:** `td checks` reports and lists results keyed by jj
+  Change ID, so checks survive rewrites that change only the commit ID.
+  Tailscale `tag:ci` peers, or grants with `statusWrite`, can report checks
+  without publish access.
+- **OpenAPI and TypeScript SDK:** the forge serves its OpenAPI 3.1 document at
+  `/api/openapi.json`; [packages/sdk-ts](packages/sdk-ts/README.md) provides a
+  zero-dependency TypeScript client for the forge and repository API.
+- **Storage v2:** zstd-compressed WAL frames, immutable zstd CAS segments, a
+  bounded local NVMe LRU cache, and O(1) cold-boot index checkpoints.
+  `td repo compact [--gc]` writes a checkpoint and compacts or sweeps storage
+  through a mark-before-sweep protocol.
+
 ## Architecture
 
 ```mermaid
@@ -73,14 +98,16 @@ flowchart TB
     A["Agent A · Tailscale peer<br/>Local jj workspace · files, builds, tests"] --> T["Tailscale / HTTPS"]
     B["Agent B · Tailscale peer<br/>Local jj workspace · files, builds, tests"] --> T
     T --> H["Self-hosted Rust Tandem forge<br/>Tailscale WhoIs + capability auth · repo catalog"]
-    H --- C["Local disk<br/>Disposable jj caches"]
-    H --> S["S3-compatible storage<br/>Repo catalog · WAL + durable head index"]
+    H --- C["Local disk<br/>Disposable jj caches · bounded NVMe object cache"]
+    H --> S["S3-compatible storage<br/>Repo catalog · WAL + durable head index · Storage v2 segments and checkpoints"]
 ```
 
 The daemon prepares snapshots through jj and publishes each graph in one
 combined mutation request. The forge validates capability scope and persists the
-WAL and head index before acknowledging. Warm repositories reuse cached history;
-an empty host cache is reconstructed from the bucket.
+WAL and head index before acknowledging. Forge v2 also evaluates workspace,
+query, check, and landing intents on the server. Warm repositories reuse cached
+history; an empty host cache installs the latest Storage v2 checkpoint and
+replays only the post-checkpoint WAL delta.
 
 Concurrent history survives. Stacked rewrites can produce divergent jj
 versions, which you inspect and resolve with jj. The daemon marks a workspace

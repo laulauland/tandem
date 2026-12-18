@@ -16,6 +16,9 @@
 #[cfg(feature = "s3")]
 mod http_trace;
 
+pub mod nvme_cache;
+pub mod segments;
+
 use anyhow::{anyhow, bail, Context, Result};
 #[cfg(feature = "s3")]
 use object_store::ObjectStoreExt as _;

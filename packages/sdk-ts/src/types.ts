@@ -256,6 +256,40 @@ export interface ListChecksResponse {
   checks: CheckRun[];
 }
 
+// ─── Storage v2 ─────────────────────────────────────────────────────────────
+
+export interface StorageStatsResponse {
+  backend: string;
+  location: string;
+  checkpointLoaded: boolean;
+  checkpointId?: string;
+  segmentCount: number;
+  indexedObjects: number;
+  replayedEntries: number;
+  nvmeCacheUsedBytes: number;
+  nvmeCacheMaxBytes: number;
+  nvmeCacheEntries: number;
+  nvmeCacheHits: number;
+  nvmeCacheMisses: number;
+  nvmeCacheEvictions: number;
+}
+
+export interface CompactRequest {
+  gc?: boolean;
+}
+
+export interface CompactResponse {
+  checkpointId: string;
+  newSegmentId?: string;
+  packedObjects: number;
+  packedRawBytes: number;
+  packedCompressedBytes: number;
+  liveSegments: number;
+  sweptWalEntries: number;
+  sweptSegments: number;
+  sweptCheckpoints: number;
+}
+
 // ─── Events ─────────────────────────────────────────────────────────────────
 
 export type ForgeEvent =

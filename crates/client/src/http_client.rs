@@ -18,12 +18,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
 use jj_tandem_protocol::{
     forge::{
-        CheckRun, CreateRepoRequest, DescribeRequest, DiffResponse, ImportLocalGitRequest,
-        ImportLocalGitResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
-        ListChecksResponse, ListReposResponse, ListWorkspacesResponse, LogResponse,
-        NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, RepoSummary,
-        SearchResponse, SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
-        TreeListResponse, WhoAmIResponse, WorkspaceSummary,
+        CheckRun, CompactRequest, CompactResponse, CreateRepoRequest, DescribeRequest,
+        DiffResponse, ImportLocalGitRequest, ImportLocalGitResponse, LandConflictBody,
+        LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse, ListReposResponse,
+        ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
+        ReportCheckRequest, RepoSummary, SearchResponse, SetBookmarkRequest, SnapshotRequest,
+        SnapshotResponse, SquashRequest, StorageStatsResponse, TreeListResponse, WhoAmIResponse,
+        WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
     http::etag_for_version,
@@ -1222,6 +1223,25 @@ impl TandemClient {
         }
         let response = Self::check(response, "land")?;
         response.json().context("decode land response")
+    }
+
+    pub fn forge_storage_stats(&self) -> Result<StorageStatsResponse> {
+        let response = Self::check(
+            self.send(self.http.get(self.url("/api/storage")))?,
+            "storage stats",
+        )?;
+        response
+            .json()
+            .context("decode storage stats response")
+    }
+
+    pub fn forge_compact(&self, gc: bool) -> Result<CompactResponse> {
+        let request = CompactRequest { gc };
+        let response = Self::check(
+            self.send(self.http.post(self.url("/api/compact")).json(&request))?,
+            "compact repository",
+        )?;
+        response.json().context("decode compact response")
     }
 }
 
@@ -2877,5 +2897,136 @@ mod tests {
         assert_eq!(requests[1].method, "POST");
         assert_eq!(requests[1].path, "/api/checks");
         assert_eq!(requests[1].identity.as_deref(), Some("readonly"));
+    }
+
+    fn forge_base_client(base_url: &str) -> TandemClient {
+        TandemClient {
+            http: build_http_client(Some(REQUEST_TIMEOUT)).unwrap(),
+            target: ConnectorTarget::parse(base_url).unwrap(),
+            as_identity: None,
+            repo_info: RepoInfoResponse::default(),
+            injected_rtt: Duration::ZERO,
+            cache: None,
+            requests_sent: AtomicU64::new(0),
+            preparation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn forge_storage_stats_gets_and_decodes_stats() {
+        let stats = StorageStatsResponse {
+            backend: "filesystem".to_string(),
+            location: "/srv/bucket".to_string(),
+            checkpoint_loaded: true,
+            checkpoint_id: Some("cp-1".to_string()),
+            segment_count: 3,
+            indexed_objects: 42,
+            replayed_entries: 7,
+            nvme_cache_used_bytes: 1024,
+            nvme_cache_max_bytes: 65536,
+            nvme_cache_entries: 4,
+            nvme_cache_hits: 11,
+            nvme_cache_misses: 3,
+            nvme_cache_evictions: 2,
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "GET".to_string(),
+                "/repos/monorepo/api/storage".to_string(),
+            ),
+            (200, serde_json::to_vec(&stats).unwrap()),
+        )]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let actual = client.forge_storage_stats().expect("storage stats");
+        assert_eq!(actual, stats);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/repos/monorepo/api/storage");
+    }
+
+    #[test]
+    fn forge_storage_stats_reports_403_status_and_message() {
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "GET".to_string(),
+                "/repos/monorepo/api/storage".to_string(),
+            ),
+            (
+                403,
+                br#"{"error":"storage stats are forbidden"}"#.to_vec(),
+            ),
+        )]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let error = client
+            .forge_storage_stats()
+            .expect_err("403 storage stats");
+        let message = format!("{error:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("storage stats are forbidden"), "{message}");
+    }
+
+    #[test]
+    fn forge_compact_posts_gc_request_and_decodes_response() {
+        let response = CompactResponse {
+            checkpoint_id: "cp-2".to_string(),
+            new_segment_id: Some("seg-9".to_string()),
+            packed_objects: 30,
+            packed_raw_bytes: 9000,
+            packed_compressed_bytes: 3000,
+            live_segments: 5,
+            swept_wal_entries: 40,
+            swept_segments: 3,
+            swept_checkpoints: 2,
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "POST".to_string(),
+                "/repos/monorepo/api/compact".to_string(),
+            ),
+            (200, serde_json::to_vec(&response).unwrap()),
+        )]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let actual = client.forge_compact(true).expect("compact");
+        assert_eq!(actual, response);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/repos/monorepo/api/compact");
+        let sent: CompactRequest = serde_json::from_str(&requests[0].body).unwrap();
+        assert!(sent.gc);
+    }
+
+    #[test]
+    fn forge_compact_surfaces_403_refusal() {
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "POST".to_string(),
+                "/repos/monorepo/api/compact".to_string(),
+            ),
+            (
+                403,
+                br#"{"error":"admin authority is required to compact repository storage"}"#
+                    .to_vec(),
+            ),
+        )]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let error = client.forge_compact(true).expect_err("403 compact");
+        let message = format!("{error:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(
+            message.contains("admin authority is required to compact repository storage"),
+            "{message}"
+        );
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/repos/monorepo/api/compact");
     }
 }

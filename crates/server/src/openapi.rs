@@ -988,6 +988,54 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
+            "/api/storage": {
+                "get": {
+                    "operationId": "getStorageStats",
+                    "summary": "Read repository storage statistics",
+                    "responses": {
+                        "200": {
+                            "description": "Storage statistics",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/StorageStatsResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/compact": {
+                "post": {
+                    "operationId": "compactRepository",
+                    "summary": "Compact repository storage and optionally collect garbage",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/CompactRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Compaction result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/CompactResponse"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             "/api/events": {
                 "get": {
                     "operationId": "events",
@@ -1587,6 +1635,68 @@ const OPENAPI_JSON: &str = r##"{
                             "type": "array",
                             "items": {"$ref": "#/components/schemas/CheckRun"}
                         }
+                    }
+                },
+                "StorageStatsResponse": {
+                    "type": "object",
+                    "required": [
+                        "backend",
+                        "location",
+                        "checkpointLoaded",
+                        "segmentCount",
+                        "indexedObjects",
+                        "replayedEntries",
+                        "nvmeCacheUsedBytes",
+                        "nvmeCacheMaxBytes",
+                        "nvmeCacheEntries",
+                        "nvmeCacheHits",
+                        "nvmeCacheMisses",
+                        "nvmeCacheEvictions"
+                    ],
+                    "properties": {
+                        "backend": {"type": "string"},
+                        "location": {"type": "string"},
+                        "checkpointLoaded": {"type": "boolean"},
+                        "checkpointId": {"type": ["string", "null"]},
+                        "segmentCount": {"type": "integer", "minimum": 0},
+                        "indexedObjects": {"type": "integer", "minimum": 0},
+                        "replayedEntries": {"type": "integer", "minimum": 0},
+                        "nvmeCacheUsedBytes": {"type": "integer", "minimum": 0},
+                        "nvmeCacheMaxBytes": {"type": "integer", "minimum": 0},
+                        "nvmeCacheEntries": {"type": "integer", "minimum": 0},
+                        "nvmeCacheHits": {"type": "integer", "minimum": 0},
+                        "nvmeCacheMisses": {"type": "integer", "minimum": 0},
+                        "nvmeCacheEvictions": {"type": "integer", "minimum": 0}
+                    }
+                },
+                "CompactRequest": {
+                    "type": "object",
+                    "properties": {
+                        "gc": {"type": "boolean", "default": false}
+                    }
+                },
+                "CompactResponse": {
+                    "type": "object",
+                    "required": [
+                        "checkpointId",
+                        "packedObjects",
+                        "packedRawBytes",
+                        "packedCompressedBytes",
+                        "liveSegments",
+                        "sweptWalEntries",
+                        "sweptSegments",
+                        "sweptCheckpoints"
+                    ],
+                    "properties": {
+                        "checkpointId": {"type": "string"},
+                        "newSegmentId": {"type": ["string", "null"]},
+                        "packedObjects": {"type": "integer", "minimum": 0},
+                        "packedRawBytes": {"type": "integer", "minimum": 0},
+                        "packedCompressedBytes": {"type": "integer", "minimum": 0},
+                        "liveSegments": {"type": "integer", "minimum": 0},
+                        "sweptWalEntries": {"type": "integer", "minimum": 0},
+                        "sweptSegments": {"type": "integer", "minimum": 0},
+                        "sweptCheckpoints": {"type": "integer", "minimum": 0}
                     }
                 }
             }

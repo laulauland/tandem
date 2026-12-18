@@ -34,6 +34,11 @@ pub fn wal_key(op_hex: &str) -> String {
 // ─── WAL entry ────────────────────────────────────────────────────────────────
 
 pub const MAGIC: &[u8; 8] = b"TDMWAL\0\x01";
+pub const MAGIC_V2: &[u8; 8] = b"TDMWAL\0\x02";
+
+const MAX_UNCOMPRESSED_WAL_BYTES: usize = 128 * 1024 * 1024;
+const CHECKSUM_LEN: usize = 16;
+const V2_HEADER_LEN: usize = MAGIC_V2.len() + CHECKSUM_LEN + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordKind {
@@ -139,7 +144,63 @@ impl WalEntry {
         Ok(out)
     }
 
+    /// Encode as a v2 entry: a zstd-compressed v1 payload, prefixed with a
+    /// header carrying a checksum and the uncompressed length.
+    pub fn encode_compressed(&self) -> Result<Vec<u8>> {
+        let v1 = self.encode()?;
+        if v1.len() > MAX_UNCOMPRESSED_WAL_BYTES {
+            bail!("WAL entry exceeds maximum uncompressed size");
+        }
+        let checksum = blake2b_128(&v1);
+        let compressed = zstd::bulk::compress(&v1, 3).context("compress WAL entry")?;
+        let raw_len = u32::try_from(v1.len()).context("WAL entry length overflow")?;
+        let mut out = Vec::with_capacity(V2_HEADER_LEN + compressed.len());
+        out.extend_from_slice(MAGIC_V2);
+        out.extend_from_slice(&checksum);
+        out.extend_from_slice(&raw_len.to_be_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(MAGIC_V2) {
+            Self::decode_v2(bytes)
+        } else if bytes.starts_with(MAGIC) {
+            Self::decode_v1(bytes)
+        } else {
+            bail!("not a tandem WAL entry (bad magic)");
+        }
+    }
+
+    fn decode_v2(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < V2_HEADER_LEN {
+            bail!("WAL v2 entry truncated");
+        }
+        let stored_checksum = &bytes[MAGIC_V2.len()..MAGIC_V2.len() + CHECKSUM_LEN];
+        let len_start = MAGIC_V2.len() + CHECKSUM_LEN;
+        let raw_len = u32::from_be_bytes([
+            bytes[len_start],
+            bytes[len_start + 1],
+            bytes[len_start + 2],
+            bytes[len_start + 3],
+        ]) as usize;
+        // Check the claimed length before decompressing so a hostile frame
+        // cannot make the decompressor reserve an unbounded buffer.
+        if raw_len > MAX_UNCOMPRESSED_WAL_BYTES {
+            bail!("WAL v2 entry exceeds maximum uncompressed size");
+        }
+        let compressed = &bytes[V2_HEADER_LEN..];
+        let raw = zstd::bulk::decompress(compressed, raw_len).context("decompress WAL entry")?;
+        if raw.len() != raw_len {
+            bail!("WAL v2 uncompressed length mismatch");
+        }
+        if blake2b_128(&raw) != *stored_checksum {
+            bail!("WAL v2 checksum mismatch");
+        }
+        Self::decode_v1(&raw)
+    }
+
+    fn decode_v1(bytes: &[u8]) -> Result<Self> {
         let mut cursor = Cursor { bytes, pos: 0 };
         let magic = cursor.take(MAGIC.len())?;
         if magic != MAGIC {
@@ -170,6 +231,16 @@ impl WalEntry {
             records,
         })
     }
+}
+
+fn blake2b_128(bytes: &[u8]) -> [u8; CHECKSUM_LEN] {
+    use blake2::Digest as _;
+    let mut hasher = blake2::Blake2b512::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; CHECKSUM_LEN];
+    out.copy_from_slice(&digest[..CHECKSUM_LEN]);
+    out
 }
 
 fn push_u32(out: &mut Vec<u8>, value: usize) -> Result<()> {

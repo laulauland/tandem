@@ -62,3 +62,6 @@ mod stacked_prepared;
 
 #[path = "integration/prepared_lease_loss.rs"]
 mod prepared_lease_loss;
+
+#[path = "integration/storage_v2.rs"]
+mod storage_v2;

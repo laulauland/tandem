@@ -1,0 +1,2024 @@
+//! Native Storage v2: zstd CAS segments, bounded NVMe cache, and checkpoints.
+//!
+//! The bucket keeps a manifest naming one compressed checkpoint plus the live
+//! immutable segments. A cold boot installs the checkpoint's object index and
+//! faults individual objects from segments on demand, so it never replays the
+//! full operation history or unpacks every historical object.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use futures::io::Cursor;
+use futures::stream::BoxStream;
+use futures::AsyncRead;
+use jj_lib::backend::{
+    Backend, BackendError, BackendResult, ChangeId, Commit, CommitId, CopyHistory, CopyId, FileId,
+    RelatedCopy, SigningFn, SymlinkId, Tree, TreeId, TreeValue,
+};
+use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
+use jj_lib::op_store::{
+    OpStore, OpStoreError, OpStoreResult, Operation, OperationId, View, ViewId,
+};
+use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathBuf;
+use jj_tandem_jj::proto_convert;
+use jj_tandem_jj::protos;
+use jj_tandem_protocol::forge::{CompactResponse, StorageStatsResponse};
+use jj_tandem_storage::nvme_cache::NvmeCache;
+use jj_tandem_storage::segments::{segment_key, SegmentBuilder, SegmentReader};
+use jj_tandem_storage::{CasError, ObjectStore};
+use jj_tandem_wal as wal;
+use prost::Message as _;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    from_hex, to_hex, write_bytes_if_missing, HeadsMetadata, Repository, RAW_GIT_COMMIT_MAGIC,
+};
+
+// ─── Record kinds (match wal::RecordKind) ─────────────────────────────────────
+
+pub const KIND_OPERATION: u8 = 1;
+pub const KIND_VIEW: u8 = 2;
+pub const KIND_FILE: u8 = 3;
+pub const KIND_TREE: u8 = 4;
+pub const KIND_COMMIT: u8 = 5;
+pub const KIND_SYMLINK: u8 = 6;
+
+pub const MANIFEST_KEY: &str = "manifest/v2.json";
+
+pub fn checkpoint_key(id: &str) -> String {
+    format!("checkpoints/{id}.chk")
+}
+
+// ─── Manifest and checkpoint payloads ─────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageManifest {
+    pub version: u64,
+    pub checkpoint_id: String,
+    #[serde(default)]
+    pub checkpoint_op_heads: Vec<String>,
+    #[serde(default)]
+    pub live_segments: Vec<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl StorageManifest {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).context("encode storage manifest")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).context("decode storage manifest")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectSegmentRef {
+    pub kind: u8,
+    pub id_hex: String,
+    pub segment_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointPayload {
+    pub version: u64,
+    #[serde(default)]
+    pub op_heads: Vec<String>,
+    #[serde(default)]
+    pub workspace_heads: BTreeMap<String, String>,
+    #[serde(default)]
+    pub segments: Vec<String>,
+    #[serde(default)]
+    pub object_index: Vec<ObjectSegmentRef>,
+    #[serde(default)]
+    pub jj_index_files: Vec<(String, Vec<u8>)>,
+    #[serde(default)]
+    pub head_ops_and_views: Vec<(u8, String, Vec<u8>)>,
+}
+
+struct RawHashBytes<'a>(&'a [u8]);
+
+impl jj_lib::content_hash::ContentHash for RawHashBytes<'_> {
+    fn hash(&self, state: &mut impl jj_lib::content_hash::DigestUpdate) {
+        state.update(self.0);
+    }
+}
+
+fn blake2b_256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = jj_lib::content_hash::blake2b_hash(&RawHashBytes(data));
+    let mut out = String::with_capacity(64);
+    for byte in &digest[..32] {
+        write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    out
+}
+
+// ─── Segment catalog ──────────────────────────────────────────────────────────
+
+pub struct SegmentCatalog {
+    bucket: Arc<dyn ObjectStore>,
+    nvme: Arc<NvmeCache>,
+    index: RwLock<HashMap<(u8, Vec<u8>), String>>,
+    live_segments: RwLock<Vec<String>>,
+    checkpoint_id: Mutex<Option<String>>,
+}
+
+impl fmt::Debug for SegmentCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentCatalog")
+            .field("segments", &self.segment_count())
+            .field("objects", &self.indexed_objects())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SegmentCatalog {
+    pub fn new(bucket: Arc<dyn ObjectStore>, nvme: Arc<NvmeCache>) -> Self {
+        Self {
+            bucket,
+            nvme,
+            index: RwLock::new(HashMap::new()),
+            live_segments: RwLock::new(Vec::new()),
+            checkpoint_id: Mutex::new(None),
+        }
+    }
+
+    pub fn install_from_checkpoint(
+        &self,
+        checkpoint_id: String,
+        segments: Vec<String>,
+        entries: &[ObjectSegmentRef],
+    ) -> Result<()> {
+        let mut index = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            let id = from_hex(&entry.id_hex)
+                .with_context(|| format!("decode checkpoint object id {}", entry.id_hex))?;
+            index.insert((entry.kind, id), entry.segment_id.clone());
+        }
+        *self
+            .index
+            .write()
+            .map_err(|e| anyhow!("segment index lock: {e}"))? = index;
+        *self
+            .live_segments
+            .write()
+            .map_err(|e| anyhow!("live segments lock: {e}"))? = segments;
+        *self
+            .checkpoint_id
+            .lock()
+            .map_err(|e| anyhow!("checkpoint id lock: {e}"))? = Some(checkpoint_id);
+        Ok(())
+    }
+
+    pub fn register_segment(&self, segment_id: String, entries: &[ObjectSegmentRef]) -> Result<()> {
+        {
+            let mut index = self
+                .index
+                .write()
+                .map_err(|e| anyhow!("segment index lock: {e}"))?;
+            for entry in entries {
+                let id = from_hex(&entry.id_hex)
+                    .with_context(|| format!("decode segment object id {}", entry.id_hex))?;
+                index.insert((entry.kind, id), segment_id.clone());
+            }
+        }
+        let mut live = self
+            .live_segments
+            .write()
+            .map_err(|e| anyhow!("live segments lock: {e}"))?;
+        if !live.contains(&segment_id) {
+            live.push(segment_id);
+        }
+        Ok(())
+    }
+
+    pub fn set_checkpoint_id(&self, checkpoint_id: String) -> Result<()> {
+        *self
+            .checkpoint_id
+            .lock()
+            .map_err(|e| anyhow!("checkpoint id lock: {e}"))? = Some(checkpoint_id);
+        Ok(())
+    }
+
+    pub fn contains(&self, kind: u8, id: &[u8]) -> bool {
+        self.index
+            .read()
+            .map(|index| index.contains_key(&(kind, id.to_vec())))
+            .unwrap_or(false)
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.live_segments
+            .read()
+            .map(|segments| segments.len())
+            .unwrap_or(0)
+    }
+
+    pub fn indexed_objects(&self) -> usize {
+        self.index.read().map(|index| index.len()).unwrap_or(0)
+    }
+
+    pub fn checkpoint_id(&self) -> Option<String> {
+        self.checkpoint_id
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    pub fn live_segments(&self) -> Vec<String> {
+        self.live_segments
+            .read()
+            .map(|segments| segments.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn fetch(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.nvme.get(kind, id) {
+            return Ok(Some(bytes));
+        }
+        let segment_id = {
+            let index = self
+                .index
+                .read()
+                .map_err(|e| anyhow!("segment index lock: {e}"))?;
+            index.get(&(kind, id.to_vec())).cloned()
+        };
+        let Some(segment_id) = segment_id else {
+            return Ok(None);
+        };
+        let key = segment_key(&segment_id);
+        let segment_bytes = self
+            .bucket
+            .get(&key)
+            .with_context(|| format!("read segment {key}"))?
+            .ok_or_else(|| anyhow!("segment {key} is missing from the bucket"))?;
+        let reader =
+            SegmentReader::open(segment_bytes).with_context(|| format!("open segment {key}"))?;
+        let data = reader
+            .get(kind, id)
+            .with_context(|| format!("read object kind={kind} from segment {key}"))?;
+        if let Some(bytes) = data {
+            self.nvme.put(kind, id, &bytes);
+            Ok(Some(bytes))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn resolve_operation_prefix(&self, prefix: &HexPrefix) -> PrefixResolution<OperationId> {
+        let hex_prefix = prefix.hex();
+        let Ok(index) = self.index.read() else {
+            return PrefixResolution::NoMatch;
+        };
+        let mut matched: Option<OperationId> = None;
+        for (kind, id) in index.keys() {
+            if *kind != KIND_OPERATION {
+                continue;
+            }
+            if !id_hex_starts_with(id, &hex_prefix) {
+                continue;
+            }
+            let candidate = OperationId::new(id.clone());
+            match &matched {
+                None => matched = Some(candidate),
+                Some(existing) if existing == &candidate => {}
+                Some(_) => return PrefixResolution::AmbiguousMatch,
+            }
+        }
+        match matched {
+            Some(id) => PrefixResolution::SingleMatch(id),
+            None => PrefixResolution::NoMatch,
+        }
+    }
+
+    pub fn operation_ids_with_prefix(&self, hex_prefix: &str) -> Vec<String> {
+        let Ok(index) = self.index.read() else {
+            return Vec::new();
+        };
+        let prefix = hex_prefix.to_ascii_lowercase();
+        index
+            .keys()
+            .filter(|(kind, id)| *kind == KIND_OPERATION && id_hex_starts_with(id, &prefix))
+            .map(|(_, id)| to_hex(id))
+            .collect()
+    }
+}
+
+fn id_hex_starts_with(id: &[u8], hex_prefix: &str) -> bool {
+    let full = to_hex(id);
+    full.starts_with(hex_prefix)
+}
+
+// ─── Demand-paged jj backend ──────────────────────────────────────────────────
+
+pub struct DemandPagedBackend {
+    inner: jj_lib::git_backend::GitBackend,
+    catalog: Arc<SegmentCatalog>,
+}
+
+impl fmt::Debug for DemandPagedBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DemandPagedBackend")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DemandPagedBackend {
+    pub fn new(inner: jj_lib::git_backend::GitBackend, catalog: Arc<SegmentCatalog>) -> Self {
+        Self { inner, catalog }
+    }
+
+    pub(crate) fn git_backend(&self) -> &jj_lib::git_backend::GitBackend {
+        &self.inner
+    }
+
+    fn read_error(object_type: &'static str, hash: String, err: anyhow::Error) -> BackendError {
+        BackendError::ReadObject {
+            object_type: object_type.to_string(),
+            hash,
+            source: err.into(),
+        }
+    }
+
+    fn decode_tree_bytes(id: &TreeId, bytes: &[u8]) -> BackendResult<Tree> {
+        let proto = protos::simple_store::Tree::decode(bytes).map_err(|err| {
+            Self::read_error(
+                "tree",
+                id.hex(),
+                anyhow!("decode tree proto {}: {err}", id.hex()),
+            )
+        })?;
+        Ok(proto_convert::tree_from_proto(proto))
+    }
+
+    async fn decode_commit_payload(&self, id: &CommitId, bytes: &[u8]) -> BackendResult<Commit> {
+        if let Some(raw) = bytes.strip_prefix(RAW_GIT_COMMIT_MAGIC) {
+            let git_id = Repository::write_raw_git_commit(&self.inner, raw).map_err(|err| {
+                Self::read_error(
+                    "commit",
+                    id.hex(),
+                    err.context(format!("materialize raw Git commit {}", id.hex())),
+                )
+            })?;
+            if git_id != id.as_bytes() {
+                return Err(Self::read_error(
+                    "commit",
+                    id.hex(),
+                    anyhow!(
+                        "raw Git commit replayed as {} instead of {}",
+                        to_hex(&git_id),
+                        id.hex()
+                    ),
+                ));
+            }
+            // GitBackend's read_commit imports jj extra metadata by walking the
+            // Git ancestor chain, so materialize raw imported parents too before
+            // asking the inner backend to decode this commit.
+            let mut pending = raw_git_commit_parents(raw);
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            seen.insert(id.as_bytes().to_vec());
+            while let Some(parent) = pending.pop() {
+                if parent == *self.inner.root_commit_id()
+                    || !seen.insert(parent.as_bytes().to_vec())
+                {
+                    continue;
+                }
+                let Some(payload) = self
+                    .catalog
+                    .fetch(KIND_COMMIT, parent.as_bytes())
+                    .map_err(|e| Self::read_error("commit", parent.hex(), e))?
+                else {
+                    continue;
+                };
+                let Some(parent_raw) = payload.strip_prefix(RAW_GIT_COMMIT_MAGIC) else {
+                    continue;
+                };
+                let parent_git_id =
+                    Repository::write_raw_git_commit(&self.inner, parent_raw).map_err(|err| {
+                        Self::read_error(
+                            "commit",
+                            parent.hex(),
+                            err.context(format!("materialize raw Git commit {}", parent.hex())),
+                        )
+                    })?;
+                if parent_git_id != parent.as_bytes() {
+                    return Err(Self::read_error(
+                        "commit",
+                        parent.hex(),
+                        anyhow!(
+                            "raw Git commit replayed as {} instead of {}",
+                            to_hex(&parent_git_id),
+                            parent.hex()
+                        ),
+                    ));
+                }
+                pending.extend(raw_git_commit_parents(parent_raw));
+            }
+            return self.inner.read_commit(id).await;
+        }
+        let proto = protos::simple_store::Commit::decode(bytes).map_err(|err| {
+            Self::read_error(
+                "commit",
+                id.hex(),
+                anyhow!("decode commit proto {}: {err}", id.hex()),
+            )
+        })?;
+        Ok(proto_convert::commit_from_proto(proto))
+    }
+}
+
+fn raw_git_commit_parents(raw: &[u8]) -> Vec<CommitId> {
+    raw.split(|&byte| byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(b"parent "))
+        .filter_map(|hex| std::str::from_utf8(hex).ok())
+        .filter_map(|hex| from_hex(hex).ok())
+        .map(CommitId::new)
+        .collect()
+}
+
+#[async_trait]
+impl Backend for DemandPagedBackend {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn commit_id_length(&self) -> usize {
+        self.inner.commit_id_length()
+    }
+
+    fn change_id_length(&self) -> usize {
+        self.inner.change_id_length()
+    }
+
+    fn root_commit_id(&self) -> &CommitId {
+        self.inner.root_commit_id()
+    }
+
+    fn root_change_id(&self) -> &ChangeId {
+        self.inner.root_change_id()
+    }
+
+    fn empty_tree_id(&self) -> &TreeId {
+        self.inner.empty_tree_id()
+    }
+
+    fn concurrency(&self) -> usize {
+        self.inner.concurrency()
+    }
+
+    async fn read_file(
+        &self,
+        path: &RepoPath,
+        id: &FileId,
+    ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
+        if let Some(bytes) = self.catalog.nvme.get(KIND_FILE, id.as_bytes()) {
+            return Ok(Box::pin(Cursor::new(bytes)));
+        }
+        match self.inner.read_file(path, id).await {
+            Ok(reader) => Ok(reader),
+            Err(err @ BackendError::ObjectNotFound { .. }) => {
+                let Some(bytes) = self
+                    .catalog
+                    .fetch(KIND_FILE, id.as_bytes())
+                    .map_err(|e| Self::read_error("file", id.hex(), e))?
+                else {
+                    return Err(err);
+                };
+                Ok(Box::pin(Cursor::new(bytes)))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_file(
+        &self,
+        path: &RepoPath,
+        contents: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> BackendResult<FileId> {
+        use futures::io::AsyncReadExt as _;
+        let mut bytes = Vec::new();
+        contents.read_to_end(&mut bytes).await.map_err(|err| {
+            BackendError::WriteObject {
+                object_type: "file",
+                source: Box::new(err),
+            }
+        })?;
+        let mut cursor = Cursor::new(bytes.clone());
+        let id = self.inner.write_file(path, &mut cursor).await?;
+        self.catalog.nvme.put(KIND_FILE, id.as_bytes(), &bytes);
+        Ok(id)
+    }
+
+    async fn read_symlink(&self, path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
+        if let Some(bytes) = self.catalog.nvme.get(KIND_SYMLINK, id.as_bytes()) {
+            let target = String::from_utf8(bytes).map_err(|err| BackendError::InvalidUtf8 {
+                object_type: "symlink".to_string(),
+                hash: id.hex(),
+                source: err.utf8_error(),
+            })?;
+            return Ok(target);
+        }
+        match self.inner.read_symlink(path, id).await {
+            Ok(target) => Ok(target),
+            Err(err @ BackendError::ObjectNotFound { .. }) => {
+                let Some(bytes) = self
+                    .catalog
+                    .fetch(KIND_SYMLINK, id.as_bytes())
+                    .map_err(|e| Self::read_error("symlink", id.hex(), e))?
+                else {
+                    return Err(err);
+                };
+                let target = String::from_utf8(bytes).map_err(|err| BackendError::InvalidUtf8 {
+                    object_type: "symlink".to_string(),
+                    hash: id.hex(),
+                    source: err.utf8_error(),
+                })?;
+                Ok(target)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_symlink(&self, path: &RepoPath, target: &str) -> BackendResult<SymlinkId> {
+        let id = self.inner.write_symlink(path, target).await?;
+        self.catalog
+            .nvme
+            .put(KIND_SYMLINK, id.as_bytes(), target.as_bytes());
+        Ok(id)
+    }
+
+    async fn read_copy(&self, id: &CopyId) -> BackendResult<CopyHistory> {
+        self.inner.read_copy(id).await
+    }
+
+    async fn write_copy(&self, copy: &CopyHistory) -> BackendResult<CopyId> {
+        self.inner.write_copy(copy).await
+    }
+
+    async fn get_related_copies(&self, copy_id: &CopyId) -> BackendResult<Vec<RelatedCopy>> {
+        self.inner.get_related_copies(copy_id).await
+    }
+
+    async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
+        if let Some(bytes) = self.catalog.nvme.get(KIND_TREE, id.as_bytes()) {
+            return Self::decode_tree_bytes(id, &bytes);
+        }
+        match self.inner.read_tree(path, id).await {
+            Ok(tree) => Ok(tree),
+            Err(err @ BackendError::ObjectNotFound { .. }) => {
+                let Some(bytes) = self
+                    .catalog
+                    .fetch(KIND_TREE, id.as_bytes())
+                    .map_err(|e| Self::read_error("tree", id.hex(), e))?
+                else {
+                    return Err(err);
+                };
+                Self::decode_tree_bytes(id, &bytes)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_tree(&self, path: &RepoPath, contents: &Tree) -> BackendResult<TreeId> {
+        let id = self.inner.write_tree(path, contents).await?;
+        let encoded = proto_convert::tree_to_proto(contents).encode_to_vec();
+        self.catalog.nvme.put(KIND_TREE, id.as_bytes(), &encoded);
+        Ok(id)
+    }
+
+    async fn read_commit(&self, id: &CommitId) -> BackendResult<Commit> {
+        if let Some(bytes) = self.catalog.nvme.get(KIND_COMMIT, id.as_bytes()) {
+            return self.decode_commit_payload(id, &bytes).await;
+        }
+        match self.inner.read_commit(id).await {
+            Ok(commit) => Ok(commit),
+            Err(err @ BackendError::ObjectNotFound { .. }) => {
+                let Some(bytes) = self
+                    .catalog
+                    .fetch(KIND_COMMIT, id.as_bytes())
+                    .map_err(|e| Self::read_error("commit", id.hex(), e))?
+                else {
+                    return Err(err);
+                };
+                self.decode_commit_payload(id, &bytes).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_commit(
+        &self,
+        contents: Commit,
+        sign_with: Option<&mut SigningFn>,
+    ) -> BackendResult<(CommitId, Commit)> {
+        let (id, stored) = self.inner.write_commit(contents, sign_with).await?;
+        let encoded = proto_convert::commit_to_proto(&stored).encode_to_vec();
+        self.catalog.nvme.put(KIND_COMMIT, id.as_bytes(), &encoded);
+        Ok((id, stored))
+    }
+
+    fn get_copy_records(
+        &self,
+        paths: Option<&[RepoPathBuf]>,
+        root: &CommitId,
+        head: &CommitId,
+    ) -> BackendResult<BoxStream<'_, BackendResult<jj_lib::backend::CopyRecord>>> {
+        self.inner.get_copy_records(paths, root, head)
+    }
+
+    async fn gc(&self, heads: &[CommitId], keep_newer: SystemTime) -> BackendResult<()> {
+        self.inner.gc(heads, keep_newer).await
+    }
+}
+
+// ─── Demand-paged jj operation store ──────────────────────────────────────────
+
+pub struct DemandPagedOpStore {
+    inner: jj_lib::simple_op_store::SimpleOpStore,
+    catalog: Arc<SegmentCatalog>,
+}
+
+impl fmt::Debug for DemandPagedOpStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DemandPagedOpStore")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DemandPagedOpStore {
+    pub fn new(
+        inner: jj_lib::simple_op_store::SimpleOpStore,
+        catalog: Arc<SegmentCatalog>,
+    ) -> Self {
+        Self { inner, catalog }
+    }
+
+    fn decode_view_bytes(bytes: &[u8]) -> Result<View> {
+        let proto =
+            protos::simple_op_store::View::decode(bytes).context("decode view proto")?;
+        proto_convert::view_from_proto(proto).context("convert view from proto")
+    }
+
+    fn decode_operation_bytes(bytes: &[u8]) -> Result<Operation> {
+        let proto =
+            protos::simple_op_store::Operation::decode(bytes).context("decode operation proto")?;
+        proto_convert::operation_from_proto(proto).context("convert operation from proto")
+    }
+
+    fn op_read_error(object_type: &'static str, hash: String, err: anyhow::Error) -> OpStoreError {
+        OpStoreError::ReadObject {
+            object_type: object_type.to_string(),
+            hash,
+            source: err.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl OpStore for DemandPagedOpStore {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn root_operation_id(&self) -> &OperationId {
+        self.inner.root_operation_id()
+    }
+
+    async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
+        if let Some(bytes) = self.catalog.nvme.get(KIND_VIEW, id.as_bytes()) {
+            return Self::decode_view_bytes(&bytes)
+                .map_err(|err| Self::op_read_error("view", id.hex(), err));
+        }
+        match self.inner.read_view(id).await {
+            Ok(view) => Ok(view),
+            Err(err @ OpStoreError::ObjectNotFound { .. }) => {
+                let Some(bytes) = self
+                    .catalog
+                    .fetch(KIND_VIEW, id.as_bytes())
+                    .map_err(|e| Self::op_read_error("view", id.hex(), e))?
+                else {
+                    return Err(err);
+                };
+                Self::decode_view_bytes(&bytes)
+                    .map_err(|e| Self::op_read_error("view", id.hex(), e))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
+        self.inner.write_view(view).await
+    }
+
+    async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
+        if let Some(bytes) = self.catalog.nvme.get(KIND_OPERATION, id.as_bytes()) {
+            let mut operation = Self::decode_operation_bytes(&bytes)
+                .map_err(|err| Self::op_read_error("operation", id.hex(), err))?;
+            if operation.parents.is_empty() {
+                operation
+                    .parents
+                    .push(self.inner.root_operation_id().clone());
+            }
+            return Ok(operation);
+        }
+        match self.inner.read_operation(id).await {
+            Ok(operation) => Ok(operation),
+            Err(err @ OpStoreError::ObjectNotFound { .. }) => {
+                let Some(bytes) = self
+                    .catalog
+                    .fetch(KIND_OPERATION, id.as_bytes())
+                    .map_err(|e| Self::op_read_error("operation", id.hex(), e))?
+                else {
+                    return Err(err);
+                };
+                let mut operation = Self::decode_operation_bytes(&bytes)
+                    .map_err(|e| Self::op_read_error("operation", id.hex(), e))?;
+                if operation.parents.is_empty() {
+                    operation
+                        .parents
+                        .push(self.inner.root_operation_id().clone());
+                }
+                Ok(operation)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
+        self.inner.write_operation(operation).await
+    }
+
+    async fn resolve_operation_id_prefix(
+        &self,
+        prefix: &HexPrefix,
+    ) -> OpStoreResult<PrefixResolution<OperationId>> {
+        let local = self.inner.resolve_operation_id_prefix(prefix).await?;
+        if matches!(local, PrefixResolution::AmbiguousMatch) {
+            return Ok(local);
+        }
+        Ok(local.plus(&self.catalog.resolve_operation_prefix(prefix)))
+    }
+
+    async fn gc(
+        &self,
+        head_ids: &[OperationId],
+        keep_newer: SystemTime,
+    ) -> OpStoreResult<()> {
+        self.inner.gc(head_ids, keep_newer).await
+    }
+}
+
+// ─── Store factory wiring ─────────────────────────────────────────────────────
+
+pub(crate) fn store_factories(
+    catalog: Arc<SegmentCatalog>,
+) -> jj_lib::store_factories::StoreFactories {
+    let mut factories = jj_lib::default_backend_factories::default_backend_factories();
+    let backend_catalog = catalog.clone();
+    factories.add_backend(
+        jj_lib::git_backend::GitBackend::NAME,
+        Box::new(move |settings, store_path| {
+            let git_settings = jj_lib::default_backend_factories::git_backend_settings(settings)
+                .map_err(jj_lib::backend::BackendLoadError::new)?;
+            let inner = jj_lib::git_backend::GitBackend::load(&git_settings, store_path)?;
+            Ok(Box::new(DemandPagedBackend::new(
+                inner,
+                backend_catalog.clone(),
+            )))
+        }),
+    );
+    factories.add_op_store(
+        jj_lib::simple_op_store::SimpleOpStore::NAME,
+        Box::new(move |_settings, store_path, root_data| {
+            let inner = jj_lib::simple_op_store::SimpleOpStore::load(store_path, root_data);
+            Ok(Box::new(DemandPagedOpStore::new(inner, catalog.clone())))
+        }),
+    );
+    factories
+}
+
+// ─── Checkpoint restoration and compaction ────────────────────────────────────
+
+fn write_bytes_overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        bail!(
+            "cannot write {} — it has no parent directory",
+            path.display()
+        );
+    };
+    fs::create_dir_all(parent)?;
+    static SCRATCH_SEQUENCE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let scratch = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        SCRATCH_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::write(&scratch, bytes)
+        .with_context(|| format!("write scratch file {}", scratch.display()))?;
+    match fs::rename(&scratch, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&scratch);
+            Err(err).with_context(|| format!("rename into {}", path.display()))
+        }
+    }
+}
+
+fn raw_git_commit_has_change_id(raw: &[u8]) -> bool {
+    raw.split(|&byte| byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.starts_with(b"change-id "))
+}
+
+fn collect_view_commit_ids(view: &View, out: &mut Vec<CommitId>) {
+    out.extend(view.wc_commit_ids.values().cloned());
+    out.extend(view.head_ids.iter().cloned());
+    for target in view.local_bookmarks.values() {
+        out.extend(target.present_adds().cloned());
+    }
+    for target in view.local_tags.values() {
+        out.extend(target.present_adds().cloned());
+    }
+    for remote_view in view.remote_views.values() {
+        for bookmark in remote_view.bookmarks.values() {
+            out.extend(bookmark.target.present_adds().cloned());
+        }
+        for tag in remote_view.tags.values() {
+            out.extend(tag.target.present_adds().cloned());
+        }
+    }
+    for target in view.git_refs.values().chain(view.git_heads.values()) {
+        out.extend(target.present_adds().cloned());
+    }
+}
+
+fn collect_index_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err).with_context(|| format!("read {}", dir.display())),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                walk(root, &path, out)?;
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .with_context(|| format!("relative path for {}", path.display()))?;
+                let name = relative
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let bytes = fs::read(&path)
+                    .with_context(|| format!("read index file {}", path.display()))?;
+                out.push((name, bytes));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    walk(root, root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+impl Repository {
+    pub(super) fn restore_from_checkpoint(&self, manifest: &StorageManifest) -> Result<()> {
+        let key = checkpoint_key(&manifest.checkpoint_id);
+        let compressed = self
+            .bucket
+            .get(&key)
+            .with_context(|| format!("read checkpoint {key}"))?
+            .ok_or_else(|| anyhow!("checkpoint {key} is missing from the bucket"))?;
+        let json = zstd::stream::decode_all(compressed.as_slice())
+            .context("decompress checkpoint payload")?;
+        let payload: CheckpointPayload =
+            serde_json::from_slice(&json).context("decode checkpoint payload")?;
+
+        let segments = if manifest.live_segments.is_empty() {
+            payload.segments.clone()
+        } else {
+            manifest.live_segments.clone()
+        };
+        self.catalog.install_from_checkpoint(
+            manifest.checkpoint_id.clone(),
+            segments,
+            &payload.object_index,
+        )?;
+
+        let index_dir = self.repo_dir.join("index");
+        for (relative, bytes) in &payload.jj_index_files {
+            let relative_path = Path::new(relative);
+            if relative.is_empty()
+                || relative_path.is_absolute()
+                || relative_path.components().any(|component| {
+                    matches!(
+                        component,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                bail!("invalid checkpoint index path: {relative}");
+            }
+            write_bytes_overwrite(&index_dir.join(relative_path), bytes)?;
+        }
+
+        for (kind, hex_id, bytes) in &payload.head_ops_and_views {
+            let id_bytes = from_hex(hex_id)
+                .with_context(|| format!("decode checkpoint record id {hex_id}"))?;
+            anyhow::ensure!(
+                to_hex(&id_bytes) == *hex_id,
+                "checkpoint record id is not canonical lowercase hex: {hex_id}"
+            );
+            let subdir = match *kind {
+                KIND_OPERATION => "operations",
+                KIND_VIEW => "views",
+                other => bail!("unknown checkpoint record kind {other}"),
+            };
+            let path = self.op_store_path.join(subdir).join(hex_id);
+            write_bytes_if_missing(&path, bytes)?;
+        }
+
+        self.set_op_heads_exact(&payload.op_heads)?;
+        self.retire_bootstrap_heads_after_checkpoint()?;
+        self.write_heads_metadata(&HeadsMetadata {
+            version: payload.version,
+            workspace_heads: payload.workspace_heads.clone(),
+        })?;
+        Ok(())
+    }
+
+    fn set_op_heads_exact(&self, target_hex: &[String]) -> Result<()> {
+        let mut target: Vec<String> = target_hex.to_vec();
+        target.sort();
+        target.dedup();
+        if target.is_empty() {
+            target.push(self.repo_loader.op_store().root_operation_id().hex());
+        }
+        let current = self.read_jj_op_heads()?;
+        if current == target {
+            return Ok(());
+        }
+        let current_set: HashSet<String> = current.iter().cloned().collect();
+        let target_set: HashSet<String> = target.iter().cloned().collect();
+        let old_ids: Vec<OperationId> = current
+            .iter()
+            .filter(|head| !target_set.contains(*head))
+            .map(|head| from_hex(head).map(OperationId::new))
+            .collect::<Result<Vec<_>>>()?;
+        let anchor = target
+            .first()
+            .context("checkpoint has no operation heads")?;
+        let anchor_id = OperationId::new(from_hex(anchor)?);
+        pollster::block_on(self.op_heads_store.update_op_heads(&old_ids, &anchor_id))
+            .map_err(|e| anyhow!("set restored op heads: {e}"))?;
+        for head in target.iter().skip(1) {
+            if current_set.contains(head) {
+                continue;
+            }
+            let id = OperationId::new(from_hex(head)?);
+            pollster::block_on(self.op_heads_store.update_op_heads(&[], &id))
+                .map_err(|e| anyhow!("add restored op head {head}: {e}"))?;
+        }
+        let after = self.read_jj_op_heads()?;
+        anyhow::ensure!(
+            after == target,
+            "restored op heads {after:?} do not match checkpoint {target:?}"
+        );
+        Ok(())
+    }
+
+    fn retire_bootstrap_heads_after_checkpoint(&self) -> Result<()> {
+        let mut bootstrap = self
+            .bootstrap_op_heads
+            .lock()
+            .map_err(|e| anyhow!("bootstrap heads lock: {e}"))?;
+        bootstrap.clear();
+        drop(bootstrap);
+        match fs::remove_file(self.tandem_dir.join("bootstrap-heads.json")) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("remove retired repo-init head record"),
+        }
+    }
+
+    fn write_storage_manifest(&self, bytes: &[u8]) -> Result<()> {
+        if self.bucket_conditional_put {
+            for _attempt in 0..16 {
+                let expected = self
+                    .manifest_etag
+                    .lock()
+                    .map_err(|e| anyhow!("manifest etag lock: {e}"))?
+                    .clone();
+                match self
+                    .bucket
+                    .compare_and_put(MANIFEST_KEY, bytes, expected.as_deref())
+                {
+                    Ok(etag) => {
+                        *self
+                            .manifest_etag
+                            .lock()
+                            .map_err(|e| anyhow!("manifest etag lock: {e}"))? = Some(etag);
+                        return Ok(());
+                    }
+                    Err(CasError::Conflict) => {
+                        let current = self.bucket.get_with_etag(MANIFEST_KEY)?;
+                        let etag = current.map(|(_, etag)| etag);
+                        *self
+                            .manifest_etag
+                            .lock()
+                            .map_err(|e| anyhow!("manifest etag lock: {e}"))? = etag;
+                    }
+                    Err(CasError::Other(err)) => {
+                        return Err(err.context("update storage manifest"));
+                    }
+                }
+            }
+            bail!("could not update storage manifest after 16 compare-and-put attempts");
+        }
+        let etag = self.bucket.put_overwrite(MANIFEST_KEY, bytes)?;
+        *self
+            .manifest_etag
+            .lock()
+            .map_err(|e| anyhow!("manifest etag lock: {e}"))? = Some(etag);
+        Ok(())
+    }
+
+    pub fn compact_sync(&self, gc: bool) -> Result<CompactResponse> {
+        let _guard = self.acquire_lock("compact")?;
+
+        let local_meta = self.read_heads_metadata()?;
+        let (existing_manifest, existing_manifest_etag) =
+            match self.bucket.get_with_etag(MANIFEST_KEY)? {
+                Some((bytes, etag)) => (
+                    Some(StorageManifest::decode(&bytes)?),
+                    Some(etag),
+                ),
+                None => (None, None),
+            };
+        *self
+            .manifest_etag
+            .lock()
+            .map_err(|e| anyhow!("manifest etag lock: {e}"))? = existing_manifest_etag;
+
+        let index = match self.bucket.get(wal::INDEX_KEY)? {
+            Some(bytes) => wal::IndexObject::decode(&bytes).context("decode bucket index")?,
+            None => wal::IndexObject {
+                version: local_meta.version,
+                op_heads: self.read_jj_op_heads()?,
+                workspace_heads: local_meta.workspace_heads.clone(),
+            },
+        };
+
+        let mut live_objects: BTreeMap<(u8, Vec<u8>), Vec<u8>> = BTreeMap::new();
+        let mut head_ops_and_views: Vec<(u8, String, Vec<u8>)> = Vec::new();
+        let mut seen_head_views: HashSet<String> = HashSet::new();
+        let head_set: HashSet<String> = index.op_heads.iter().cloned().collect();
+
+        let mut seen_ops: HashSet<String> = HashSet::new();
+        let mut op_stack: Vec<String> = index.op_heads.clone();
+        let mut commit_ids: Vec<CommitId> = Vec::new();
+
+        while let Some(op_hex) = op_stack.pop() {
+            if jj_tandem_jj::ids::is_root_operation_hex(&op_hex)
+                || !seen_ops.insert(op_hex.clone())
+            {
+                continue;
+            }
+            let op_bytes = from_hex(&op_hex)
+                .and_then(|id| self.get_operation_sync(&id))
+                .with_context(|| format!("read operation {op_hex} for compaction"))?;
+            let op_proto = protos::simple_op_store::Operation::decode(op_bytes.as_slice())
+                .with_context(|| format!("decode operation {op_hex}"))?;
+            let operation = proto_convert::operation_from_proto(op_proto)
+                .with_context(|| format!("convert operation {op_hex}"))?;
+            live_objects.insert((KIND_OPERATION, from_hex(&op_hex)?), op_bytes.clone());
+
+            let view_hex = operation.view_id.hex();
+            let view_bytes = if operation.view_id.as_bytes().iter().all(|&byte| byte == 0) {
+                None
+            } else {
+                Some(
+                    self.get_view_sync(operation.view_id.as_bytes())
+                        .with_context(|| format!("read view {view_hex} for compaction"))?,
+                )
+            };
+            if let Some(view_bytes) = &view_bytes {
+                live_objects.insert(
+                    (KIND_VIEW, operation.view_id.as_bytes().to_vec()),
+                    view_bytes.clone(),
+                );
+                let view_proto = protos::simple_op_store::View::decode(view_bytes.as_slice())
+                    .with_context(|| format!("decode view {view_hex}"))?;
+                let view = proto_convert::view_from_proto(view_proto)
+                    .with_context(|| format!("convert view {view_hex}"))?;
+                collect_view_commit_ids(&view, &mut commit_ids);
+            }
+
+            if head_set.contains(&op_hex) {
+                head_ops_and_views.push((KIND_OPERATION, op_hex.clone(), op_bytes));
+                if let Some(view_bytes) = &view_bytes {
+                    if seen_head_views.insert(view_hex.clone()) {
+                        head_ops_and_views.push((
+                            KIND_VIEW,
+                            view_hex.clone(),
+                            view_bytes.clone(),
+                        ));
+                    }
+                }
+            }
+            for parent in &operation.parents {
+                op_stack.push(parent.hex());
+            }
+        }
+
+        // Workspace shard metadata also names commits that the global view may
+        // not reference (for example, a mutable workspace snapshot).
+        for key in self.bucket.list_prefix("workspaces/")? {
+            let Some(rest) = key.strip_prefix("workspaces/") else {
+                continue;
+            };
+            let Some(stem) = rest.strip_suffix(".json") else {
+                continue;
+            };
+            if stem.is_empty() || stem.contains('/') {
+                continue;
+            }
+            let Some(bytes) = self.bucket.get(&key)? else {
+                continue;
+            };
+            let shard: crate::WorkspaceShard = serde_json::from_slice(&bytes)
+                .with_context(|| format!("decode workspace shard metadata {key}"))?;
+            for hex in [&shard.commit_id, &shard.base_commit_id] {
+                if hex.is_empty() {
+                    continue;
+                }
+                if let Ok(id_bytes) = from_hex(hex) {
+                    commit_ids.push(CommitId::new(id_bytes));
+                }
+            }
+        }
+        {
+            let shards = self
+                .workspace_shards
+                .lock()
+                .map_err(|e| anyhow!("workspace shards lock: {e}"))?;
+            for shard in shards.values() {
+                for hex in [&shard.commit_id, &shard.base_commit_id] {
+                    if hex.is_empty() {
+                        continue;
+                    }
+                    if let Ok(id_bytes) = from_hex(hex) {
+                        commit_ids.push(CommitId::new(id_bytes));
+                    }
+                }
+            }
+        }
+
+        let root_commit_id = self.store.root_commit_id().clone();
+        let mut seen_commits: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_trees: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_files: HashSet<(u8, Vec<u8>)> = HashSet::new();
+        let mut pending_commits = commit_ids;
+        while let Some(commit_id) = pending_commits.pop() {
+            if commit_id == root_commit_id
+                || !seen_commits.insert(commit_id.as_bytes().to_vec())
+            {
+                continue;
+            }
+            let commit = self
+                .store
+                .get_commit(&commit_id)
+                .map_err(|e| anyhow!("read commit {} for compaction: {e}", commit_id.hex()))?;
+            let commit_bytes = match self.raw_git_commit_bytes(&commit_id) {
+                Ok(raw) if !raw_git_commit_has_change_id(&raw) => {
+                    let mut data = Vec::with_capacity(RAW_GIT_COMMIT_MAGIC.len() + raw.len());
+                    data.extend_from_slice(RAW_GIT_COMMIT_MAGIC);
+                    data.extend_from_slice(&raw);
+                    data
+                }
+                _ => self
+                    .get_object_sync("commit", commit_id.as_bytes())
+                    .with_context(|| format!("read commit {} for compaction", commit_id.hex()))?,
+            };
+            live_objects.insert((KIND_COMMIT, commit_id.as_bytes().to_vec()), commit_bytes);
+
+            for parent in commit.parent_ids() {
+                if parent != &root_commit_id {
+                    pending_commits.push(parent.clone());
+                }
+            }
+            let mut trees: Vec<TreeId> = commit.tree_ids().iter().cloned().collect();
+            while let Some(tree_id) = trees.pop() {
+                if !seen_trees.insert(tree_id.as_bytes().to_vec()) {
+                    continue;
+                }
+                let tree_bytes = self
+                    .get_object_sync("tree", tree_id.as_bytes())
+                    .with_context(|| format!("read tree {} for compaction", tree_id.hex()))?;
+                let tree_proto = protos::simple_store::Tree::decode(tree_bytes.as_slice())
+                    .with_context(|| format!("decode tree {} for compaction", tree_id.hex()))?;
+                let tree = proto_convert::tree_from_proto(tree_proto);
+                live_objects.insert((KIND_TREE, tree_id.as_bytes().to_vec()), tree_bytes);
+                for entry in tree.entries() {
+                    match entry.value() {
+                        TreeValue::Tree(child) => trees.push(child.clone()),
+                        TreeValue::File { id, .. } => {
+                            let key = (KIND_FILE, id.as_bytes().to_vec());
+                            if seen_files.insert(key.clone()) {
+                                let data = self
+                                    .get_object_sync("file", id.as_bytes())
+                                    .with_context(|| {
+                                        format!("read file {} for compaction", id.hex())
+                                    })?;
+                                live_objects.insert(key, data);
+                            }
+                        }
+                        TreeValue::Symlink(id) => {
+                            let key = (KIND_SYMLINK, id.as_bytes().to_vec());
+                            if seen_files.insert(key.clone()) {
+                                let data = self
+                                    .get_object_sync("symlink", id.as_bytes())
+                                    .with_context(|| {
+                                        format!("read symlink {} for compaction", id.hex())
+                                    })?;
+                                live_objects.insert(key, data);
+                            }
+                        }
+                        TreeValue::GitSubmodule(_) => {}
+                    }
+                }
+            }
+        }
+
+        let mut builder = SegmentBuilder::new();
+        let mut packed_keys: Vec<(u8, Vec<u8>)> = Vec::new();
+        for ((kind, id), data) in &live_objects {
+            if self.catalog.contains(*kind, id) {
+                continue;
+            }
+            builder.insert(*kind, id.clone(), data.clone());
+            packed_keys.push((*kind, id.clone()));
+        }
+        let packed_objects = builder.len();
+        let packed_raw_bytes = builder.raw_bytes();
+        let mut live_segments = existing_manifest
+            .as_ref()
+            .map(|manifest| manifest.live_segments.clone())
+            .unwrap_or_default();
+        for segment in self.catalog.live_segments() {
+            if !live_segments.contains(&segment) {
+                live_segments.push(segment);
+            }
+        }
+        let mut new_segment_id = None;
+        let mut packed_compressed_bytes = 0u64;
+        if !builder.is_empty() {
+            let (segment_id, segment_bytes, _raw_bytes) = builder.finish()?;
+            packed_compressed_bytes = segment_bytes.len() as u64;
+            let key = segment_key(&segment_id);
+            self.bucket
+                .put_immutable(&key, &segment_bytes)
+                .with_context(|| format!("write segment {key}"))?;
+            let entries: Vec<ObjectSegmentRef> = packed_keys
+                .iter()
+                .map(|(kind, id)| ObjectSegmentRef {
+                    kind: *kind,
+                    id_hex: to_hex(id),
+                    segment_id: segment_id.clone(),
+                })
+                .collect();
+            self.catalog
+                .register_segment(segment_id.clone(), &entries)?;
+            if !live_segments.contains(&segment_id) {
+                live_segments.push(segment_id.clone());
+            }
+            new_segment_id = Some(segment_id);
+        }
+
+        pollster::block_on(self.repo_loader.load_at_head(None))
+            .map_err(|e| anyhow!("load repository at head for compaction: {e}"))?;
+        let jj_index_files = collect_index_files(&self.repo_dir.join("index"))?;
+
+        let mut segment_object_map: BTreeMap<(u8, Vec<u8>), String> = BTreeMap::new();
+        for segment_id in &live_segments {
+            let key = segment_key(segment_id);
+            let segment_bytes = self
+                .bucket
+                .get(&key)
+                .with_context(|| format!("read segment {key} for checkpoint"))?
+                .ok_or_else(|| anyhow!("segment {key} is missing from the bucket"))?;
+            let reader =
+                SegmentReader::open(segment_bytes).with_context(|| format!("open segment {key}"))?;
+            for (kind, id) in reader.iter_keys() {
+                segment_object_map.insert((kind, id.to_vec()), segment_id.clone());
+            }
+        }
+        let object_index: Vec<ObjectSegmentRef> = segment_object_map
+            .into_iter()
+            .map(|((kind, id), segment_id)| ObjectSegmentRef {
+                kind,
+                id_hex: to_hex(&id),
+                segment_id,
+            })
+            .collect();
+
+        let payload = CheckpointPayload {
+            version: index.version,
+            op_heads: index.op_heads.clone(),
+            workspace_heads: index.workspace_heads.clone(),
+            segments: live_segments.clone(),
+            object_index,
+            jj_index_files,
+            head_ops_and_views,
+        };
+        let payload_json =
+            serde_json::to_vec(&payload).context("encode checkpoint payload JSON")?;
+        let checkpoint_bytes =
+            zstd::bulk::compress(&payload_json, 3).context("compress checkpoint payload")?;
+        let checkpoint_id = blake2b_256_hex(&checkpoint_bytes);
+        let checkpoint_bucket_key = checkpoint_key(&checkpoint_id);
+        self.bucket
+            .put_immutable(&checkpoint_bucket_key, &checkpoint_bytes)
+            .with_context(|| format!("write checkpoint {checkpoint_bucket_key}"))?;
+        self.catalog.set_checkpoint_id(checkpoint_id.clone())?;
+
+        let updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let manifest = StorageManifest {
+            version: index.version,
+            checkpoint_id: checkpoint_id.clone(),
+            checkpoint_op_heads: index.op_heads.clone(),
+            live_segments: live_segments.clone(),
+            updated_at,
+        };
+        let manifest_bytes = manifest.encode()?;
+        self.write_storage_manifest(&manifest_bytes)?;
+
+        let mut swept_wal_entries = 0usize;
+        let mut swept_segments = 0usize;
+        let mut swept_checkpoints = 0usize;
+        if gc {
+            let live_segment_keys: HashSet<String> =
+                live_segments.iter().map(|id| segment_key(id)).collect();
+            for key in self.bucket.list_prefix("segments/")? {
+                if !live_segment_keys.contains(&key) {
+                    self.bucket
+                        .delete(&key)
+                        .with_context(|| format!("delete stale segment {key}"))?;
+                    swept_segments += 1;
+                }
+            }
+            let keep_checkpoint = checkpoint_key(&checkpoint_id);
+            for key in self.bucket.list_prefix("checkpoints/")? {
+                if key != keep_checkpoint {
+                    self.bucket
+                        .delete(&key)
+                        .with_context(|| format!("delete stale checkpoint {key}"))?;
+                    swept_checkpoints += 1;
+                }
+            }
+            let current_heads: HashSet<String> = index.op_heads.iter().cloned().collect();
+            for key in self.bucket.list_prefix("wal/")? {
+                let Some(op_hex) = key.strip_prefix("wal/") else {
+                    continue;
+                };
+                if current_heads.contains(op_hex) {
+                    continue;
+                }
+                self.bucket
+                    .delete(&key)
+                    .with_context(|| format!("delete stale WAL entry {key}"))?;
+                swept_wal_entries += 1;
+            }
+        }
+
+        Ok(CompactResponse {
+            checkpoint_id,
+            new_segment_id,
+            packed_objects,
+            packed_raw_bytes,
+            packed_compressed_bytes,
+            live_segments: live_segments.len(),
+            swept_wal_entries,
+            swept_segments,
+            swept_checkpoints,
+        })
+    }
+
+    pub fn storage_stats_sync(&self) -> Result<StorageStatsResponse> {
+        let replay = self.boot_replay();
+        let stats = self.nvme.stats();
+        Ok(StorageStatsResponse {
+            backend: self.bucket.backend_name().to_string(),
+            location: self.bucket.describe(),
+            checkpoint_loaded: replay.checkpoint_loaded,
+            checkpoint_id: replay
+                .checkpoint_id
+                .clone()
+                .or_else(|| self.catalog.checkpoint_id()),
+            segment_count: self.catalog.segment_count(),
+            indexed_objects: self.catalog.indexed_objects(),
+            replayed_entries: replay.entries,
+            nvme_cache_used_bytes: stats.used_bytes,
+            nvme_cache_max_bytes: self.nvme_cache_max_bytes,
+            nvme_cache_entries: stats.entries,
+            nvme_cache_hits: stats.hits,
+            nvme_cache_misses: stats.misses,
+            nvme_cache_evictions: stats.evictions,
+        })
+    }
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jj_lib::settings::UserSettings;
+    use jj_tandem_protocol::forge::{
+        DiffFileStatus, FileChange, FileChangeAction, NewCommitRequest, SnapshotRequest,
+        TreeEntryKind,
+    };
+    use std::path::PathBuf;
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "tandem-storage-v2-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_settings() -> UserSettings {
+        UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("test settings")
+    }
+
+    fn bucket_spec(root: &Path) -> String {
+        let bucket = root.join("bucket");
+        fs::create_dir_all(&bucket).expect("create bucket dir");
+        bucket.to_string_lossy().into_owned()
+    }
+
+    fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push((state >> 24) as u8);
+        }
+        out
+    }
+
+    fn upsert(path: &str, bytes: &[u8]) -> FileChange {
+        use base64::Engine as _;
+        FileChange {
+            path: path.to_string(),
+            action: FileChangeAction::Upsert,
+            content_base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+            file_id: None,
+            executable: Some(false),
+            symlink_target: None,
+        }
+    }
+
+    fn delete(path: &str) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            action: FileChangeAction::Delete,
+            content_base64: None,
+            file_id: None,
+            executable: None,
+            symlink_target: None,
+        }
+    }
+
+    fn symlink(path: &str, target: &str) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            action: FileChangeAction::Symlink,
+            content_base64: None,
+            file_id: None,
+            executable: None,
+            symlink_target: Some(target.to_string()),
+        }
+    }
+
+    fn snapshot_request(
+        expected_version: Option<u64>,
+        description: Option<&str>,
+        changes: Vec<FileChange>,
+    ) -> SnapshotRequest {
+        SnapshotRequest {
+            expected_version,
+            base_rev: None,
+            description: description.map(str::to_string),
+            sparse_paths: None,
+            changes,
+        }
+    }
+
+    #[test]
+    fn compact_sync_and_o1_cold_recovery_with_bounded_nvme_cache() {
+        let settings = test_settings();
+        let root = TestTempDir::new("compact-cold");
+        let spec = bucket_spec(root.path());
+        let cache_dir = root.path().join("cache");
+        let cache_limit = 64 * 1024;
+
+        let repo = Repository::new_with_cache_limit(
+            &settings,
+            cache_dir.clone(),
+            Some(&spec),
+            cache_limit,
+        )
+        .expect("open repository");
+        let admin = crate::PublishAuthority::Admin;
+
+        let files: Vec<Vec<u8>> = (0..6).map(|i| pseudo_random(16 * 1024, i + 10)).collect();
+        let note_v1 = b"needle one\noriginal line\n".to_vec();
+        let first = repo
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(
+                    Some(0),
+                    Some("first commit"),
+                    vec![
+                        upsert("f0.bin", &files[0]),
+                        upsert("f1.bin", &files[1]),
+                        upsert("f2.bin", &files[2]),
+                        upsert("f3.bin", &files[3]),
+                        upsert("f4.bin", &files[4]),
+                        upsert("f5.bin", &files[5]),
+                        upsert("src/note.txt", &note_v1),
+                        symlink("src/link", "note.txt"),
+                    ],
+                ),
+                &admin,
+            )
+            .expect("first snapshot");
+
+        repo.new_workspace_commit_sync(
+            "ws",
+            &NewCommitRequest {
+                expected_version: Some(1),
+                parents: None,
+                description: Some("second base".to_string()),
+            },
+            &admin,
+        )
+        .expect("new commit before amended snapshot");
+
+        let note_v2 = b"needle two\nupdated line\n".to_vec();
+        let added = pseudo_random(16 * 1024, 99);
+        let second = repo
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(
+                    Some(2),
+                    None,
+                    vec![
+                        delete("f0.bin"),
+                        upsert("f6.bin", &added),
+                        upsert("src/note.txt", &note_v2),
+                    ],
+                ),
+                &admin,
+            )
+            .expect("amended snapshot");
+        let third = repo
+            .new_workspace_commit_sync(
+                "ws",
+                &NewCommitRequest {
+                    expected_version: Some(3),
+                    parents: None,
+                    description: Some("third commit".to_string()),
+                },
+                &admin,
+            )
+            .expect("third commit");
+
+        repo.set_bookmark_sync("main", "workspace:ws", &admin)
+            .expect("set bookmark");
+
+        let compact = repo.compact_sync(false).expect("compact");
+        assert!(compact.new_segment_id.is_some());
+        assert!(compact.packed_objects > 0);
+        assert!(compact.packed_raw_bytes > 0);
+        assert!(compact.packed_compressed_bytes > 0);
+        assert_eq!(compact.swept_wal_entries, 0);
+        assert!(compact.live_segments >= 1);
+        let before_stats = repo.storage_stats_sync().expect("stats before");
+        assert_eq!(
+            before_stats.checkpoint_id.as_deref(),
+            Some(compact.checkpoint_id.as_str())
+        );
+        drop(repo);
+
+        fs::remove_dir_all(&cache_dir).expect("wipe entire cache directory");
+
+        let cold = Repository::new_with_cache_limit(
+            &settings,
+            cache_dir.clone(),
+            Some(&spec),
+            cache_limit,
+        )
+        .expect("cold open after cache wipe");
+        let stats = cold.storage_stats_sync().expect("stats after cold open");
+        assert!(stats.checkpoint_loaded, "checkpoint must load on cold boot");
+        assert_eq!(
+            stats.checkpoint_id.as_deref(),
+            Some(compact.checkpoint_id.as_str())
+        );
+        assert_eq!(stats.replayed_entries, 0, "checkpoint boot replays no WAL");
+        assert_eq!(stats.segment_count, compact.live_segments);
+        assert!(stats.indexed_objects > 0);
+
+        // Workspace shard metadata and exact file bytes for every commit.
+        let workspace = cold.get_workspace_sync("ws").expect("workspace");
+        assert_eq!(workspace.commit_id, third.commit_id);
+        assert_eq!(workspace.shard_version, Some(4));
+
+        let (_, _, _, bytes) = cold
+            .read_file_sync(&first.commit_id, "f0.bin")
+            .expect("first f0");
+        assert_eq!(bytes, files[0]);
+        let (_, _, _, bytes) = cold
+            .read_file_sync(&first.commit_id, "src/note.txt")
+            .expect("first note");
+        assert_eq!(bytes, note_v1);
+        let (_, _, _, bytes) = cold
+            .read_file_sync(&second.commit_id, "f1.bin")
+            .expect("second f1");
+        assert_eq!(bytes, files[1]);
+        let (_, _, _, bytes) = cold
+            .read_file_sync(&third.commit_id, "f6.bin")
+            .expect("third f6");
+        assert_eq!(bytes, added);
+        let (_, _, _, bytes) = cold
+            .read_file_sync(&third.commit_id, "src/note.txt")
+            .expect("third note");
+        assert_eq!(bytes, note_v2);
+        let paths = cold
+            .list_tree_sync(&third.commit_id, None, &[])
+            .expect("list tree")
+            .entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.kind))
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&("src/link".to_string(), TreeEntryKind::Symlink)));
+        assert!(!paths.iter().any(|(path, _)| path == "f0.bin"));
+        assert!(paths.contains(&("f6.bin".to_string(), TreeEntryKind::File)));
+
+        let log = cold
+            .log_sync(Some("workspace:ws"), 10)
+            .expect("log sharded workspace");
+        let commit_ids: Vec<&str> = log
+            .commits
+            .iter()
+            .map(|commit| commit.commit_id.as_str())
+            .collect();
+        assert_eq!(commit_ids[0], third.commit_id);
+        assert_eq!(commit_ids[1], second.commit_id);
+        assert_eq!(commit_ids[2], first.commit_id);
+
+        let search = cold
+            .search_sync("workspace:ws", "needle", None, false, 10)
+            .expect("search");
+        assert!(search
+            .matches
+            .iter()
+            .any(|found| found.path == "src/note.txt" && found.line == "needle two"));
+        assert!(search
+            .matches
+            .iter()
+            .all(|found| found.path != "f6.bin"));
+
+        let diff = cold
+            .diff_sync(Some(&first.commit_id), &third.commit_id, None)
+            .expect("diff");
+        let by_path: BTreeMap<&str, &jj_tandem_protocol::forge::DiffFileEntry> = diff
+            .files
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+        assert_eq!(by_path["f0.bin"].status, DiffFileStatus::Removed);
+        assert_eq!(by_path["f6.bin"].status, DiffFileStatus::Added);
+        assert_eq!(by_path["src/note.txt"].status, DiffFileStatus::Modified);
+        assert!(by_path["src/note.txt"]
+            .patch
+            .as_deref()
+            .unwrap_or_default()
+            .contains("+needle two"));
+
+        // Read a small object twice back-to-back to guarantee a cache hit, and
+        // touch enough large blobs to force bounded-cache eviction.
+        let _ = cold
+            .read_file_sync(&third.commit_id, "src/note.txt")
+            .expect("repeat note read one");
+        let _ = cold
+            .read_file_sync(&third.commit_id, "src/note.txt")
+            .expect("repeat note read two");
+        let _ = cold
+            .search_sync("workspace:ws", "needle", None, false, 10)
+            .expect("second search");
+
+        let after = cold.storage_stats_sync().expect("stats after reads");
+        assert!(
+            after.nvme_cache_used_bytes <= cache_limit,
+            "used {} bytes exceeds cap {cache_limit}",
+            after.nvme_cache_used_bytes
+        );
+        assert_eq!(after.nvme_cache_max_bytes, cache_limit);
+        assert!(after.nvme_cache_hits > 0, "expected NVMe cache hits");
+        assert!(
+            after.nvme_cache_evictions > 0,
+            "expected bounded cache evictions, stats: {after:?}"
+        );
+    }
+
+    #[test]
+    fn compact_sync_gc_and_incremental_wal_delta_recovery() {
+        let settings = test_settings();
+        let root = TestTempDir::new("compact-gc");
+        let spec = bucket_spec(root.path());
+        let cache_dir = root.path().join("cache");
+        let cache_limit = 4 * 1024 * 1024;
+
+        let repo = Repository::new_with_cache_limit(
+            &settings,
+            cache_dir.clone(),
+            Some(&spec),
+            cache_limit,
+        )
+        .expect("open repository");
+        let admin = crate::PublishAuthority::Admin;
+        let pre_bytes = b"pre gc bytes \x00\xff\n";
+
+        let pre = repo
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(
+                    Some(0),
+                    Some("pre gc"),
+                    vec![upsert("pre.txt", pre_bytes)],
+                ),
+                &admin,
+            )
+            .expect("pre gc snapshot");
+        repo.set_bookmark_sync("main", "workspace:ws", &admin)
+            .expect("set main");
+        repo.set_bookmark_sync("dev", &pre.commit_id, &admin)
+            .expect("set dev");
+
+        let compact = repo.compact_sync(true).expect("compact with gc");
+        assert!(compact.new_segment_id.is_some());
+        assert!(compact.packed_objects > 0);
+        assert!(
+            compact.swept_wal_entries > 0,
+            "expected WAL entries swept, response: {compact:?}"
+        );
+        let swept_checkpoint_id = compact.checkpoint_id.clone();
+
+        // One more commit and exactly one global operation after GC.
+        let post_bytes = b"post gc bytes \x00\xfe\n";
+        repo.new_workspace_commit_sync(
+            "ws",
+            &NewCommitRequest {
+                expected_version: Some(1),
+                parents: None,
+                description: Some("post gc commit".to_string()),
+            },
+            &admin,
+        )
+        .expect("post gc commit");
+        let post = repo
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(
+                    Some(2),
+                    None,
+                    vec![upsert("post.txt", post_bytes)],
+                ),
+                &admin,
+            )
+            .expect("post gc snapshot");
+        repo.set_bookmark_sync("feature", "workspace:ws", &admin)
+            .expect("one global op after gc");
+        drop(repo);
+
+        fs::remove_dir_all(&cache_dir).expect("wipe cache");
+        let cold = Repository::new_with_cache_limit(
+            &settings,
+            cache_dir.clone(),
+            Some(&spec),
+            cache_limit,
+        )
+        .expect("cold open");
+        let stats = cold.storage_stats_sync().expect("stats");
+        assert!(stats.checkpoint_loaded);
+        assert_eq!(
+            stats.checkpoint_id.as_deref(),
+            Some(swept_checkpoint_id.as_str())
+        );
+        assert_eq!(
+            stats.replayed_entries, 1,
+            "only the one post-checkpoint WAL delta entry replays"
+        );
+
+        let (_, _, _, pre_read) = cold
+            .read_file_sync(&pre.commit_id, "pre.txt")
+            .expect("read pre-gc commit file");
+        assert_eq!(pre_read, pre_bytes);
+        let (_, _, _, post_read) = cold
+            .read_file_sync(&post.commit_id, "post.txt")
+            .expect("read post-gc commit file");
+        assert_eq!(post_read, post_bytes);
+        let (_, _, _, post_pre_read) = cold
+            .read_file_sync(&post.commit_id, "pre.txt")
+            .expect("post-gc commit inherits pre file");
+        assert_eq!(post_pre_read, pre_bytes);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+    }
+
+    #[test]
+    fn imported_git_repo_survives_compact_gc_and_cold_boot() {
+        let settings = test_settings();
+        let root = TestTempDir::new("import-compact");
+        let source = root.path().join("source-git");
+        fs::create_dir_all(&source).expect("create source dir");
+        run_git(&source, &["init", "-q", "-b", "main"]);
+        run_git(&source, &["config", "user.name", "Test User"]);
+        run_git(&source, &["config", "user.email", "test@example.com"]);
+        run_git(&source, &["config", "commit.gpgsign", "false"]);
+
+        let first_hello = b"hello v1\x00\xff\n";
+        let first_root = b"root v1\n";
+        fs::create_dir_all(source.join("dir")).expect("nested dir");
+        fs::write(source.join("dir/hello.txt"), first_hello).expect("write hello");
+        fs::write(source.join("root.txt"), first_root).expect("write root");
+        run_git(&source, &["add", "--all"]);
+        run_git(&source, &["commit", "-q", "-m", "first commit"]);
+        run_git(&source, &["branch", "feature"]);
+        let feature_tip = run_git(&source, &["rev-parse", "feature"]).trim().to_string();
+
+        let second_hello = b"hello v2 \x00\xfe\n";
+        let second_only = b"second only\n";
+        fs::write(source.join("dir/hello.txt"), second_hello).expect("write hello v2");
+        fs::write(source.join("dir/second.txt"), second_only).expect("write second");
+        run_git(&source, &["add", "--all"]);
+        run_git(&source, &["commit", "-q", "-m", "second commit"]);
+        let main_tip = run_git(&source, &["rev-parse", "main"]).trim().to_string();
+
+        let spec = bucket_spec(root.path());
+        let (imported, summary) = Repository::import_local_git(
+            &settings,
+            root.path().join("imported-repo"),
+            Some(&spec),
+            &source,
+            None,
+        )
+        .expect("import local git");
+        assert_eq!(summary.imported_bookmarks, vec!["feature", "main"]);
+        assert_eq!(summary.head_commit_id.as_deref(), Some(main_tip.as_str()));
+
+        let compact = imported.compact_sync(true).expect("compact imported");
+        assert!(compact.new_segment_id.is_some());
+        assert!(compact.packed_objects > 0);
+        assert!(compact.swept_wal_entries > 0);
+        drop(imported);
+
+        let cold = Repository::new(
+            &settings,
+            root.path().join("cold-cache"),
+            Some(&spec),
+        )
+        .expect("cold boot imported checkpoint");
+        let stats = cold.storage_stats_sync().expect("stats");
+        assert!(stats.checkpoint_loaded);
+        assert_eq!(stats.replayed_entries, 0);
+
+        let cold_repo = pollster::block_on(cold.repo_loader.load_at_head(None))
+            .expect("load cold repo at head");
+        let bookmarks: BTreeMap<String, String> = cold_repo
+            .view()
+            .local_bookmarks()
+            .filter(|(_, target)| target.is_present())
+            .map(|(name, target)| {
+                (
+                    name.as_str().to_string(),
+                    target
+                        .as_normal()
+                        .expect("normal bookmark")
+                        .hex(),
+                )
+            })
+            .collect();
+        assert_eq!(bookmarks["feature"], feature_tip);
+        assert_eq!(bookmarks["main"], main_tip);
+
+        let (commit_id, _, _, hello) = cold
+            .read_file_sync("main", "dir/hello.txt")
+            .expect("read main hello");
+        assert_eq!(commit_id, main_tip);
+        assert_eq!(hello, second_hello);
+        let (_, _, _, second) = cold
+            .read_file_sync("main", "dir/second.txt")
+            .expect("read main second");
+        assert_eq!(second, second_only);
+        let (commit_id, _, _, feature_root) = cold
+            .read_file_sync("feature", "root.txt")
+            .expect("read feature root");
+        assert_eq!(commit_id, feature_tip);
+        assert_eq!(feature_root, first_root);
+        let (_, _, _, feature_hello) = cold
+            .read_file_sync("feature", "dir/hello.txt")
+            .expect("read feature hello");
+        assert_eq!(feature_hello, first_hello);
+
+        // Reading the raw imported commit back must preserve its exact Git id.
+        let main_commit_bytes = cold
+            .get_object_sync("commit", &from_hex(&main_tip).unwrap())
+            .expect("read imported commit object");
+        let commit_proto = protos::simple_store::Commit::decode(main_commit_bytes.as_slice())
+            .expect("decode commit proto");
+        assert_eq!(
+            proto_convert::commit_from_proto(commit_proto).change_id,
+            cold.store.get_commit(&CommitId::new(from_hex(&main_tip).unwrap()))
+                .expect("read commit")
+                .change_id()
+                .clone()
+        );
+        let (_, _, _, root_bytes) = cold
+            .read_file_sync("main", "root.txt")
+            .expect("read main root");
+        assert_eq!(root_bytes, first_root);
+    }
+}

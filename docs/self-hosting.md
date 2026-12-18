@@ -13,11 +13,14 @@ history live in the bucket. See the
 ## Use your own S3 service
 
 Create a dedicated bucket before starting Tandem. Give the host credentials
-that can read, write, and list its chosen prefix. Do not enable expiration of
-Tandem objects. The endpoint must provide read-after-write consistency and
-atomic conditional creation and replacement using ETags. A provider accepting
-ordinary S3 uploads alone is insufficient: ignoring write preconditions can
-lose concurrent history. AWS describes those preconditions in its
+that can read, write, and list its chosen prefix. Do not enable external
+object-expiration or lifecycle deletion of Tandem objects; Tandem Storage v2
+reclaims space safely with mark-before-sweep GC through `td repo compact
+[--gc]` (`POST /api/compact`, admin only). The endpoint must provide
+read-after-write consistency and atomic conditional creation and replacement
+using ETags. A provider accepting ordinary S3 uploads alone is insufficient:
+ignoring write preconditions can lose concurrent history. AWS describes those
+preconditions in its
 [conditional-write documentation](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
 
 Tandem uses path-style S3 requests by default. Configure an endpoint and region
@@ -84,12 +87,12 @@ Capability grants under `tandem.dev/cap/forge`:
       }
     },
     {
-      // CI runners: read-only access to inspect trees and history
+      // CI runners: ephemeral checkout plus CI check reporting, no publish
       "src": ["tag:ci"],
       "dst": ["tag:tandem-forge"],
       "app": {
         "tandem.dev/cap/forge": [
-          { "role": "readonly", "repos": ["*"] }
+          { "role": "readonly", "repos": ["*"], "statusWrite": true }
         ]
       }
     }
@@ -97,10 +100,16 @@ Capability grants under `tandem.dev/cap/forge`:
 }
 ```
 
-When a peer has no explicit `tandem.dev/cap/forge` grant, Tandem applies
-zero-config defaults for tagged devices and untagged members (`tag:ci` →
-`readonly`, `tag:agent` / `tag:sandbox` → `workspace` bound to the node name,
-untagged member → `admin`) and rejects unknown tags.
+Zero-config `tag:ci` peers resolve as `readonly` with `statusWrite: true`.
+`statusWrite` can also be granted explicitly on a `readonly` or `workspace`
+grant to let a runner report checks without publish authority. A CI runner can
+materialize a revision with `td checkout` (no `.jj` or workspace writes) and
+record results with `td checks report`; check runs are keyed by jj Change ID
+and survive rewrites that change only the commit ID. When a peer has no explicit
+`tandem.dev/cap/forge` grant, Tandem applies zero-config defaults for tagged
+devices and untagged members (`tag:ci` → `readonly` with check status writes,
+`tag:agent` / `tag:sandbox` → `workspace` bound to the node name, untagged
+member → `admin`) and rejects unknown tags.
 
 ## Build and supervise the host
 
@@ -120,7 +129,13 @@ sudoedit /etc/tandem/host.env
 In `/etc/tandem/host.env`, supply `TANDEM_BUCKET` and your S3 credentials. Ensure
 the `tandem` service user has read/write permission to `TANDEM_TAILSCALE_SOCKET`
 (by default `/var/run/tailscale/tailscaled.sock`, or configure `tailscale serve`
-to proxy HTTPS to loopback).
+to proxy HTTPS to loopback). Optionally tune the host Storage v2 NVMe object
+cache with `TANDEM_NVME_CACHE_MAX_BYTES` (bytes; default 2 GiB); keep the value
+within the space available to the disposable repository cache. The cache only
+accelerates segment reads and can be wiped safely. Storage v2 uses
+zstd-compressed WAL v2 frames, zstd CAS segments, and O(1) checkpoint cold
+recovery; see [operations](operations.md) for storage status, compaction, and
+recovery checks.
 
 Install the [service definition](../deploy/self-hosted/tandem.service):
 
@@ -155,7 +170,15 @@ td daemon
 The daemon stays in the foreground. Edit files from another terminal and use
 ordinary jj operations through `td`. On another tailnet sandbox (`agent-b`),
 run `td clone https://forge.tailnet.ts.net/project ./project --workspace agent-b`
-directly—no bearer tokens or credential files are needed.
+directly—no bearer tokens or credential files are needed. For sparse workspaces
+add `--sparse <path>` to `td clone`. On a `tag:ci` runner with `statusWrite`,
+materialize a revision without a workspace and report checks:
+
+```bash
+td checkout https://forge.tailnet.ts.net/project ./ci --rev main --sparse services/api
+td checks report --server https://forge.tailnet.ts.net/project \
+  --name unit --status passed --rev main
+```
 
 ## Try a local S3 instance in Docker
 
