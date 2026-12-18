@@ -79,14 +79,13 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/heads", get(get_heads).post(update_heads))
         .route("/api/publish", post(publish_prepared))
         .route("/api/events", get(events))
-        .route("/api/tokens", post(mint_token))
         .route("/api/workspaces/{id}/writer", post(claim_writer_role))
         // Every route above, the handshake included. A server that answered
         // one question to an unauthenticated caller would be telling a
         // stranger which repo it is holding.
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::clone(&server),
-            require_bearer,
+            require_authority,
         ))
         .layer(DefaultBodyLimit::max(wire::MAX_REQUEST_BODY_BYTES))
         .with_state(server)
@@ -94,25 +93,62 @@ pub fn router(server: Arc<Server>) -> Router {
 
 // ─── Authentication ───────────────────────────────────────────────────────────
 
-/// Resolve the bearer once, and hand what it authorizes to the handler.
+/// Resolve the caller once, and hand what it authorizes to the handler.
 ///
-/// The handler gets an `Authority`, not a token: nothing downstream of here
-/// has to know what a token looks like, and nothing downstream can forget to
-/// check one.
-async fn require_bearer(
+/// The handler gets an `Authority`, not a credential: nothing downstream of
+/// here has to know how the identity was established, and nothing downstream
+/// can forget to check it.
+async fn require_authority(
     State(server): State<Arc<Server>>,
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> ApiResult<Response> {
     const CONTROL_BODY_MAX_BYTES: usize = 16 * 1024;
-    let presented = bearer_from_headers(request.headers())?.to_string();
-    let Some(authority) = server.authority_for(&presented) else {
-        tracing::debug!(path = %request.uri().path(), "refused an unauthenticated request");
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "the bearer token is unknown or has expired",
-        ));
+    let authority = if let Some(authority) = request
+        .extensions()
+        .get::<crate::auth::Authority>()
+        .cloned()
+    {
+        authority
+    } else {
+        let peer_addr = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0)
+            .or_else(|| {
+                request
+                    .extensions()
+                    .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
+                    .map(|info| info.0)
+            });
+        let context = crate::auth::authenticate_request(
+            &server.auth_mode,
+            peer_addr,
+            request.headers(),
+            None,
+        )
+        .await
+        .map_err(|(status, message)| {
+            tracing::debug!(
+                path = %request.uri().path(),
+                status = status.as_u16(),
+                "refused an unauthenticated request"
+            );
+            ApiError::new(status, message)
+        })?;
+        context.authority
     };
+
+    if request.method() != axum::http::Method::GET
+        && request.method() != axum::http::Method::HEAD
+        && authority.is_readonly()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "read-only authority cannot mutate a repository",
+        ));
+    }
+
     request.extensions_mut().insert(authority);
     let is_publish = request.method() == axum::http::Method::POST
         && matches!(request.uri().path(), "/api/heads" | "/api/publish");
@@ -180,30 +216,6 @@ fn requires_body_permit(method: &axum::http::Method) -> bool {
     )
 }
 
-/// The token out of `Authorization: Bearer …`, or the 401 that refuses it.
-fn bearer_from_headers(headers: &HeaderMap) -> ApiResult<&str> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "this endpoint needs an Authorization: Bearer token",
-            )
-        })?
-        .to_str()
-        .map_err(|_| ApiError::bad_request("Authorization is not text"))?;
-
-    raw.strip_prefix("Bearer ")
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Authorization must be a Bearer token",
-            )
-        })
-}
-
 /// The authority the middleware resolved for this request.
 ///
 /// It put one there for every route on this router, so a missing extension is
@@ -257,7 +269,7 @@ impl ApiError {
         }
     }
 
-    /// A publish that the token was not allowed to make is the client's
+    /// A publish that the caller was not allowed to make is the client's
     /// answer to keep, not a fault to retry: 403, with the reason the scope
     /// check gave. Everything else on that path is still a 500.
     fn from_publish(error: anyhow::Error) -> Self {
@@ -617,6 +629,12 @@ async fn publish_prepared(
             "workspace scope denied",
         ));
     }
+    authority.to_publish_authority().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "read-only authority cannot publish",
+        )
+    })?;
     tracing::debug!(
         rpc_method = "publishPrepared",
         objects = request.objects.len(),
@@ -652,16 +670,22 @@ async fn update_heads(
 ) -> ApiResult<Response> {
     let expected_version = expected_version_from_if_match(&headers)?;
     let authority = authority_of(&extensions)?.clone();
+    let publish_authority = authority.to_publish_authority().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "read-only authority cannot publish",
+        )
+    })?;
 
-    // The workspace a publish attributes itself to has to be the one the token
-    // speaks for. A publish that names no workspace attributes nothing, which
-    // any token may do — the view-diff check below is what actually decides
-    // what it is allowed to change.
+    // The workspace a publish attributes itself to has to be the one the
+    // caller speaks for. A publish that names no workspace attributes nothing,
+    // which any authority may do — the view-diff check below is what actually
+    // decides what it is allowed to change.
     if !request.workspace_id.is_empty() && !authority.may_act_for(&request.workspace_id) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             format!(
-                "this token does not speak for workspace {}",
+                "this identity does not speak for workspace {}",
                 request.workspace_id
             ),
         ));
@@ -713,7 +737,7 @@ async fn update_heads(
             new_for_call,
             expected_version,
             workspace_for_call,
-            &authority,
+            &publish_authority,
         )
     })
     .await
@@ -778,39 +802,7 @@ fn expected_version_from_if_match(headers: &HeaderMap) -> ApiResult<u64> {
         .ok_or_else(|| ApiError::bad_request(format!("If-Match {raw:?} is not a head version")))
 }
 
-// ─── Handlers: tokens and the writer role ─────────────────────────────────────
-
-/// `POST /api/tokens` — the admin token asking for a workspace-scoped one.
-async fn mint_token(
-    State(server): State<Arc<Server>>,
-    extensions: axum::http::Extensions,
-    Json(request): Json<wire::MintTokenBody>,
-) -> ApiResult<Json<wire::TokenBody>> {
-    if !authority_of(&extensions)?.is_admin() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "only the admin token may mint tokens",
-        ));
-    }
-    let workspace_id = request.workspace_id.trim().to_string();
-    if workspace_id.is_empty() {
-        return Err(ApiError::bad_request(
-            "POST /api/tokens needs the workspaceId the token is for",
-        ));
-    }
-    let ttl = request
-        .ttl_seconds
-        .map(std::time::Duration::from_secs)
-        .unwrap_or(crate::auth::DEFAULT_TOKEN_TTL);
-
-    tracing::info!(rpc_method = "mintToken", workspace_id = %workspace_id, "rpc request");
-    let body = blocking(&server, move |server| {
-        Ok(server.mint_token_sync(&workspace_id, ttl))
-    })
-    .await
-    .map_err(ApiError::internal)?;
-    Ok(Json(body))
-}
+// ─── Handlers: the writer role ────────────────────────────────────────────────
 
 /// `POST /api/workspaces/{id}/writer` — claiming or renewing the writer role.
 ///
@@ -826,7 +818,7 @@ async fn claim_writer_role(
     if !authority_of(&extensions)?.may_act_for(&workspace_id) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            format!("this token does not speak for workspace {workspace_id}"),
+            format!("this identity does not speak for workspace {workspace_id}"),
         ));
     }
     let holder = request.holder.trim().to_string();
@@ -936,7 +928,6 @@ mod admission_tests {
         let request = axum::http::Request::builder()
             .method("POST")
             .uri(uri)
-            .header(header::AUTHORIZATION, "Bearer router-admission-secret")
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from_stream(stream))
             .unwrap();
@@ -951,7 +942,7 @@ mod admission_tests {
         let server = super::super::Server::new_with_faults_and_budget(
             directory.path().to_path_buf(),
             None,
-            "router-admission-secret",
+            crate::auth::AuthMode::None,
             jj_tandem_repository::FaultPoints::inert(),
             Arc::new(jj_tandem_repository::StagingBudget::default()),
             bodies,
@@ -967,7 +958,6 @@ mod admission_tests {
             axum::http::Request::builder()
                 .method(method)
                 .uri(uri)
-                .header(header::AUTHORIZATION, "Bearer router-admission-secret")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .unwrap()
@@ -1040,7 +1030,6 @@ mod admission_tests {
         let request = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/api/workspaces/agent-a/writer")
-            .header(header::AUTHORIZATION, "Bearer router-admission-secret")
             .header(header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body))
             .unwrap();
@@ -1065,7 +1054,7 @@ mod admission_tests {
             let server = super::super::Server::new_with_faults_and_budget(
                 cache,
                 Some(bucket.to_str().unwrap()),
-                "router-admission-secret",
+                crate::auth::AuthMode::None,
                 faults.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
                 bodies.clone(),
@@ -1172,7 +1161,7 @@ mod admission_tests {
             let server = super::super::Server::new_with_faults_and_budget(
                 cache,
                 Some(bucket.to_str().unwrap()),
-                "router-admission-secret",
+                crate::auth::AuthMode::None,
                 fault.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
                 bodies.clone(),
@@ -1257,7 +1246,7 @@ mod admission_tests {
             let server = super::super::Server::new_with_faults_and_budget(
                 directory.path().to_path_buf(),
                 None,
-                "router-admission-secret",
+                crate::auth::AuthMode::None,
                 fault.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
                 bodies.clone(),
@@ -1279,7 +1268,6 @@ mod admission_tests {
             axum::http::Request::builder()
                 .method("POST")
                 .uri("/api/objects/file")
-                .header(header::AUTHORIZATION, "Bearer router-admission-secret")
                 .body(axum::body::Body::from_stream(stream))
                 .unwrap()
         };
@@ -1300,7 +1288,6 @@ mod admission_tests {
 
         let sse = axum::http::Request::builder()
             .uri("/api/events")
-            .header(header::AUTHORIZATION, "Bearer router-admission-secret")
             .body(axum::body::Body::empty())
             .unwrap();
         let response =
@@ -1407,5 +1394,93 @@ mod admission_tests {
         for task in queued {
             let _ = task.await;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tower::ServiceExt as _;
+
+    fn request(method: Method, uri: &str, body: Body, actor: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(actor) = actor {
+            builder = builder.header("x-tandem-as", actor);
+        }
+        builder.body(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn readonly_authority_reads_but_rejects_every_mutation_route() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = super::super::Server::new_with_faults_and_budget(
+            directory.path().to_path_buf(),
+            None,
+            crate::auth::AuthMode::None,
+            jj_tandem_repository::FaultPoints::inert(),
+            Arc::new(jj_tandem_repository::StagingBudget::default()),
+            Arc::new(tokio::sync::Semaphore::new(3)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(4)),
+        )
+        .unwrap();
+        let app = router(Arc::new(server));
+
+        for uri in ["/api/info", "/api/heads"] {
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, uri, Body::empty(), Some("readonly")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+        }
+        let sse = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/events", Body::empty(), Some("readonly")))
+            .await
+            .unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+
+        let mutating = [
+            ("/api/objects/file", "file bytes"),
+            ("/api/objects:batch", ""),
+            ("/api/ops", ""),
+            ("/api/ops:upload", ""),
+            ("/api/views", ""),
+            ("/api/heads", "{}"),
+            ("/api/publish", ""),
+            ("/api/workspaces/agent-a/writer", "{}"),
+        ];
+        for (uri, body) in mutating {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    uri,
+                    Body::from(body),
+                    Some("readonly"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "POST {uri}");
+        }
+
+        // A workspace authority is still allowed to reach its own writer route.
+        let response = app
+            .oneshot(request(
+                Method::POST,
+                "/api/workspaces/agent-a/writer",
+                Body::from(r#"{"holder":"daemon"}"#),
+                Some("workspace:agent-a"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

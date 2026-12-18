@@ -1,4 +1,4 @@
-//! The boolean switches tandem reads out of the environment.
+//! The switches tandem reads out of the environment.
 //!
 //! Several unrelated parts of the binary are turned on or off by an
 //! environment variable, and each one has to decide what counts as "on". They
@@ -11,6 +11,9 @@
 //! value out of a store configuration and fails on a spelling it does not
 //! know, which is the right answer for something a person typed and the wrong
 //! one for a switch that is simply off until it is set.
+
+/// Dev/test identity presented to an unauthenticated (`--auth none`) server.
+pub const AS_IDENTITY_ENV: &str = "TANDEM_AS";
 
 /// Whether an environment value means "on". An unset variable is off.
 pub fn flag_enabled(value: Option<&str>) -> bool {
@@ -25,6 +28,20 @@ pub fn flag_enabled(value: Option<&str>) -> bool {
 /// The same question, asked of the process environment.
 pub fn env_flag_enabled(name: &str) -> bool {
     flag_enabled(std::env::var(name).ok().as_deref())
+}
+
+/// The dev/test identity the client presents as `X-Tandem-As`, if set.
+///
+/// Trimmed and non-empty only: an empty value means no header, not an empty
+/// identity.
+pub fn as_identity() -> Option<String> {
+    parse_as_identity(std::env::var(AS_IDENTITY_ENV).ok().as_deref())
+}
+
+fn parse_as_identity(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -44,5 +61,20 @@ mod tests {
             assert!(!flag_enabled(Some(value)), "{value:?} must read as off");
         }
         assert!(!flag_enabled(None), "an unset variable must read as off");
+    }
+
+    #[test]
+    fn as_identity_trims_and_ignores_empty_values() {
+        assert_eq!(
+            parse_as_identity(Some("  workspace:agent-a \n")),
+            Some("workspace:agent-a".to_string())
+        );
+        assert_eq!(
+            parse_as_identity(Some("readonly")),
+            Some("readonly".to_string())
+        );
+        assert_eq!(parse_as_identity(Some("   ")), None);
+        assert_eq!(parse_as_identity(Some("")), None);
+        assert_eq!(parse_as_identity(None), None);
     }
 }

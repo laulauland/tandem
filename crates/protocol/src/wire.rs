@@ -177,30 +177,7 @@ pub struct ErrorBody {
     pub error: String,
 }
 
-// ─── Tokens and the writer role ───────────────────────────────────────────────
-
-/// `POST /api/tokens` — the admin token asking for a workspace-scoped one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MintTokenBody {
-    /// The workspace the new token speaks for.
-    pub workspace_id: String,
-    /// How long it should live. The server clamps it and answers with what it
-    /// actually granted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_seconds: Option<u64>,
-}
-
-/// What a mint answers with. The bearer appears here and nowhere else — the
-/// server writes it down nowhere, so this response is the only copy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TokenBody {
-    pub token: String,
-    pub workspace_id: String,
-    /// Seconds from the moment the server answered.
-    pub ttl_seconds: u64,
-}
+// ─── The writer role ─────────────────────────────────────────────────────────
 
 /// `POST /api/workspaces/{id}/writer` — claiming or renewing the writer role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

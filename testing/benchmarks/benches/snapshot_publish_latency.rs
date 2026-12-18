@@ -24,7 +24,6 @@
 //!       a real S3 API, which is the tier the stage's number is recorded from
 //!
 //!   TANDEM_BENCH_SERVER=https://tandem-bench.exe.xyz \
-//!   TANDEM_BENCH_TOKEN=tdma_… \
 //!       cargo bench --bench snapshot_publish_latency
 //!       a server that is already running somewhere else, with a bucket of its
 //!       own. This is the real-distance run: the two loopback tiers say what
@@ -71,10 +70,8 @@ const FILES_PER_ROUND: usize = 8;
 
 const WORKSPACE: &str = "bench";
 
-/// A server that is already running somewhere else, and the bearer it accepts.
-/// Both or neither: an address with no token cannot get past the handshake.
+/// A server that is already running somewhere else.
 const REMOTE_SERVER_ENV: &str = "TANDEM_BENCH_SERVER";
-const REMOTE_TOKEN_ENV: &str = "TANDEM_BENCH_TOKEN";
 
 #[derive(Debug, Serialize)]
 struct Report {
@@ -106,23 +103,16 @@ enum ServerUnderTest {
     /// Started here, killed when the bench ends.
     Spawned {
         addr: String,
-        token: String,
         _child: KillOnDrop,
     },
     /// Somebody else's, left alone.
-    Remote { addr: String, token: String },
+    Remote { addr: String },
 }
 
 impl ServerUnderTest {
     fn addr(&self) -> &str {
         match self {
             Self::Spawned { addr, .. } | Self::Remote { addr, .. } => addr,
-        }
-    }
-
-    fn token(&self) -> &str {
-        match self {
-            Self::Spawned { token, .. } | Self::Remote { token, .. } => token,
         }
     }
 
@@ -144,16 +134,13 @@ impl ServerUnderTest {
 /// `TANDEM_TEST_S3_BUCKET` names one and a directory otherwise.
 fn server_under_test(root: &Path, home: &Path) -> Result<(String, String, ServerUnderTest)> {
     if let Some(addr) = env_value(REMOTE_SERVER_ENV) {
-        let token = env_value(REMOTE_TOKEN_ENV).ok_or_else(|| {
-            anyhow!("{REMOTE_SERVER_ENV} is set, so {REMOTE_TOKEN_ENV} has to be too")
-        })?;
         // The bench did not choose this server's storage and cannot see it, so
         // both halves of the answer are the same disclaimer.
         let the_servers_own = "the server's own".to_string();
         return Ok((
             the_servers_own.clone(),
             the_servers_own,
-            ServerUnderTest::Remote { addr, token },
+            ServerUnderTest::Remote { addr },
         ));
     }
 
@@ -171,16 +158,14 @@ fn server_under_test(root: &Path, home: &Path) -> Result<(String, String, Server
             )
         }
     };
-    let admin_token = jj_tandem_server::generate_admin_token();
     let addr = free_addr()?;
-    let mut child = spawn_server(&repo, &addr, &bucket_spec, &admin_token, home)?;
-    wait_for_server(&addr, &mut child, Some(&admin_token))?;
+    let mut child = spawn_server(&repo, &addr, &bucket_spec, home)?;
+    wait_for_server(&addr, &mut child)?;
     Ok((
         tier,
         location,
         ServerUnderTest::Spawned {
             addr,
-            token: admin_token,
             _child: KillOnDrop(child),
         },
     ))
@@ -214,7 +199,6 @@ fn main() -> Result<()> {
     );
 
     let addr = server.addr().to_string();
-    let admin_token = server.token().to_string();
 
     // `tandem clone` is the product's own way in, and the thing that warms the
     // client cache. Measuring against a workspace built some other way would be
@@ -225,7 +209,7 @@ fn main() -> Result<()> {
         &workspace,
         &["clone", &addr, ".", "--workspace", WORKSPACE],
         &home,
-        &[("TANDEM_TOKEN".to_string(), admin_token)],
+        &[],
     )?;
     ensure_ok(&cloned, "clone the bench workspace")?;
 
@@ -353,7 +337,6 @@ fn spawn_server(
     repo: &Path,
     addr: &str,
     bucket_spec: &str,
-    admin_token: &str,
     home: &Path,
 ) -> Result<Child> {
     let mut cmd = Command::new(tandem_bin_path());
@@ -365,11 +348,13 @@ fn spawn_server(
         repo.to_string_lossy().as_ref(),
         "--bucket",
         bucket_spec,
+        "--single-repo",
+        "--auth",
+        "none",
         "--log-level",
         "error",
     ]);
     isolate_env(&mut cmd, home);
-    cmd.env("TANDEM_ADMIN_TOKEN", admin_token);
     cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
     cmd.spawn().context("spawn the bench's tandem server")
 }

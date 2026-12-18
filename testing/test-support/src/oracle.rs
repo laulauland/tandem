@@ -29,7 +29,6 @@ pub struct ApiHeads {
 pub fn api_heads(cluster: &Cluster) -> Result<ApiHeads> {
     let body: jj_tandem_protocol::wire::HeadsBody = http_client()?
         .get(format!("{}/api/heads", cluster.base_url()))
-        .bearer_auth(&cluster.admin_token)
         .send()
         .context("GET /api/heads")?
         .error_for_status()
@@ -50,7 +49,6 @@ pub fn api_object(cluster: &Cluster, kind: &str, id_hex: &str) -> Result<Vec<u8>
             "{}/api/objects/{kind}/{id_hex}",
             cluster.base_url()
         ))
-        .bearer_auth(&cluster.admin_token)
         .send()
         .context("GET /api/objects")?
         .error_for_status()

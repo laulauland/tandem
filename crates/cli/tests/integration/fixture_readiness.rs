@@ -25,7 +25,10 @@
 //! nothing to exclude, and a readiness check should not rest on which kernel is
 //! underneath it.
 //!
-//! One test per way, and each holds the readiness predicate to it.
+//! In the tokenless local mode the endpoint and status are the whole handshake:
+//! a single-repository server answers `/api/info` with 200, a forge origin
+//! answers `/healthz` with 200, and a socket connected to itself answers
+//! neither.
 
 #[cfg(target_os = "linux")]
 use std::net::TcpStream;
@@ -110,30 +113,36 @@ fn a_connect_that_succeeded_is_not_a_server_that_started() {
     );
 
     assert!(
-        !common::answers_the_tandem_protocol(socket, &addr, None),
+        !common::answers_the_tandem_protocol(socket, &addr),
         "a socket connected to itself was accepted as a started tandem server"
     );
 }
 
 #[test]
-fn somebody_elses_server_on_the_port_is_not_this_server() {
-    // The observed failure, reduced: a real tandem server, answering HTTP at
-    // the address this caller is waiting on, that this caller's server is not.
-    // A connect succeeds against it. So does a tokenless handshake. Only the
-    // token tells the two apart — every fixture generates its own, and a server
-    // that will not answer 200 to it is somebody else's.
-    let somebody_else = common::ServerFixture::start();
-
+fn a_server_answers_the_readiness_handshake() {
+    let fx = common::ServerFixture::start();
     assert!(
-        common::server_is_answering(&somebody_else.addr, Some(somebody_else.token())),
-        "the server does not answer its own token, so this test proves nothing"
+        common::server_is_answering(&fx.addr),
+        "the fixture's server does not answer the readiness handshake at {}",
+        fx.addr
     );
+}
 
-    let mine = jj_tandem_server::generate_admin_token();
+#[test]
+fn a_forge_origin_answers_the_readiness_handshake() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = common::isolated_home(tmp.path());
+    let repo = tmp.path().join("forge");
+    std::fs::create_dir_all(&repo).unwrap();
+    let addr = common::free_addr();
+    let mut child = common::spawn_forge_server(&repo, &addr, &[], &[], &home);
+    common::wait_for_forge_server(&addr, &mut child);
     assert!(
-        !common::server_is_answering(&somebody_else.addr, Some(&mine)),
-        "a server that refuses this caller's token was accepted as this caller's server"
+        common::server_is_answering(&addr),
+        "a forge origin does not answer the readiness handshake at {addr}"
     );
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -144,7 +153,7 @@ fn a_started_fixture_has_already_created_its_repository() {
     let fx = common::ServerFixture::start();
 
     assert!(
-        common::server_is_answering(&fx.addr, Some(fx.token())),
+        common::server_is_answering(&fx.addr),
         "the fixture returned a server that does not answer at {}",
         fx.addr
     );

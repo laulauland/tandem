@@ -23,7 +23,6 @@ struct Sample {
 struct Lane {
     mode: &'static str,
     url: String,
-    token: String,
     local: LocalPreparation,
     http: reqwest::blocking::Client,
     version: u64,
@@ -32,14 +31,11 @@ struct Lane {
 impl Lane {
     fn connect(mode: &'static str, prefix: &str) -> Result<Self> {
         let url = std::env::var(format!("{prefix}_URL")).context("missing experiment URL")?;
-        let token =
-            std::env::var(format!("{prefix}_TOKEN")).context("missing experiment credential")?;
-        let client = TandemClient::connect(&url, &token)?;
+        let client = TandemClient::connect(&url)?;
         let local = LocalPreparation::import(&client, "bench")?;
         Ok(Self {
             mode,
             url,
-            token,
             local,
             http: reqwest::blocking::Client::new(),
             version: client.get_heads_state()?.version,
@@ -61,7 +57,6 @@ impl Lane {
                 let response = self
                     .http
                     .post(format!("{}{path}", self.url))
-                    .bearer_auth(&self.token)
                     .header("If-Match", etag_for_version(self.version))
                     .header(
                         "Content-Type",
@@ -125,7 +120,7 @@ impl Lane {
             operation_id: change.request.heads.new_id.clone(),
         };
         // Validation deliberately outside the measured preparation/publish span.
-        let fresh = TandemClient::connect_with_cache(&self.url, &self.token, &[], None)?;
+        let fresh = TandemClient::connect_with_cache(&self.url, &[], None, None)?;
         verify_published(
             &fresh,
             "bench",
@@ -157,8 +152,8 @@ fn main() -> Result<()> {
         ] {
             let client = TandemClient::connect_with_cache(
                 &std::env::var(format!("{prefix}_URL"))?,
-                &std::env::var(format!("{prefix}_TOKEN"))?,
                 &[],
+                None,
                 None,
             )?;
             let commit = jj_lib::backend::CommitId::new(hex::from_hex(&std::env::var(format!(
@@ -204,27 +199,25 @@ fn run_concurrent() -> Result<()> {
         ("TANDEM_AGENT_B", "b", b"remote B exact\xff".as_slice()),
     ] {
         let url = std::env::var(format!("{prefix}_URL"))?;
-        let token = std::env::var(format!("{prefix}_TOKEN"))?;
-        let client = TandemClient::connect_with_cache(&url, &token, &[], None)?;
+        let client = TandemClient::connect_with_cache(&url, &[], None, None)?;
         let change = LocalPreparation::import(&client, name)?.prepare(payload)?;
-        lanes.push((url, token, client, change, name, payload));
+        lanes.push((url, client, change, name, payload));
     }
     ensure!(
         lanes[0].0 == lanes[1].0,
         "concurrency requires the same repository URL"
     );
-    let version = lanes[0].2.get_heads_state()?.version;
+    let version = lanes[0].1.get_heads_state()?.version;
     let barrier = std::sync::Barrier::new(2);
     let statuses = std::thread::scope(|scope| {
         let handles: Vec<_> = lanes
             .iter()
-            .map(|(url, token, _, change, _, _)| {
+            .map(|(url, _, change, _, _)| {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     let http = reqwest::blocking::Client::new();
                     barrier.wait();
                     http.post(format!("{url}/api/publish"))
-                        .bearer_auth(token)
                         .header("If-Match", etag_for_version(version))
                         .body(wire::encode_prepared_publish(&change.request))
                         .send()
@@ -237,12 +230,11 @@ fn run_concurrent() -> Result<()> {
             .collect::<Vec<_>>()
     });
     let mut commits = Vec::new();
-    for ((url, token, client, change, _, _), response) in lanes.iter().zip(statuses) {
+    for ((url, client, change, _, _), response) in lanes.iter().zip(statuses) {
         let status = response?.status();
         if status == reqwest::StatusCode::PRECONDITION_FAILED {
             let retry = reqwest::blocking::Client::new()
                 .post(format!("{url}/api/publish"))
-                .bearer_auth(token)
                 .header(
                     "If-Match",
                     etag_for_version(client.get_heads_state()?.version),
@@ -259,8 +251,8 @@ fn run_concurrent() -> Result<()> {
 
         commits.push(change.commit_id.hex());
     }
-    for (url, token, _, change, name, payload) in &lanes {
-        let fresh = TandemClient::connect_with_cache(url, token, &[], None)?;
+    for (url, _, change, name, payload) in &lanes {
+        let fresh = TandemClient::connect_with_cache(url, &[], None, None)?;
         verify_published(
             &fresh,
             name,
@@ -271,7 +263,7 @@ fn run_concurrent() -> Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"a_operation": lanes[0].3.request.heads.new_id, "b_operation": lanes[1].3.request.heads.new_id, "check":"concurrency","status":"passed","a_commit":commits[0],"b_commit":commits[1]})
+        serde_json::json!({"a_operation": lanes[0].2.request.heads.new_id, "b_operation": lanes[1].2.request.heads.new_id, "check":"concurrency","status":"passed","a_commit":commits[0],"b_commit":commits[1]})
     );
     Ok(())
 }

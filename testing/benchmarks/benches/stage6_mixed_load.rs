@@ -20,12 +20,10 @@ use tempfile::TempDir;
 
 struct Host {
     origin: String,
-    owner: String,
     namespace: String,
     child: Option<Child>,
     log: Option<PathBuf>,
     ssh_host: Option<String>,
-    local_secret: Option<String>,
 }
 impl Drop for Host {
     fn drop(&mut self) {
@@ -52,90 +50,69 @@ impl Host {
             }
             return Ok(Self {
                 origin: origin.trim_end_matches('/').to_string(),
-                owner: std::env::var("TANDEM_STAGE6_OWNER_TOKEN")
-                    .context("missing owner environment credential")?,
                 namespace: namespace()?,
                 child: None,
                 log: None,
                 ssh_host: Some(ssh_host),
-                local_secret: None,
             });
         }
         let addr = free_addr()?;
-        let local_secret = jj_tandem_server::generate_admin_token();
         let log_path = root.join("server.jsonl");
         let log = fs::File::create(&log_path)?;
+        let cache_root = root.join("server-cache");
+        fs::create_dir_all(&cache_root)?;
+        fs::create_dir_all(root.join("bucket"))?;
         let mut command = Command::new(tandem_bin_path());
         command
-            .args(["serve", "--hosted", "--listen", &addr, "--repo"])
-            .arg(root.join("server-cache"))
+            .args(["serve", "--auth", "none", "--listen", &addr, "--repo"])
+            .arg(&cache_root)
             .arg("--bucket")
             .arg(root.join("bucket"))
             .args(["--log-level", "trace", "--log-format", "json"]);
         isolate_env(&mut command, home);
         command
-            .env("TANDEM_ADMIN_TOKEN", &local_secret)
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         let child = command.spawn()?;
         let mut host = Self {
             origin: format!("http://{addr}"),
-            owner: String::new(),
             namespace: namespace()?,
             child: Some(child),
             log: Some(log_path),
             ssh_host: None,
-            local_secret: Some(local_secret),
         };
-        wait_for_server(&addr, host.child.as_mut().unwrap(), None)?;
-        // Authenticated mint proves readiness belongs to this newly spawned host.
-        host.owner = client()?
-            .post(format!("{}/api/owners", host.origin))
-            .bearer_auth(host.local_secret.as_ref().unwrap())
+        wait_for_server(&addr, host.child.as_mut().unwrap())?;
+        // Tokenless identity probe proves readiness belongs to this newly
+        // spawned forge.
+        client()?
+            .get(format!("{}/api/whoami", host.origin))
             .send()?
-            .error_for_status()?
-            .json::<Value>()?
-            .get("token")
-            .and_then(Value::as_str)
-            .context("owner response")?
-            .to_string();
+            .error_for_status()?;
         Ok(host)
     }
-    fn repository(&self, index: usize) -> String {
-        format!("{}/{}/load-{index:02}", self.origin, self.namespace)
+    fn repository_name(&self, index: usize) -> String {
+        format!("{}-load-{index:02}", self.namespace)
     }
-    fn provision(&self) -> Result<Vec<String>> {
+    fn repository(&self, index: usize) -> String {
+        format!("{}/repos/{}", self.origin, self.repository_name(index))
+    }
+    fn provision(&self) -> Result<()> {
         let client = client()?;
-        let mut tokens = Vec::new();
         for index in 0..10 {
-            let repository = self.repository(index);
+            let name = self.repository_name(index);
             client
-                .put(&repository)
-                .bearer_auth(&self.owner)
+                .post(format!("{}/api/repos", self.origin))
+                .json(&json!({"name": name}))
                 .send()?
                 .error_for_status()?;
-            let body = client
-                .post(format!("{repository}/api/tokens"))
-                .bearer_auth(&self.owner)
-                .json(&json!({"workspaceId":format!("load-{index:02}"),"ttlSeconds":7200}))
-                .send()?
-                .error_for_status()?
-                .json::<Value>()?;
-            tokens.push(
-                body.get("token")
-                    .and_then(Value::as_str)
-                    .context("scoped token response")?
-                    .to_string(),
-            );
         }
-        Ok(tokens)
+        Ok(())
     }
-    fn warm_all(&self, tokens: &[String]) -> Result<()> {
+    fn warm_all(&self) -> Result<()> {
         let client = client()?;
-        for (index, token) in tokens.iter().enumerate() {
+        for index in 0..10 {
             client
                 .get(format!("{}/api/info", self.repository(index)))
-                .bearer_auth(token)
                 .send()?
                 .error_for_status()?;
         }
@@ -177,18 +154,17 @@ impl Host {
                 .context("local origin")?;
             let mut command = Command::new(tandem_bin_path());
             command
-                .args(["serve", "--hosted", "--listen", addr, "--repo"])
+                .args(["serve", "--auth", "none", "--listen", addr, "--repo"])
                 .arg(root.join("server-cache"))
                 .arg("--bucket")
                 .arg(root.join("bucket"))
                 .args(["--log-level", "trace", "--log-format", "json"]);
             isolate_env(&mut command, home);
             command
-                .env("TANDEM_ADMIN_TOKEN", self.local_secret.as_ref().unwrap())
                 .stdout(Stdio::from(log.try_clone()?))
                 .stderr(Stdio::from(log));
             *child = command.spawn()?;
-            wait_for_server(addr, child, None)?;
+            wait_for_server(addr, child)?;
         } else {
             let status = Command::new("ssh")
                 .args([
@@ -273,9 +249,6 @@ impl Host {
             }
             String::from_utf8(output.stdout)?
         };
-        if text.contains(&self.owner) {
-            bail!("credential appeared in journal; refusing report");
-        }
         let mut lock_wait = Vec::new();
         let mut lock_hold = Vec::new();
         let mut admission_wait = Vec::new();
@@ -368,7 +341,6 @@ fn client() -> Result<Client> {
 }
 fn measure_idle(
     host: &Host,
-    tokens: &[String],
     repositories: usize,
     count: usize,
 ) -> Result<Value> {
@@ -379,7 +351,6 @@ fn measure_idle(
     for index in 0..count {
         let tx = tx.clone();
         let url = format!("{}/api/events", host.repository(index % repositories));
-        let token = tokens[index % repositories].clone();
         threads.push(thread::spawn(move || {
             let result = (|| -> Result<Response> {
                 Ok(Client::builder()
@@ -387,7 +358,6 @@ fn measure_idle(
                     .http1_only()
                     .build()?
                     .get(url)
-                    .bearer_auth(token)
                     .send()?
                     .error_for_status()?)
             })();
@@ -444,7 +414,7 @@ fn main() -> Result<()> {
     let root = TempDir::new()?;
     let home = isolated_home(root.path())?;
     let mut host = Host::start(root.path(), &home)?;
-    let tokens = host.provision()?;
+    host.provision()?;
     let counts = match std::env::var("TANDEM_STAGE6_IDLE_CONNECTIONS") {
         Ok(raw) => vec![raw.parse::<usize>()?],
         Err(_) => vec![1, 10, 100],
@@ -455,13 +425,13 @@ fn main() -> Result<()> {
     let mut idle = Vec::new();
     for repositories in [1, 10] {
         for count in &counts {
-            idle.push(measure_idle(&host, &tokens, repositories, *count)?);
+            idle.push(measure_idle(&host, repositories, *count)?);
         }
     }
     let active = if std::env::var("TANDEM_STAGE6_SKIP_ACTIVE").as_deref() == Ok("1") {
         Vec::new()
     } else {
-        measure_active(&mut host, &tokens, root.path(), &home)?
+        measure_active(&mut host, root.path(), &home)?
     };
     let report = json!({"generated_at_epoch_secs":bench_support::now_epoch_secs(),"host":host.origin,"namespace":host.namespace,"idle":idle,"active":active,"limitations":["Filesystem event generation is open-loop; snapshot scheduling uses the declared one-second benchmark policy.","Stage 5 bucket trace coverage is scoped, not total traffic."]});
     let artifact = write_json_artifact("stage6-mixed-load.json", &report)?;
@@ -630,7 +600,6 @@ fn small_writer(
 }
 fn measure_active(
     host: &mut Host,
-    tokens: &[String],
     root: &Path,
     home: &Path,
 ) -> Result<Vec<Value>> {
@@ -646,7 +615,7 @@ fn measure_active(
     };
     let mut reports = Vec::new();
     for profile in profiles {
-        host.warm_all(tokens)?;
+        host.warm_all()?;
         let (offset, interval, duration) = match profile.as_str() {
             "burst" => (0, Duration::from_millis(200), Duration::from_secs(240)),
             "steady" => (4, Duration::from_secs(5), Duration::from_secs(200)),
@@ -670,7 +639,7 @@ fn measure_active(
                     &format!("load-{index:02}"),
                 ],
                 home,
-                &[("TANDEM_TOKEN".to_string(), tokens[index].clone())],
+                &[],
             )?;
             bench_support::ensure_ok(&output, "clone load workspace")?;
             workspaces.push(workspace);

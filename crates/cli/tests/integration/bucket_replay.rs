@@ -329,9 +329,6 @@ fn up_on_an_empty_directory_materializes_and_serves() {
     let sock = common::control_socket_path(tmp.path());
     let sock_str = sock.to_str().unwrap();
     let addr = common::free_addr();
-    // Fixed across both lives of the daemon: the workspace keeps the token it
-    // was given, and a restart has to keep accepting it.
-    let admin_token = jj_tandem_server::generate_admin_token();
 
     let up = |repo: &Path| {
         common::run_tandem_in(
@@ -348,8 +345,6 @@ fn up_on_an_empty_directory_materializes_and_serves() {
                 tmp.path().join("daemon.log").to_str().unwrap(),
                 "--bucket",
                 &bucket_spec,
-                "--admin-token",
-                &admin_token,
             ],
             &home,
         )
@@ -376,11 +371,7 @@ fn up_on_an_empty_directory_materializes_and_serves() {
     // ── First life: an empty directory and an empty bucket ────────────
     std::fs::create_dir_all(&repo).expect("create repo dir");
     common::assert_ok(&up(&repo), "tandem up on an empty directory");
-    common::wait_for_addr(
-        &addr,
-        std::time::Duration::from_secs(10),
-        Some(&admin_token),
-    );
+    common::wait_for_addr(&addr, std::time::Duration::from_secs(10));
 
     let first = status();
     assert_eq!(
@@ -397,16 +388,7 @@ fn up_on_an_empty_directory_materializes_and_serves() {
     common::assert_ok(
         &common::run_tandem_in(
             &ws,
-            &[
-                "init",
-                "--server",
-                &addr,
-                "--token",
-                &admin_token,
-                "--workspace",
-                "agent-a",
-                ".",
-            ],
+            &["init", "--server", &addr, "--workspace", "agent-a", "."],
             &home,
         ),
         "tandem init",
@@ -421,11 +403,7 @@ fn up_on_an_empty_directory_materializes_and_serves() {
     // ── Second life: the same bucket, no directory at all ─────────────
     std::fs::remove_dir_all(&repo).expect("remove the server repo directory");
     common::assert_ok(&up(&repo), "tandem up on a destroyed directory");
-    common::wait_for_addr(
-        &addr,
-        std::time::Duration::from_secs(10),
-        Some(&admin_token),
-    );
+    common::wait_for_addr(&addr, std::time::Duration::from_secs(10));
 
     let second = status();
     assert_eq!(

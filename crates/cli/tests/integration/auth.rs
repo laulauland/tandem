@@ -1,81 +1,395 @@
-//! Bearer tokens and the writer role, from the outside.
+//! Tailscale capability authentication and workspace scope, from the outside.
 //!
-//! Three things are checked here, all of them over real HTTP against a real
-//! `tandem serve`:
-//!
-//! * Nothing is readable without a token, and the admin token is the only one
-//!   that mints others.
-//! * A workspace token's authority is the diff its publish makes to the view:
-//!   its own namespace yes, `main` and somebody else's workspace no.
-//! * The writer role is claimed, renewed, contested and handed over when the
-//!   claim behind it runs out.
+//! A real Unix-socket mock `tailscaled` answers `WhoIs` lookups for four
+//! peers: a human admin, a tagged workspace agent, a tagged read-only CI
+//! runner, and an unknown tagged node. A loopback proxy adds `X-Forwarded-For`
+//! per persona so CLI commands and raw HTTP share the same identities without
+//! a real Tailscale daemon.
 
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::View;
+use jj_lib::ref_name::WorkspaceNameBuf;
+use prost::Message as _;
 
 use crate::common;
 
-#[test]
-fn foreground_server_requires_an_explicit_admin_token_without_logging_secrets() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = common::isolated_home(tmp.path());
-    let help = common::run_tandem_in(tmp.path(), &["--help"], &home);
-    assert!(help.status.success());
-    let help = common::stdout_str(&help);
-    assert!(help.contains("Required for `td serve`"), "{help}");
-    assert!(!help.contains("`td serve` logs it"), "{help}");
-    assert!(help.contains("`td init`, `td clone`, and"), "{help}");
-    assert!(!help.contains("      tandem "), "{help}");
-    assert!(help.contains("      td file show"), "{help}");
-    for flag in ["--version", "-V"] {
-        let version = common::run_tandem_in(tmp.path(), &[flag], &home);
-        common::assert_ok(&version, "offline td version");
-        assert_eq!(
-            common::stdout_str(&version),
-            format!("td {}\n", env!("CARGO_PKG_VERSION"))
-        );
-    }
-    let mut command = std::process::Command::new(common::tandem_bin());
-    common::isolate_env(&mut command, &home);
-    // An invalid address also bounds the old behavior: it used to generate and
-    // log a bearer before failing to bind, rather than rejecting missing auth.
-    let output = command
-        .env_remove("TANDEM_ADMIN_TOKEN")
-        .args([
-            "serve",
-            "--repo",
-            tmp.path().join("repo").to_str().unwrap(),
-            "--listen",
-            "invalid-address",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("serve requires TANDEM_ADMIN_TOKEN"),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains("tdma_"),
-        "a generated bearer reached the logs"
-    );
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("tdma_"));
-    assert!(
-        !tmp.path().join("repo").exists(),
-        "missing credentials must fail before repository creation"
-    );
+const CAP_KEY: &str = "tandem.test/cap/forge";
+const ADMIN_IP: &str = "100.64.0.2";
+const AGENT_IP: &str = "100.64.0.3";
+const CI_IP: &str = "100.64.0.4";
+const UNKNOWN_IP: &str = "100.64.0.5";
+
+// ─── Mock tailscaled ──────────────────────────────────────────────────────────
+
+struct MockTailscale {
+    _dir: tempfile::TempDir,
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
 }
 
-/// `POST` a JSON body with a bearer, and hand back the status and the body.
-fn post_json(
+impl MockTailscale {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("tailscaled.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread::spawn(move || serve_whois(stream));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            _dir: dir,
+            socket,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn socket_string(&self) -> String {
+        self.socket.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for MockTailscale {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn whois_body(peer_ip: &str) -> String {
+    match peer_ip {
+        ADMIN_IP => format!(
+            r#"{{
+                "Node": {{"ComputedName": "admin-laptop", "Name": "admin-laptop.tailnet.ts.net.", "Tags": []}},
+                "UserProfile": {{"LoginName": "admin@example.com"}},
+                "CapMap": {{"{CAP_KEY}": [{{"role": "admin", "repos": ["*"]}}]}}
+            }}"#
+        ),
+        AGENT_IP => format!(
+            r#"{{
+                "Node": {{"ComputedName": "agent-7", "Name": "agent-7.tailnet.ts.net.", "Tags": ["tag:agent"]}},
+                "CapMap": {{"{CAP_KEY}": [{{"role": "workspace", "repos": ["*"], "workspace": "$node"}}]}}
+            }}"#
+        ),
+        CI_IP => format!(
+            r#"{{
+                "Node": {{"ComputedName": "ci-runner", "Name": "ci-runner.tailnet.ts.net.", "Tags": ["tag:ci"]}},
+                "CapMap": {{"{CAP_KEY}": [{{"role": "readonly", "repos": ["*"]}}]}}
+            }}"#
+        ),
+        _ => format!(
+            r#"{{
+                "Node": {{"ComputedName": "database-node", "Name": "database-node.tailnet.ts.net.", "Tags": ["tag:database"]}},
+                "UserProfile": {{"LoginName": "someone@example.com"}},
+                "CapMap": {{"{CAP_KEY}": []}}
+            }}"#
+        ),
+    }
+}
+
+fn serve_whois(mut stream: UnixStream) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let text = String::from_utf8_lossy(&request);
+    let peer_ip = text
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("/localapi/v0/whois?addr="))
+        .and_then(|addr| addr.rsplit_once(':').map(|(host, _)| host.to_string()))
+        .unwrap_or_default();
+    let body = whois_body(&peer_ip);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+// ─── Loopback persona proxy ───────────────────────────────────────────────────
+
+struct PersonaProxy {
+    addr: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PersonaProxy {
+    fn start(server_addr: &str, forwarded_for: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let server = server_addr.to_string();
+        let forwarded_for = forwarded_for.to_string();
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let server = server.clone();
+                        let forwarded_for = forwarded_for.clone();
+                        thread::spawn(move || handle_proxy_connection(stream, &server, &forwarded_for));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for PersonaProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_proxy_connection(mut client: TcpStream, server: &str, forwarded_for: &str) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match client.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => {
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).to_string();
+    let content_length = head_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && client.read_exact(&mut body).is_err() {
+        return;
+    }
+
+    let mut lines = head_text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut forwarded = format!("{request_line}\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "x-forwarded-for" | "connection" | "tailscale-user-login" | "tailscale-node-name"
+        ) {
+            continue;
+        }
+        forwarded.push_str(line);
+        forwarded.push_str("\r\n");
+    }
+    forwarded.push_str(&format!(
+        "X-Forwarded-For: {forwarded_for}\r\nConnection: close\r\n\r\n"
+    ));
+
+    let Ok(mut upstream) = TcpStream::connect(server) else {
+        return;
+    };
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
+    if upstream.write_all(forwarded.as_bytes()).is_err() {
+        return;
+    }
+    if !body.is_empty() && upstream.write_all(&body).is_err() {
+        return;
+    }
+    let mut response = Vec::new();
+    let _ = upstream.read_to_end(&mut response);
+    let _ = client.write_all(&response);
+    let _ = client.flush();
+    let _ = client.shutdown(Shutdown::Both);
+}
+
+// ─── Fixture ──────────────────────────────────────────────────────────────────
+
+struct ServerGuard {
+    child: Child,
+    addr: String,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct TailscaleFixture {
+    server: ServerGuard,
+    admin: PersonaProxy,
+    agent: PersonaProxy,
+    ci: PersonaProxy,
+    unknown: PersonaProxy,
+    _mock: MockTailscale,
+    home: PathBuf,
+    tmp: tempfile::TempDir,
+}
+
+impl TailscaleFixture {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = common::isolated_home(tmp.path());
+        let bucket = tmp.path().join("bucket");
+        let cache = tmp.path().join("forge-cache");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let mock = MockTailscale::start();
+        let addr = common::free_addr();
+        let bucket_text = bucket.to_string_lossy().into_owned();
+        let socket = mock.socket_string();
+        let mut child = common::spawn_forge_server(
+            &cache,
+            &addr,
+            &[
+                "--auth",
+                "tailscale",
+                "--tailscale-socket",
+                &socket,
+                "--cap-key",
+                CAP_KEY,
+                "--bucket",
+                &bucket_text,
+            ],
+            &[],
+            &home,
+        );
+        common::wait_for_forge_server(&addr, &mut child);
+        let server = ServerGuard { child, addr };
+        let admin = PersonaProxy::start(&server.addr, ADMIN_IP);
+        let agent = PersonaProxy::start(&server.addr, AGENT_IP);
+        let ci = PersonaProxy::start(&server.addr, CI_IP);
+        let unknown = PersonaProxy::start(&server.addr, UNKNOWN_IP);
+        Self {
+            server,
+            admin,
+            agent,
+            ci,
+            unknown,
+            _mock: mock,
+            home,
+            tmp,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        common::run_tandem_in(self.tmp.path(), args, &self.home)
+    }
+
+    fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+        common::run_tandem_in_with_env(self.tmp.path(), args, env, &self.home)
+    }
+}
+
+fn parse_json(output: &std::process::Output, context: &str) -> serde_json::Value {
+    common::assert_ok(output, context);
+    let text = common::stdout_str(output);
+    serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "{context}: invalid JSON: {error}\nstdout:\n{text}\nstderr:\n{}",
+            common::stderr_str(output)
+        )
+    })
+}
+
+// ─── Raw HTTP helpers with persona selection ──────────────────────────────────
+
+fn raw_get(addr: &str, path: &str, forwarded_for: &str) -> reqwest::blocking::Response {
+    raw_get_with_headers(addr, path, &[("X-Forwarded-For", forwarded_for)])
+}
+
+fn raw_get_with_headers(
     addr: &str,
-    token: &str,
     path: &str,
+    headers: &[(&str, &str)],
+) -> reqwest::blocking::Response {
+    let mut request = common::http_client()
+        .get(common::api_url(addr, path))
+        .timeout(Duration::from_secs(10));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.send().unwrap_or_else(|err| panic!("GET {path}: {err}"))
+}
+
+fn post_json_with_headers(
+    addr: &str,
+    path: &str,
+    headers: &[(&str, &str)],
     body: serde_json::Value,
 ) -> (u16, serde_json::Value) {
-    let response = common::http_client()
+    let mut request = common::http_client()
         .post(common::api_url(addr, path))
-        .bearer_auth(token)
+        .timeout(Duration::from_secs(10));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request
         .json(&body)
         .send()
         .unwrap_or_else(|err| panic!("POST {path}: {err}"));
@@ -85,200 +399,16 @@ fn post_json(
     (status, json)
 }
 
-/// A workspace-scoped token for `workspace`, minted by the admin token.
-fn mint(addr: &str, admin: &str, workspace: &str, ttl_seconds: Option<u64>) -> String {
-    let mut body = serde_json::json!({ "workspaceId": workspace });
-    if let Some(ttl) = ttl_seconds {
-        body["ttlSeconds"] = serde_json::json!(ttl);
-    }
-    let (status, minted) = post_json(addr, admin, "/api/tokens", body);
-    assert_eq!(status, 200, "minting a token for {workspace}: {minted}");
-    assert_eq!(minted["workspaceId"], workspace);
-    minted["token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no token in {minted}"))
-        .to_string()
-}
-
-// ─── Authentication ───────────────────────────────────────────────────────────
-
-#[test]
-fn every_endpoint_wants_a_bearer_and_refuses_a_wrong_one() {
-    let fx = common::ServerFixture::start();
-    let client = common::http_client();
-
-    for path in ["/api/info", "/api/heads", "/api/events"] {
-        let bare = client
-            .get(common::api_url(&fx.addr, path))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .expect("send without a token");
-        assert_eq!(
-            bare.status().as_u16(),
-            401,
-            "GET {path} answered a caller with no token"
-        );
-
-        let wrong = client
-            .get(common::api_url(&fx.addr, path))
-            .bearer_auth("tdma_not-the-one")
-            .timeout(Duration::from_secs(5))
-            .send()
-            .expect("send with a wrong token");
-        assert_eq!(
-            wrong.status().as_u16(),
-            401,
-            "GET {path} answered a caller with a made-up token"
-        );
-    }
-
-    // And the same request with the real token is fine, so the 401s above are
-    // about the token rather than about the endpoint.
-    let ok = common::api_get(&fx.addr, fx.token(), "/api/info");
-    assert!(ok.status().is_success());
-}
-
-#[test]
-fn only_the_admin_token_mints_workspace_tokens() {
-    let fx = common::ServerFixture::start();
-
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-    assert!(
-        agent_a.starts_with("tdmw_"),
-        "a workspace token should say what it is: {agent_a}"
-    );
-
-    // The minted token is good for reading.
-    let info = common::api_get(&fx.addr, &agent_a, "/api/info");
-    assert!(info.status().is_success());
-
-    // It is not good for minting.
-    let (status, body) = post_json(
-        &fx.addr,
-        &agent_a,
-        "/api/tokens",
-        serde_json::json!({ "workspaceId": "agent-b" }),
-    );
-    assert_eq!(status, 403, "a workspace token minted a token: {body}");
-
-    // An expired token authorizes nothing at all.
-    let expired = mint(&fx.addr, fx.token(), "agent-a", Some(0));
-    let refused = common::http_client()
-        .get(common::api_url(&fx.addr, "/api/info"))
-        .bearer_auth(&expired)
-        .send()
-        .expect("send with an expired token");
-    assert_eq!(refused.status().as_u16(), 401, "an expired token was taken");
-}
-
-// ─── What a workspace token may publish ───────────────────────────────────────
-
-/// The authority matrix, driven through jj: the same bookmark command three
-/// times, differing only in the name it uses.
-#[test]
-fn a_workspace_token_publishes_in_its_own_namespace_and_nowhere_else() {
-    let fx = common::ServerFixture::start();
-    let workspace = fx.init_workspace("agent-a", Some("agent-a"));
-    let home = fx.home.clone();
-
-    // Something to point a bookmark at.
-    std::fs::write(workspace.join("a.txt"), b"agent-a was here\n").unwrap();
-    common::assert_ok(
-        &common::run_tandem_in(&workspace, &["describe", "-m", "agent-a work"], &home),
-        "describe",
-    );
-
-    // Its own namespace: allowed.
-    common::assert_ok(
-        &common::run_tandem_in(
-            &workspace,
-            &["bookmark", "create", "agent-a/task-42", "-r", "@"],
-            &home,
-        ),
-        "a bookmark in its own namespace",
-    );
-
-    // `main`: refused, and the refusal says why.
-    let main = common::run_tandem_in(
-        &workspace,
-        &["bookmark", "create", "main", "-r", "@"],
-        &home,
-    );
-    assert!(
-        !main.status.success(),
-        "a workspace token moved main\nstdout:\n{}\nstderr:\n{}",
-        common::stdout_str(&main),
-        common::stderr_str(&main)
-    );
-    let stderr = common::stderr_str(&main);
-    assert!(
-        stderr.contains("403") && stderr.contains("main"),
-        "the refusal should name the bookmark it refused:\n{stderr}"
-    );
-
-    // Somebody else's namespace: refused too.
-    let foreign = common::run_tandem_in(
-        &workspace,
-        &["bookmark", "create", "agent-b/task-1", "-r", "@"],
-        &home,
-    );
-    assert!(
-        !foreign.status.success(),
-        "a workspace token wrote in another workspace's namespace\nstdout:\n{}\nstderr:\n{}",
-        common::stdout_str(&foreign),
-        common::stderr_str(&foreign)
-    );
-
-    // The one that was allowed is the one that is there.
-    let list = common::run_tandem_in(&workspace, &["bookmark", "list"], &home);
-    common::assert_ok(&list, "bookmark list");
-    let text = common::stdout_str(&list);
-    assert!(text.contains("agent-a/task-42"), "bookmarks:\n{text}");
-    assert!(!text.contains("agent-b/task-1"), "bookmarks:\n{text}");
-}
-
-#[test]
-fn a_workspace_token_may_not_publish_as_another_workspace() {
-    let fx = common::ServerFixture::start();
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-
-    let head = common::api_get(&fx.addr, fx.token(), "/api/heads");
-    let heads: serde_json::Value = head.json().expect("decode /api/heads");
-    let version = heads["version"].as_u64().expect("version");
-    let head_id = heads["heads"][0].as_str().expect("a head").to_string();
-
-    let response = common::http_client()
-        .post(common::api_url(&fx.addr, "/api/heads"))
-        .bearer_auth(&agent_a)
-        .header(reqwest::header::IF_MATCH, format!("\"{version}\""))
-        .json(&serde_json::json!({
-            "oldIds": [head_id],
-            "newId": head_id,
-            "workspaceId": "agent-b",
-        }))
-        .send()
-        .expect("POST /api/heads");
-    let status = response.status().as_u16();
-    let body = response.text().unwrap_or_default();
-    assert_eq!(
-        status, 403,
-        "agent-a published under agent-b's name: {body}"
-    );
-}
-
-// ─── The publish check, from the wrong end ────────────────────────────────────
-
-/// `POST` raw bytes with a bearer, and hand back the status and one header.
 fn post_bytes(
     addr: &str,
-    token: &str,
+    forwarded_for: &str,
     path: &str,
     body: Vec<u8>,
     id_header: &str,
 ) -> (u16, Option<String>) {
     let response = common::http_client()
         .post(common::api_url(addr, path))
-        .bearer_auth(token)
+        .header("X-Forwarded-For", forwarded_for)
         .body(body)
         .send()
         .unwrap_or_else(|err| panic!("POST {path}: {err}"));
@@ -291,57 +421,57 @@ fn post_bytes(
     (status, id)
 }
 
-/// The view of the server's first operation head, decoded.
-fn head_view(addr: &str, token: &str) -> (u64, String, jj_lib::op_store::View) {
-    use prost::Message as _;
-
-    let heads: serde_json::Value = common::api_get(addr, token, "/api/heads")
-        .json()
-        .expect("decode /api/heads");
+fn head_view(addr: &str, repo: &str, forwarded_for: &str) -> (u64, String, View) {
+    let heads_response = raw_get(addr, &format!("/repos/{repo}/api/heads"), forwarded_for);
+    assert_eq!(heads_response.status().as_u16(), 200, "GET heads");
+    let heads: serde_json::Value = heads_response.json().expect("decode heads");
     let version = heads["version"].as_u64().expect("version");
     let head_id = heads["heads"][0].as_str().expect("a head").to_string();
 
-    let op_bytes = common::api_get(addr, token, &format!("/api/ops/{head_id}"))
-        .bytes()
-        .expect("read the head operation");
+    let op_response = raw_get(
+        addr,
+        &format!("/repos/{repo}/api/ops/{head_id}"),
+        forwarded_for,
+    );
+    assert_eq!(op_response.status().as_u16(), 200, "GET operation");
+    let op_bytes = op_response.bytes().expect("read operation");
     let op = jj_tandem_jj::protos::simple_op_store::Operation::decode(&*op_bytes)
-        .expect("decode the head operation");
+        .expect("decode operation");
     let view_hex = jj_tandem_protocol::hex::to_hex(&op.view_id);
 
-    let view_bytes = common::api_get(addr, token, &format!("/api/views/{view_hex}"))
-        .bytes()
-        .expect("read the head view");
-    let view_proto =
-        jj_tandem_jj::protos::simple_op_store::View::decode(&*view_bytes).expect("decode the head view");
-    let view = jj_tandem_jj::proto_convert::view_from_proto(view_proto).expect("convert the view");
-
+    let view_response = raw_get(
+        addr,
+        &format!("/repos/{repo}/api/views/{view_hex}"),
+        forwarded_for,
+    );
+    assert_eq!(view_response.status().as_u16(), 200, "GET view");
+    let view_bytes = view_response.bytes().expect("read view");
+    let view = jj_tandem_jj::proto_convert::view_from_proto(
+        jj_tandem_jj::protos::simple_op_store::View::decode(&*view_bytes)
+            .expect("decode view proto"),
+    )
+    .expect("convert view");
     (version, head_id, view)
 }
 
-/// Write a view, then an operation carrying it, and hand back both ids.
-///
-/// Neither route asks what the caller is entitled to, because neither route
-/// changes what the server serves — this is what makes the base for the
-/// publish check something the server has to choose for itself.
 fn fabricate(
     addr: &str,
-    token: &str,
-    view: &jj_lib::op_store::View,
+    repo: &str,
+    forwarded_for: &str,
+    view: &View,
     parents: Vec<String>,
     description: &str,
 ) -> String {
-    use prost::Message as _;
-
     let view_proto = jj_tandem_jj::proto_convert::view_to_proto(view);
     let (status, view_id) = post_bytes(
         addr,
-        token,
-        "/api/views",
+        forwarded_for,
+        &format!("/repos/{repo}/api/views"),
         view_proto.encode_to_vec(),
         jj_tandem_protocol::wire::HEADER_VIEW_ID,
     );
-    assert_eq!(status, 200, "a workspace token could not write a view");
-    let view_id = view_id.expect("the view id header");
+    assert_eq!(status, 200, "write view for fabricated operation");
+    let view_id = view_id.expect("view id header");
 
     let mut metadata = jj_tandem_jj::protos::simple_op_store::OperationMetadata {
         description: description.to_string(),
@@ -363,30 +493,27 @@ fn fabricate(
     };
     let (status, op_id) = post_bytes(
         addr,
-        token,
-        "/api/ops",
+        forwarded_for,
+        &format!("/repos/{repo}/api/ops"),
         op_proto.encode_to_vec(),
         jj_tandem_protocol::wire::HEADER_OPERATION_ID,
     );
-    assert_eq!(
-        status, 200,
-        "a workspace token could not write an operation"
-    );
-    op_id.expect("the operation id header")
+    assert_eq!(status, 200, "write operation for fabricated publish");
+    op_id.expect("operation id header")
 }
 
-/// Publish `new_id` as the head that replaces `old_id`.
 fn publish(
     addr: &str,
-    token: &str,
+    repo: &str,
+    forwarded_for: &str,
     version: u64,
     old_id: &str,
     new_id: &str,
     workspace: &str,
 ) -> (u16, String) {
     let response = common::http_client()
-        .post(common::api_url(addr, "/api/heads"))
-        .bearer_auth(token)
+        .post(common::api_url(addr, &format!("/repos/{repo}/api/heads")))
+        .header("X-Forwarded-For", forwarded_for)
         .header(reqwest::header::IF_MATCH, format!("\"{version}\""))
         .json(&serde_json::json!({
             "oldIds": [old_id],
@@ -394,492 +521,593 @@ fn publish(
             "workspaceId": workspace,
         }))
         .send()
-        .expect("POST /api/heads");
+        .expect("POST heads");
     let status = response.status().as_u16();
     (status, response.text().unwrap_or_default())
 }
 
-/// The op-store routes accept anything well-formed, so an operation is not
-/// evidence of anything until the server has published it.
-///
-/// The attack this pins: agent-a writes an operation whose view moves `main`
-/// (or somebody else's working copy), never publishes *it*, and publishes a
-/// child of it instead — hoping the check reads its base out of the parent and
-/// concludes that `main` was already there. A parent only counts as a base once
-/// the server has published it, so the publish is refused at the parent and
-/// never gets as far as reading its view.
+fn create_project_repo(fx: &TailscaleFixture) {
+    let output = fx.run(&[
+        "repo",
+        "create",
+        "--server",
+        &fx.admin.addr,
+        "project",
+    ]);
+    common::assert_ok(&output, "td repo create project as admin");
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
 #[test]
-fn a_fabricated_parent_operation_does_not_widen_what_a_token_may_publish() {
-    use jj_lib::op_store::RefTarget;
-    use jj_lib::ref_name::{RefNameBuf, WorkspaceNameBuf};
+fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
+    let fx = TailscaleFixture::start();
+    let server_addr = fx.server.addr.clone();
 
-    let fx = common::ServerFixture::start();
-    let agent_a_dir = fx.init_workspace("agent-a", Some("agent-a"));
-    let agent_b_dir = fx.init_workspace("agent-b", Some("agent-b"));
-    let home = fx.home.clone();
+    // ── 1. Human peer: admin identity, create repo, clone, publish, main ──
+    let who = parse_json(
+        &fx.run(&["whoami", "--server", &fx.admin.addr, "--json"]),
+        "human whoami",
+    );
+    assert_eq!(who["identity"], "admin@example.com");
+    assert_eq!(who["nodeName"], "admin-laptop");
+    assert_eq!(who["authMode"], "tailscale");
+    assert_eq!(who["role"], "admin");
+    assert_eq!(who["workspace"], serde_json::Value::Null);
+    assert_eq!(who["repos"], serde_json::json!(["*"]));
 
-    // Both agents have a commit, so there is something to point a bookmark at
-    // and something of agent-b's to steal.
-    for (dir, text) in [(&agent_a_dir, "a\n"), (&agent_b_dir, "b\n")] {
-        std::fs::write(dir.join("f.txt"), text).unwrap();
-        common::assert_ok(
-            &common::run_tandem_in(dir, &["describe", "-m", "work"], &home),
-            "describe",
+    let human_who = fx.run(&["whoami", "--server", &fx.admin.addr]);
+    common::assert_ok(&human_who, "human render whoami");
+    assert!(
+        common::stdout_str(&human_who).contains("admin@example.com"),
+        "human whoami output: {}",
+        common::stdout_str(&human_who)
+    );
+
+    create_project_repo(&fx);
+    let human_dir = fx.tmp.path().join("mainline");
+    let human_repo_url = format!("http://{}/repos/project", fx.admin.addr);
+    let human_clone = fx.run(&[
+        "clone",
+        &human_repo_url,
+        human_dir.to_str().unwrap(),
+        "--workspace",
+        "mainline",
+    ]);
+    common::assert_ok(&human_clone, "human clone");
+
+    let human_bytes = b"human admin publish\n".to_vec();
+    std::fs::write(human_dir.join("human.txt"), &human_bytes).unwrap();
+    common::assert_ok(
+        &fx.run_in(&human_dir, &["new", "-m", "human publish"]),
+        "human publish",
+    );
+    let human_show = fx.run_in(
+        &human_dir,
+        &[
+            "file",
+            "show",
+            "--ignore-working-copy",
+            "-r",
+            "@-",
+            "human.txt",
+        ],
+    );
+    common::assert_ok(&human_show, "human file show");
+    assert_eq!(human_show.stdout, human_bytes);
+
+    let main = fx.run_in(
+        &human_dir,
+        &["bookmark", "create", "main", "-r", "@-"],
+    );
+    common::assert_ok(&main, "human moves main");
+    let bookmarks = fx.run_in(&human_dir, &["bookmark", "list"]);
+    common::assert_ok(&bookmarks, "human bookmark list");
+    assert!(
+        common::stdout_str(&bookmarks).contains("main"),
+        "human bookmark list:\n{}",
+        common::stdout_str(&bookmarks)
+    );
+    let commit_out = fx.run_in(
+        &human_dir,
+        &["log", "--no-graph", "-r", "@-", "-T", "commit_id"],
+    );
+    common::assert_ok(&commit_out, "human commit id");
+    let human_commit = common::stdout_str(&commit_out).trim().to_string();
+
+    // ── 2. Agent peer: node workspace, own namespace, no main/foreign/forge ──
+    let agent_who = parse_json(
+        &fx.run(&["whoami", "--server", &fx.agent.addr, "--json"]),
+        "agent whoami",
+    );
+    assert_eq!(agent_who["identity"], "agent-7");
+    assert_eq!(agent_who["nodeName"], "agent-7");
+    assert_eq!(agent_who["authMode"], "tailscale");
+    assert_eq!(agent_who["role"], "workspace");
+    assert_eq!(agent_who["workspace"], "agent-7");
+    assert_eq!(agent_who["repos"], serde_json::json!(["*"]));
+
+    let agent_dir = fx.tmp.path().join("agent-7");
+    let agent_repo_url = format!("http://{}/repos/project", fx.agent.addr);
+    let agent_clone = fx.run(&[
+        "clone",
+        &agent_repo_url,
+        agent_dir.to_str().unwrap(),
+        "--workspace",
+        "agent-7",
+    ]);
+    common::assert_ok(&agent_clone, "agent clone");
+
+    let agent_bytes = b"agent workspace publish\x00\xff\n".to_vec();
+    std::fs::write(agent_dir.join("agent.txt"), &agent_bytes).unwrap();
+    common::assert_ok(
+        &fx.run_in(&agent_dir, &["new", "-m", "agent publish"]),
+        "agent publishes its workspace",
+    );
+    let agent_show = fx.run_in(
+        &agent_dir,
+        &[
+            "file",
+            "show",
+            "--ignore-working-copy",
+            "-r",
+            "agent-7@",
+            "agent.txt",
+        ],
+    );
+    common::assert_ok(&agent_show, "agent reads agent-7@");
+    assert_eq!(agent_show.stdout, agent_bytes);
+
+    let agent_bookmark = fx.run_in(
+        &agent_dir,
+        &["bookmark", "create", "agent-7/task-1", "-r", "@-"],
+    );
+    common::assert_ok(&agent_bookmark, "agent publishes in its own namespace");
+
+    let agent_main = fx.run_in(&agent_dir, &["bookmark", "set", "main", "-r", "@-"]);
+    assert!(
+        !agent_main.status.success(),
+        "agent moved main\nstdout:\n{}\nstderr:\n{}",
+        common::stdout_str(&agent_main),
+        common::stderr_str(&agent_main)
+    );
+    let agent_main_err = common::stderr_str(&agent_main);
+    assert!(
+        agent_main_err.contains("403") && agent_main_err.contains("main"),
+        "agent main refusal should name 403 and main:\n{agent_main_err}"
+    );
+
+    // Moving another workspace's pointer through a hand-built operation is
+    // also refused, and nothing of it sticks.
+    let (version, head_id, view) = head_view(&server_addr, "project", AGENT_IP);
+    let agent_pointer = view
+        .wc_commit_ids
+        .get(&WorkspaceNameBuf::from("agent-7"))
+        .expect("agent-7 has a working-copy pointer")
+        .clone();
+    let mut steals_mainline = view.clone();
+    steals_mainline
+        .wc_commit_ids
+        .insert(WorkspaceNameBuf::from("mainline"), agent_pointer.clone());
+    let forged = fabricate(
+        &server_addr,
+        "project",
+        AGENT_IP,
+        &steals_mainline,
+        vec![head_id.clone()],
+        "agent tries to move mainline",
+    );
+    let (status, body) = publish(
+        &server_addr,
+        "project",
+        AGENT_IP,
+        version,
+        &head_id,
+        &forged,
+        "agent-7",
+    );
+    assert_eq!(
+        status, 403,
+        "agent moved another workspace's pointer: {body}"
+    );
+    assert!(
+        body.contains("mainline"),
+        "refusal should name the workspace pointer: {body}"
+    );
+    let (_, _, served) = head_view(&server_addr, "project", ADMIN_IP);
+    assert_ne!(
+        served.wc_commit_ids.get(&WorkspaceNameBuf::from("mainline")),
+        Some(&agent_pointer),
+        "mainline moved despite the refused publish"
+    );
+
+    for args in [
+        vec![
+            "repo",
+            "create",
+            "--server",
+            fx.agent.addr.as_str(),
+            "agent-repo",
+        ],
+        vec![
+            "repo",
+            "delete",
+            "--server",
+            fx.agent.addr.as_str(),
+            "project",
+        ],
+    ] {
+        let out = fx.run(&args);
+        assert!(!out.status.success(), "agent forge admin command succeeded: {args:?}");
+        let stderr = common::stderr_str(&out);
+        assert!(
+            stderr.contains("403"),
+            "agent forge admin refusal should be 403:\n{stderr}"
         );
     }
 
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-
-    // ── Moving `main` through a forged parent ──
-    let (version, head_id, view) = head_view(&fx.addr, &agent_a);
-    let target = view
-        .wc_commit_ids
-        .get(&WorkspaceNameBuf::from("agent-a".to_string()))
-        .expect("agent-a has a working-copy commit")
-        .clone();
-
-    let mut moves_main = view.clone();
-    moves_main.local_bookmarks.insert(
-        RefNameBuf::from("main".to_string()),
-        RefTarget::normal(target.clone()),
+    // ── 3. CI peer: read-only everywhere, 403 on any mutation ────────────
+    let ci_who = parse_json(
+        &fx.run(&["whoami", "--server", &fx.ci.addr, "--json"]),
+        "ci whoami",
     );
+    assert_eq!(ci_who["identity"], "ci-runner");
+    assert_eq!(ci_who["nodeName"], "ci-runner");
+    assert_eq!(ci_who["authMode"], "tailscale");
+    assert_eq!(ci_who["role"], "readonly");
+    assert_eq!(ci_who["workspace"], serde_json::Value::Null);
+    assert_eq!(ci_who["repos"], serde_json::json!(["*"]));
 
-    // The forged parent: a child of the real head, carrying the view that
-    // moves `main`. Published on its own it would be refused, so it is not.
-    let forged_parent = fabricate(
-        &fx.addr,
-        &agent_a,
-        &moves_main,
-        vec![head_id.clone()],
-        "forged parent",
-    );
-    // And the operation actually published: a child of the forged one, whose
-    // view says exactly what its parent's said.
-    let child = fabricate(
-        &fx.addr,
-        &agent_a,
-        &moves_main,
-        vec![forged_parent.clone()],
-        "child of a forged parent",
-    );
-
-    let (status, body) = publish(&fx.addr, &agent_a, version, &head_id, &child, "agent-a");
-    assert_eq!(
-        status, 403,
-        "a forged parent operation let a workspace token move main: {body}"
+    let ci_repos = parse_json(
+        &fx.run(&["repo", "list", "--server", &fx.ci.addr, "--json"]),
+        "ci repo list",
     );
     assert!(
-        body.contains(&forged_parent),
-        "the refusal should name the parent it does not serve: {body}"
+        ci_repos["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repo| repo["name"] == "project"),
+        "ci repo list: {ci_repos}"
     );
 
-    // ── Moving another workspace's pointer the same way ──
-    let (version, head_id, view) = head_view(&fx.addr, &agent_a);
-    let mut steals_agent_b = view.clone();
-    steals_agent_b.wc_commit_ids.insert(
-        WorkspaceNameBuf::from("agent-b".to_string()),
-        target.clone(),
+    for path in ["/api/whoami", "/api/repos", "/repos/project/api/info", "/repos/project/api/heads"] {
+        let response = raw_get(&server_addr, path, CI_IP);
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "CI read of {path} was refused"
+        );
+    }
+    let commit_response = raw_get(
+        &server_addr,
+        &format!("/repos/project/api/objects/commit/{human_commit}"),
+        CI_IP,
     );
-
-    let forged_parent = fabricate(
-        &fx.addr,
-        &agent_a,
-        &steals_agent_b,
-        vec![head_id.clone()],
-        "forged parent moving agent-b",
-    );
-    let child = fabricate(
-        &fx.addr,
-        &agent_a,
-        &steals_agent_b,
-        vec![forged_parent.clone()],
-        "child of a forged parent moving agent-b",
-    );
-
-    let (status, body) = publish(&fx.addr, &agent_a, version, &head_id, &child, "agent-a");
-    assert_eq!(
-        status, 403,
-        "a forged parent operation let a workspace token move agent-b's working copy: {body}"
-    );
-    assert!(
-        body.contains(&forged_parent),
-        "the refusal should name the parent it does not serve: {body}"
-    );
-
-    // ── And nothing of it stuck ──
-    let list = common::run_tandem_in(&agent_a_dir, &["bookmark", "list", "--all-remotes"], &home);
-    common::assert_ok(&list, "bookmark list");
-    let text = common::stdout_str(&list);
-    assert!(
-        !text.contains("main"),
-        "main exists after the forged publishes:\n{text}"
-    );
-
-    let (_, _, view) = head_view(&fx.addr, fx.token());
-    assert!(
-        !view
-            .local_bookmarks
-            .contains_key(&RefNameBuf::from("main".to_string())),
-        "the served view has main after the forged publishes"
-    );
-    let agent_b_now = view
-        .wc_commit_ids
-        .get(&WorkspaceNameBuf::from("agent-b".to_string()))
-        .cloned();
-    assert!(
-        agent_b_now.is_some() && agent_b_now.as_ref() != Some(&target),
-        "agent-b's working copy is sitting on agent-a's commit"
-    );
-}
-
-/// The other half of the forged-parent trick: superseding a head instead of
-/// replacing it.
-///
-/// A publish does not have to name a head in `oldIds` to retire it. An
-/// operation that *descends* from a head retires it in the reconcile, which
-/// drops any head another head descends from. So a token can chain a forged
-/// operation onto the real head and publish the forged operation's child: the
-/// CAS retires nothing, and the reconcile settles on the child anyway.
-///
-/// What the child carries here is not a value it invented but the *absence* of
-/// one — agent-b's working copy, simply left out. Nothing but the base decides
-/// whether that reads as "deleted it" or as "never had it", which is why the
-/// base may not include the empty repo for an operation like this one.
-#[test]
-fn a_forged_ancestor_does_not_let_a_token_drop_what_the_server_serves() {
-    use jj_lib::ref_name::{RefNameBuf, WorkspaceNameBuf};
-
-    let fx = common::ServerFixture::start();
-    let agent_a_dir = fx.init_workspace("agent-a", Some("agent-a"));
-    let agent_b_dir = fx.init_workspace("agent-b", Some("agent-b"));
-    let home = fx.home.clone();
-
-    std::fs::write(agent_a_dir.join("f.txt"), "a\n").unwrap();
-    common::assert_ok(
-        &common::run_tandem_in(&agent_a_dir, &["describe", "-m", "work"], &home),
-        "describe",
-    );
-    common::assert_ok(
-        &common::run_tandem_in(
-            &agent_b_dir,
-            &["bookmark", "create", "agent-b/keep-me", "-r", "@"],
-            &home,
+    assert_eq!(commit_response.status().as_u16(), 200, "CI commit read");
+    let commit_bytes = commit_response.bytes().expect("read commit object");
+    let commit = jj_tandem_jj::protos::simple_store::Commit::decode(&*commit_bytes)
+        .expect("decode commit");
+    let tree_id = commit.root_tree[0].clone();
+    let tree_response = raw_get(
+        &server_addr,
+        &format!(
+            "/repos/project/api/objects/tree/{}",
+            jj_tandem_protocol::hex::to_hex(&tree_id)
         ),
-        "agent-b makes a bookmark of its own",
+        CI_IP,
     );
-
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-    let (version, head_id, view) = head_view(&fx.addr, &agent_a);
-    let agent_b = WorkspaceNameBuf::from("agent-b".to_string());
-    let keep_me = RefNameBuf::from("agent-b/keep-me".to_string());
-    assert!(
-        view.wc_commit_ids.contains_key(&agent_b) && view.local_bookmarks.contains_key(&keep_me),
-        "agent-b should have a pointer and a bookmark to lose"
+    assert_eq!(tree_response.status().as_u16(), 200, "CI tree read");
+    let tree_bytes = tree_response.bytes().expect("read tree object");
+    let tree = jj_tandem_jj::proto_convert::tree_from_proto(
+        jj_tandem_jj::protos::simple_store::Tree::decode(&*tree_bytes).expect("decode tree proto"),
     );
-
-    // Everything of agent-b's, gone.
-    let mut without_agent_b = view.clone();
-    without_agent_b.wc_commit_ids.remove(&agent_b);
-    without_agent_b.local_bookmarks.remove(&keep_me);
-
-    let forged_ancestor = fabricate(
-        &fx.addr,
-        &agent_a,
-        &without_agent_b,
-        vec![head_id.clone()],
-        "forged ancestor",
-    );
-    let child = fabricate(
-        &fx.addr,
-        &agent_a,
-        &without_agent_b,
-        vec![forged_ancestor],
-        "child of a forged ancestor",
-    );
-
-    let (status, body) = publish(&fx.addr, &agent_a, version, &head_id, &child, "agent-a");
-    assert_eq!(
-        status, 403,
-        "a forged ancestor let a workspace token drop agent-b's state: {body}"
-    );
-
-    // And it is all still served.
-    let (_, _, view) = head_view(&fx.addr, fx.token());
-    assert!(
-        view.wc_commit_ids.contains_key(&agent_b),
-        "agent-b's working copy is gone"
-    );
-    assert!(
-        view.local_bookmarks.contains_key(&keep_me),
-        "agent-b's bookmark is gone"
-    );
-}
-
-/// A merge may carry a deletion forward, and this is what stops that from
-/// becoming a way to delete anything.
-///
-/// Leaving a value out of a merge is how jj records a deletion made on one
-/// side, so the check has to allow it — otherwise an honest client that merges
-/// two operation heads is refused for propagating somebody else's `jj bookmark
-/// delete`. The allowance is not "some parent lacks it", though, because a
-/// token may name as a second parent any operation the server serves, and an
-/// old enough one predates whatever it wants to delete. jj's own merge of that
-/// pair would keep the bookmark: a side that never had a value does not vote
-/// against it. So the server reads the merge base, and the base is what tells
-/// a removal from a never-had.
-///
-/// Everything here is honest except the view: both parents are operations the
-/// server published, the CAS names the real head, and the published view is
-/// the head's own view with one foreign bookmark left out.
-#[test]
-fn a_parent_that_predates_a_bookmark_does_not_let_a_merge_delete_it() {
-    use jj_lib::ref_name::RefNameBuf;
-
-    let fx = common::ServerFixture::start();
-    let agent_a_dir = fx.init_workspace("agent-a", Some("agent-a"));
-    let agent_b_dir = fx.init_workspace("agent-b", Some("agent-b"));
-    let home = fx.home.clone();
-
-    std::fs::write(agent_a_dir.join("f.txt"), "a\n").unwrap();
-    common::assert_ok(
-        &common::run_tandem_in(&agent_a_dir, &["describe", "-m", "work"], &home),
-        "describe",
-    );
-
-    // The operation that predates the bookmark. It is nobody's forgery: the
-    // server published it, and it is still reachable from the head.
-    let (_, predates_it, _) = head_view(&fx.addr, fx.token());
-
-    common::assert_ok(
-        &common::run_tandem_in(
-            &agent_b_dir,
-            &["bookmark", "create", "agent-b/keep-me", "-r", "@"],
-            &home,
+    let file_id = tree
+        .entries()
+        .find(|entry| entry.name().as_internal_str() == "human.txt")
+        .expect("human.txt in tree")
+        .value();
+    let file_id = match file_id {
+        jj_lib::backend::TreeValue::File { id, .. } => id.to_bytes(),
+        other => panic!("human.txt is not a file: {other:?}"),
+    };
+    let file_response = raw_get(
+        &server_addr,
+        &format!(
+            "/repos/project/api/objects/file/{}",
+            jj_tandem_protocol::hex::to_hex(&file_id)
         ),
-        "agent-b makes a bookmark of its own",
+        CI_IP,
     );
-
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-    let (version, head_id, view) = head_view(&fx.addr, &agent_a);
-    let keep_me = RefNameBuf::from("agent-b/keep-me".to_string());
-    assert!(
-        view.local_bookmarks.contains_key(&keep_me),
-        "agent-b should have a bookmark to lose"
-    );
-    assert_ne!(
-        predates_it, head_id,
-        "the bookmark should have moved the head on"
-    );
-
-    let mut without_the_bookmark = view.clone();
-    without_the_bookmark.local_bookmarks.remove(&keep_me);
-
-    let merge = fabricate(
-        &fx.addr,
-        &agent_a,
-        &without_the_bookmark,
-        vec![predates_it, head_id.clone()],
-        "a merge with a parent old enough to predate the bookmark",
-    );
-
-    let (status, body) = publish(&fx.addr, &agent_a, version, &head_id, &merge, "agent-a");
+    assert_eq!(file_response.status().as_u16(), 200, "CI file read");
     assert_eq!(
-        status, 403,
-        "a parent that predates the bookmark let a token delete it: {body}"
-    );
-    assert!(
-        body.contains("agent-b/keep-me"),
-        "the refusal should name the bookmark: {body}"
+        file_response.bytes().expect("read file object").to_vec(),
+        human_bytes,
+        "CI must read exact repository file bytes"
     );
 
-    let (_, _, view) = head_view(&fx.addr, fx.token());
-    assert!(
-        view.local_bookmarks.contains_key(&keep_me),
-        "agent-b's bookmark is gone"
+    let writer_status = post_json_with_headers(
+        &server_addr,
+        "/repos/project/api/workspaces/agent-7/writer",
+        &[("X-Forwarded-For", CI_IP)],
+        serde_json::json!({ "holder": "ci-writer" }),
     );
+    assert_eq!(writer_status.0, 403, "CI claimed writer role: {}", writer_status.1);
+    for (path, body, headers) in [
+        (
+            "/repos/project/api/heads",
+            serde_json::json!({ "oldIds": [], "newId": "00".repeat(64), "workspaceId": "" }),
+            vec![("X-Forwarded-For", CI_IP), ("If-Match", "\"0\"")],
+        ),
+        (
+            "/repos/project/api/views",
+            serde_json::json!({}),
+            vec![("X-Forwarded-For", CI_IP)],
+        ),
+    ] {
+        let (status, response) = post_json_with_headers(&server_addr, path, &headers, body);
+        assert_eq!(status, 403, "CI mutated {path}: {response}");
+    }
+    let publish_response = common::http_client()
+        .post(common::api_url(&server_addr, "/repos/project/api/publish"))
+        .header("X-Forwarded-For", CI_IP)
+        .header("If-Match", "\"0\"")
+        .body(b"bad".to_vec())
+        .send()
+        .expect("CI publish attempt");
+    assert_eq!(
+        publish_response.status().as_u16(),
+        403,
+        "CI publish attempt must be forbidden before decoding"
+    );
+    for args in [
+        vec!["repo", "create", "--server", fx.ci.addr.as_str(), "ci-repo"],
+        vec!["repo", "delete", "--server", fx.ci.addr.as_str(), "project"],
+    ] {
+        let out = fx.run(&args);
+        assert!(!out.status.success(), "CI forge admin command succeeded: {args:?}");
+        assert!(
+            common::stderr_str(&out).contains("403"),
+            "CI forge admin refusal should be 403:\n{}",
+            common::stderr_str(&out)
+        );
+    }
+
+    // ── 4. Unknown tagged peer: refused with 403 ─────────────────────────
+    for path in ["/api/whoami", "/api/repos", "/repos/project/api/info"] {
+        let response = raw_get(&server_addr, path, UNKNOWN_IP);
+        assert_eq!(
+            response.status().as_u16(),
+            403,
+            "unknown peer read {path}"
+        );
+    }
+    let unknown_cli = fx.run(&["whoami", "--server", &fx.unknown.addr, "--json"]);
+    assert!(!unknown_cli.status.success());
+    assert!(
+        common::stderr_str(&unknown_cli).contains("403"),
+        "unknown peer CLI refusal:\n{}",
+        common::stderr_str(&unknown_cli)
+    );
+
+    // ── 5. X-Tandem-As is ignored in Tailscale mode ──────────────────────
+    let spoofed = raw_get_with_headers(
+        &server_addr,
+        "/api/whoami",
+        &[("X-Forwarded-For", CI_IP), ("X-Tandem-As", "admin")],
+    );
+    assert_eq!(spoofed.status().as_u16(), 200);
+    let spoofed: serde_json::Value = spoofed.json().expect("decode spoofed whoami");
+    assert_eq!(spoofed["identity"], "ci-runner");
+    assert_eq!(spoofed["role"], "readonly");
+    assert_eq!(spoofed["workspace"], serde_json::Value::Null);
+
+    let spoofed_agent = raw_get_with_headers(
+        &server_addr,
+        "/api/whoami",
+        &[("X-Forwarded-For", AGENT_IP), ("X-Tandem-As", "admin")],
+    );
+    assert_eq!(spoofed_agent.status().as_u16(), 200);
+    let spoofed_agent: serde_json::Value = spoofed_agent.json().expect("decode agent whoami");
+    assert_eq!(spoofed_agent["role"], "workspace");
+    assert_eq!(spoofed_agent["workspace"], "agent-7");
+
+    let spoofed_publish = common::http_client()
+        .post(common::api_url(
+            &server_addr,
+            "/repos/project/api/workspaces/agent-7/writer",
+        ))
+        .header("X-Forwarded-For", CI_IP)
+        .header("X-Tandem-As", "admin")
+        .json(&serde_json::json!({ "holder": "spoofed" }))
+        .send()
+        .expect("spoofed writer claim");
+    assert_eq!(
+        spoofed_publish.status().as_u16(),
+        403,
+        "X-Tandem-As admin bypassed read-only Tailscale authority"
+    );
+
+    let env_spoof = parse_json(
+        &fx.run_with_env(
+            &["whoami", "--server", &fx.ci.addr, "--json"],
+            &[("TANDEM_AS", "admin")],
+        ),
+        "ci whoami with TANDEM_AS=admin",
+    );
+    assert_eq!(
+        env_spoof["role"], "readonly",
+        "TANDEM_AS changed Tailscale identity: {env_spoof}"
+    );
+    assert_eq!(env_spoof["identity"], "ci-runner");
+
 }
 
-/// The one operation that *is* measured against the empty repo — a brand-new
-/// repo's first operation, which is what `tandem init` publishes — cannot take
-/// anything away either, and this is why.
-///
-/// Such an operation descends from no current head, so the reconcile merges it
-/// beside them instead of dropping them. Whatever it leaves out comes straight
-/// back. The test publishes exactly that shape by hand and then reads the
-/// served view.
-#[test]
-fn an_operation_forking_from_the_root_cannot_subtract_from_the_served_view() {
-    use jj_lib::ref_name::WorkspaceNameBuf;
-
-    let fx = common::ServerFixture::start();
-    let agent_a_dir = fx.init_workspace("agent-a", Some("agent-a"));
-    let _agent_b_dir = fx.init_workspace("agent-b", Some("agent-b"));
-    let home = fx.home.clone();
-
-    std::fs::write(agent_a_dir.join("f.txt"), "a\n").unwrap();
-    common::assert_ok(
-        &common::run_tandem_in(&agent_a_dir, &["describe", "-m", "work"], &home),
-        "describe",
-    );
-
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-    let (version, head_id, view) = head_view(&fx.addr, &agent_a);
-    let agent_b = WorkspaceNameBuf::from("agent-b".to_string());
-    let agent_b_was = view
-        .wc_commit_ids
-        .get(&agent_b)
-        .expect("agent-b has a working copy")
-        .clone();
-
-    // jj's root operation: sixty-four zero bytes, the ancestor of everything.
-    let root_operation = "0".repeat(128);
-    let mut without_agent_b = view.clone();
-    without_agent_b.wc_commit_ids.remove(&agent_b);
-
-    let forked = fabricate(
-        &fx.addr,
-        &agent_a,
-        &without_agent_b,
-        vec![root_operation],
-        "a new repo's first operation",
-    );
-    let (status, body) = publish(&fx.addr, &agent_a, version, &head_id, &forked, "agent-a");
-    assert_eq!(
-        status, 200,
-        "a fork from the root operation was refused: {body}"
-    );
-
-    let (_, _, view) = head_view(&fx.addr, fx.token());
-    assert_eq!(
-        view.wc_commit_ids.get(&agent_b),
-        Some(&agent_b_was),
-        "the merge did not put agent-b's working copy back"
-    );
+impl TailscaleFixture {
+    fn run_in(&self, dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        common::run_tandem_in(dir, args, &self.home)
+    }
 }
 
-// ─── The writer role ──────────────────────────────────────────────────────────
-
-#[test]
-fn the_writer_role_is_claimed_renewed_contested_and_handed_over() {
-    let fx = common::ServerFixture::start();
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
-    let path = "/api/workspaces/agent-a/writer";
-
-    // Nobody holds it, so the first client does.
-    let (status, held) = post_json(
-        &fx.addr,
-        &agent_a,
-        path,
-        serde_json::json!({ "holder": "daemon-1", "ttlSeconds": 1 }),
-    );
-    assert_eq!(status, 200, "the first claim: {held}");
-    assert_eq!(held["workspaceId"], "agent-a");
-    assert_eq!(held["holder"], "daemon-1");
-    assert!(held["expiresInSeconds"].as_u64().is_some(), "{held}");
-
-    // The same holder asking again is renewing.
-    let (status, renewed) = post_json(
-        &fx.addr,
-        &agent_a,
-        path,
-        serde_json::json!({ "holder": "daemon-1", "ttlSeconds": 1 }),
-    );
-    assert_eq!(status, 200, "a renewal by the holder: {renewed}");
-
-    // Anybody else asking while it is held is refused, and told who holds it.
-    let (status, refused) = post_json(
-        &fx.addr,
-        &agent_a,
-        path,
-        serde_json::json!({ "holder": "daemon-2", "ttlSeconds": 1 }),
-    );
-    assert_eq!(status, 409, "a second client took a held role: {refused}");
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("daemon-1"),
-        "the refusal should name the holder: {refused}"
-    );
-
-    // Left unrenewed, the claim runs out and the next client takes it.
-    std::thread::sleep(Duration::from_millis(1_400));
-    let (status, taken) = post_json(
-        &fx.addr,
-        &agent_a,
-        path,
-        serde_json::json!({ "holder": "daemon-2", "ttlSeconds": 30 }),
-    );
-    assert_eq!(status, 200, "an expired role was not handed over: {taken}");
-    assert_eq!(taken["holder"], "daemon-2");
-}
+// ─── Help, argument errors, and vocabulary ───────────────────────────────────
 
 #[test]
-fn the_writer_role_of_another_workspace_is_not_claimable() {
-    let fx = common::ServerFixture::start();
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
+fn help_and_argument_errors_work_without_a_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = common::isolated_home(tmp.path());
 
-    let (status, refused) = post_json(
-        &fx.addr,
-        &agent_a,
-        "/api/workspaces/agent-b/writer",
-        serde_json::json!({ "holder": "daemon-1" }),
-    );
-    assert_eq!(
-        status, 403,
-        "agent-a claimed the writer role of agent-b: {refused}"
+    let help = common::run_tandem_in(tmp.path(), &["--help"], &home);
+    common::assert_ok(&help, "td --help");
+    let help_text = common::stdout_str(&help);
+    for expected in [
+        "--auth",
+        "whoami",
+        "repo",
+        "td file show",
+        "TANDEM_TAILSCALE_SOCKET",
+        "TANDEM_TAILSCALE_CAP_KEY",
+    ] {
+        assert!(
+            help_text.contains(expected),
+            "td --help missing {expected:?}:\n{help_text}"
+        );
+    }
+    for retired in [
+        "TANDEM_TOKEN",
+        "TANDEM_ADMIN_TOKEN",
+        "TANDEM_RETAINED_SIGNING_KEYS",
+        "admin token",
+        "hosted repository",
+    ] {
+        assert!(
+            !help_text.contains(retired),
+            "td --help still mentions retired {retired:?}:\n{help_text}"
+        );
+    }
+
+    let serve_help = common::run_tandem_in(tmp.path(), &["serve", "--help"], &home);
+    common::assert_ok(&serve_help, "td serve --help");
+    let serve_help_text = common::stdout_str(&serve_help);
+    for expected in [
+        "--auth",
+        "--single-repo",
+        "--tailscale-socket",
+        "--cap-key",
+    ] {
+        assert!(
+            serve_help_text.contains(expected),
+            "td serve --help missing {expected:?}:\n{serve_help_text}"
+        );
+    }
+    for retired in ["--admin-token", "--hosted", "TANDEM_ADMIN_TOKEN"] {
+        assert!(
+            !serve_help_text.contains(retired),
+            "td serve --help still mentions {retired:?}:\n{serve_help_text}"
+        );
+    }
+
+    let clone_help = common::run_tandem_in(tmp.path(), &["clone", "--help"], &home);
+    common::assert_ok(&clone_help, "td clone --help");
+    let clone_help_text = common::stdout_str(&clone_help);
+    assert!(clone_help_text.contains("--create"), "{clone_help_text}");
+    assert!(!clone_help_text.contains("--token"), "{clone_help_text}");
+
+    for help_args in [
+        vec!["whoami", "--help"],
+        vec!["repo", "--help"],
+        vec!["repo", "import", "--help"],
+        vec!["init", "--help"],
+        vec!["watch", "--help"],
+        vec!["up", "--help"],
+    ] {
+        let out = common::run_tandem_in(tmp.path(), &help_args, &home);
+        common::assert_ok(&out, &format!("td {:?} --help", help_args));
+    }
+
+    for flag in ["--version", "-V"] {
+        let version = common::run_tandem_in(tmp.path(), &[flag], &home);
+        common::assert_ok(&version, "offline td version");
+        assert_eq!(
+            common::stdout_str(&version),
+            format!("td {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    // Missing required server input names the flag without contacting anything.
+    let missing = common::run_tandem_in(tmp.path(), &["whoami"], &home);
+    assert!(!missing.status.success());
+    let missing_err = common::stderr_str(&missing);
+    assert!(
+        missing_err.contains("--server") && missing_err.to_lowercase().contains("required"),
+        "missing server diagnostic:\n{missing_err}"
     );
 
-    // The admin token speaks for every workspace, so it may.
-    let (status, held) = post_json(
-        &fx.addr,
-        fx.token(),
-        "/api/workspaces/agent-b/writer",
-        serde_json::json!({ "holder": "the-integrator" }),
+    // Invalid addresses name the input they refused.
+    for (args, needle) in [
+        (vec!["clone", "ftp://example.test/project", "."], "ftp://example.test/project"),
+        (vec!["clone", "example.test/a/b", "."], "example.test/a/b"),
+        (vec!["clone", "", "."], "address"),
+    ] {
+        let out = common::run_tandem_in(tmp.path(), &args, &home);
+        assert!(!out.status.success(), "td {args:?} unexpectedly succeeded");
+        let stderr = common::stderr_str(&out);
+        assert!(
+            stderr.contains(needle),
+            "argument error for {args:?} should name {needle:?}:\n{stderr}"
+        );
+    }
+
+    // A failed connection names the server address that could not be reached.
+    let unreachable_addr = "127.0.0.1:1";
+    let unreachable = common::run_tandem_in(
+        tmp.path(),
+        &["whoami", "--server", unreachable_addr],
+        &home,
     );
-    assert_eq!(status, 200, "the admin token was refused: {held}");
+    assert!(!unreachable.status.success());
+    let unreachable_err = common::stderr_str(&unreachable);
+    assert!(
+        unreachable_err.contains(unreachable_addr),
+        "connection error should name {unreachable_addr}:\n{unreachable_err}"
+    );
 }
 
-// ─── The word nobody uses ─────────────────────────────────────────────────────
-
-/// The term is "writer role". Nothing a person or a client sees says "lease".
 #[test]
 fn nothing_user_facing_says_lease() {
-    let fx = common::ServerFixture::start();
-    let agent_a = mint(&fx.addr, fx.token(), "agent-a", None);
+    let fx = TailscaleFixture::start();
+    create_project_repo(&fx);
 
     let mut seen = String::new();
-
     for args in [
         vec!["--help"],
         vec!["serve", "--help"],
         vec!["init", "--help"],
         vec!["watch", "--help"],
         vec!["up", "--help"],
+        vec!["whoami", "--help"],
+        vec!["repo", "--help"],
     ] {
-        let out = common::run_tandem_in(fx.path(), &args, &fx.home);
+        let out = fx.run(&args);
         seen.push_str(&common::stdout_str(&out));
         seen.push_str(&common::stderr_str(&out));
     }
 
-    // The writer-role endpoint, in both the granted and the refused answer.
-    let (_, held) = post_json(
-        &fx.addr,
-        &agent_a,
-        "/api/workspaces/agent-a/writer",
+    // The writer-role endpoint, in both the granted and refused answers.
+    let (_, held) = post_json_with_headers(
+        &fx.server.addr,
+        "/repos/project/api/workspaces/mainline/writer",
+        &[("X-Forwarded-For", ADMIN_IP)],
         serde_json::json!({ "holder": "daemon-1" }),
     );
     seen.push_str(&held.to_string());
-    let (_, refused) = post_json(
-        &fx.addr,
-        &agent_a,
-        "/api/workspaces/agent-a/writer",
+    let (_, refused) = post_json_with_headers(
+        &fx.server.addr,
+        "/repos/project/api/workspaces/mainline/writer",
+        &[("X-Forwarded-For", ADMIN_IP)],
         serde_json::json!({ "holder": "daemon-2" }),
     );
     seen.push_str(&refused.to_string());
 
-    // The whole word, not the letters: "release" is a different word and an
-    // honest one.
     let says_lease = seen
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphabetic())

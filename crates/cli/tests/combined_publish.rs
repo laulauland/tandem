@@ -2,21 +2,22 @@ use jj_tandem_protocol::wire;
 use jj_tandem_test_support::cluster::Cluster;
 
 #[test]
-fn combined_publish_authenticates_before_decoding() {
+fn combined_publish_checks_authority_before_decoding() {
     let cluster = Cluster::start().unwrap();
     let http = reqwest::blocking::Client::new();
     let url = format!("{}/api/publish", cluster.base_url());
     assert_eq!(
         http.post(&url)
+            .header("X-Tandem-As", "readonly")
+            .header("If-Match", "\"0\"")
             .body(b"bad".to_vec())
             .send()
             .unwrap()
             .status(),
-        401
+        403
     );
     assert_eq!(
         http.post(&url)
-            .bearer_auth(&cluster.admin_token)
             .header("If-Match", "\"0\"")
             .body(b"bad".to_vec())
             .send()
@@ -31,17 +32,20 @@ use jj_tandem_test_support::prepared::{read_edited_file, LocalPreparation};
 
 fn send(
     cluster: &Cluster,
-    token: &str,
+    as_identity: Option<&str>,
     request: &wire::PreparedPublish,
     version: u64,
 ) -> reqwest::blocking::Response {
-    reqwest::blocking::Client::new()
+    let mut request_builder = reqwest::blocking::Client::new()
         .post(format!("{}/api/publish", cluster.base_url()))
-        .bearer_auth(token)
         .header(
             "If-Match",
             jj_tandem_protocol::http::etag_for_version(version),
-        )
+        );
+    if let Some(identity) = as_identity {
+        request_builder = request_builder.header("X-Tandem-As", identity);
+    }
+    request_builder
         .body(wire::encode_prepared_publish(request))
         .send()
         .unwrap()
@@ -50,27 +54,27 @@ fn send(
 #[test]
 fn prepared_publish_survives_cold_restart_and_retry_after_discarded_response() {
     let mut cluster = Cluster::start().unwrap();
-    let client = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let client = TandemClient::connect(&cluster.addr).unwrap();
     let local = LocalPreparation::import(&client, "writer").unwrap();
     let change = local.prepare(b"published exact bytes\0\xff").unwrap();
     let version = client.get_heads_state().unwrap().version;
-    let response = send(&cluster, &cluster.admin_token, &change.request, version);
+    let response = send(&cluster, None, &change.request, version);
     assert_eq!(response.status(), 200, "{}", response.text().unwrap());
     cluster.cold_restart().unwrap();
-    let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let fresh = TandemClient::connect(&cluster.addr).unwrap();
     assert_eq!(
         read_edited_file(&fresh, &change.commit_id).unwrap(),
         b"published exact bytes\0\xff"
     );
     assert_eq!(
-        send(&cluster, &cluster.admin_token, &change.request, version).status(),
+        send(&cluster, None, &change.request, version).status(),
         412
     );
     let current = fresh.get_heads_state().unwrap().version;
-    let retry = send(&cluster, &cluster.admin_token, &change.request, current);
+    let retry = send(&cluster, None, &change.request, current);
     assert_eq!(retry.status(), 200, "{}", retry.text().unwrap());
     cluster.cold_restart().unwrap();
-    let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let fresh = TandemClient::connect(&cluster.addr).unwrap();
     assert_eq!(
         read_edited_file(&fresh, &change.commit_id).unwrap(),
         b"published exact bytes\0\xff"
@@ -80,7 +84,7 @@ fn prepared_publish_survives_cold_restart_and_retry_after_discarded_response() {
 #[test]
 fn mismatches_and_malformed_payloads_leave_heads_and_durable_index_unchanged() {
     let cluster = Cluster::start().unwrap();
-    let client = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let client = TandemClient::connect(&cluster.addr).unwrap();
     let local = LocalPreparation::import(&client, "writer").unwrap();
     let change = local.prepare(b"must not publish").unwrap();
     let before = client.get_heads_state().unwrap();
@@ -88,7 +92,7 @@ fn mismatches_and_malformed_payloads_leave_heads_and_durable_index_unchanged() {
         let mut bad = change.request.clone();
         bad.objects[item].id[0] ^= 1;
         assert_eq!(
-            send(&cluster, &cluster.admin_token, &bad, before.version).status(),
+            send(&cluster, None, &bad, before.version).status(),
             409
         );
         assert_eq!(client.get_heads_state().unwrap().version, before.version);
@@ -97,13 +101,13 @@ fn mismatches_and_malformed_payloads_leave_heads_and_durable_index_unchanged() {
     let mut bad = change.request.clone();
     bad.heads.new_id = "00".repeat(64);
     assert_eq!(
-        send(&cluster, &cluster.admin_token, &bad, before.version).status(),
+        send(&cluster, None, &bad, before.version).status(),
         409
     );
     let mut bad = change.request.clone();
     bad.objects[1].data = vec![255];
     assert_eq!(
-        send(&cluster, &cluster.admin_token, &bad, before.version).status(),
+        send(&cluster, None, &bad, before.version).status(),
         400
     );
     assert_eq!(client.get_heads_state().unwrap().heads, before.heads);
@@ -129,7 +133,7 @@ fn assert_published(
 #[test]
 fn simultaneous_scoped_writers_preserve_both_publishes() {
     let mut cluster = Cluster::start().unwrap();
-    let admin = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let admin = TandemClient::connect(&cluster.addr).unwrap();
     let a = LocalPreparation::import(&admin, "a")
         .unwrap()
         .prepare(b"A\0exact")
@@ -138,35 +142,27 @@ fn simultaneous_scoped_writers_preserve_both_publishes() {
         .unwrap()
         .prepare(b"B\xffexact")
         .unwrap();
-    let ta = admin
-        .mint_workspace_token("a", Some(600))
-        .unwrap()
-        .unwrap()
-        .token;
-    let tb = admin
-        .mint_workspace_token("b", Some(600))
-        .unwrap()
-        .unwrap()
-        .token;
+    let ta = Some("workspace:a");
+    let tb = Some("workspace:b");
     let version = admin.get_heads_state().unwrap().version;
     let barrier = std::sync::Barrier::new(2);
     let statuses = std::thread::scope(|scope| {
         let aa = scope.spawn(|| {
             barrier.wait();
-            send(&cluster, &ta, &a.request, version).status()
+            send(&cluster, ta, &a.request, version).status()
         });
         let bb = scope.spawn(|| {
             barrier.wait();
-            send(&cluster, &tb, &b.request, version).status()
+            send(&cluster, tb, &b.request, version).status()
         });
         [aa.join().unwrap(), bb.join().unwrap()]
     });
     assert!(statuses.contains(&reqwest::StatusCode::OK));
-    for (status, token, change) in [(statuses[0], &ta, &a), (statuses[1], &tb, &b)] {
+    for (status, identity, change) in [(statuses[0], ta, &a), (statuses[1], tb, &b)] {
         if status == 412 {
             let retry = send(
                 &cluster,
-                token,
+                identity,
                 &change.request,
                 admin.get_heads_state().unwrap().version,
             );
@@ -176,7 +172,7 @@ fn simultaneous_scoped_writers_preserve_both_publishes() {
         }
     }
     cluster.cold_restart().unwrap();
-    let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let fresh = TandemClient::connect(&cluster.addr).unwrap();
     assert_published(
         &fresh,
         "a",
@@ -194,27 +190,23 @@ fn simultaneous_scoped_writers_preserve_both_publishes() {
 }
 
 #[test]
-fn scoped_token_cannot_publish_another_workspaces_prepared_view() {
+fn scoped_identity_cannot_publish_another_workspaces_prepared_view() {
     let cluster = Cluster::start().unwrap();
-    let admin = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let admin = TandemClient::connect(&cluster.addr).unwrap();
     let change = LocalPreparation::import(&admin, "victim")
         .unwrap()
         .prepare(b"denied")
         .unwrap();
-    let token = admin
-        .mint_workspace_token("attacker", Some(600))
-        .unwrap()
-        .unwrap()
-        .token;
+    let attacker = Some("workspace:attacker");
     let before = admin.get_heads_state().unwrap();
     assert_eq!(
-        send(&cluster, &token, &change.request, before.version).status(),
+        send(&cluster, attacker, &change.request, before.version).status(),
         403
     );
     // Matching the request label is not enough: retain the forged view change.
     let mut forged = change.request.clone();
     forged.heads.workspace_id = "attacker".into();
-    let denied = send(&cluster, &token, &forged, before.version);
+    let denied = send(&cluster, attacker, &forged, before.version);
     assert_eq!(denied.status(), 403, "{}", denied.text().unwrap());
     assert_eq!(admin.get_heads_state().unwrap().version, before.version);
     assert_eq!(admin.get_heads_state().unwrap().heads, before.heads);
@@ -225,7 +217,7 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
     use jj_tandem_repository::CrashWindow;
     for window in CrashWindow::ALL {
         let mut cluster = Cluster::start().unwrap();
-        let client = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+        let client = TandemClient::connect(&cluster.addr).unwrap();
         let change = LocalPreparation::import(&client, "writer")
             .unwrap()
             .prepare(b"crash exact\0\xff")
@@ -235,7 +227,7 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
         assert!(
             !send(
                 &cluster,
-                &cluster.admin_token,
+            None,
                 &change.request,
                 before.version
             )
@@ -245,7 +237,7 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
         );
         assert!(cluster.halted());
         cluster.cold_restart().unwrap();
-        let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+        let fresh = TandemClient::connect(&cluster.addr).unwrap();
         let current = fresh.get_heads_state().unwrap();
         if matches!(
             window,
@@ -263,13 +255,13 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
         }
         let retry = send(
             &cluster,
-            &cluster.admin_token,
+            None,
             &change.request,
             current.version,
         );
         assert_eq!(retry.status(), 200, "{window:?}: {}", retry.text().unwrap());
         cluster.cold_restart().unwrap();
-        let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+        let fresh = TandemClient::connect(&cluster.addr).unwrap();
         assert_published(
             &fresh,
             "writer",
@@ -284,7 +276,7 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
 fn lost_http_response_retries_without_repreparing_the_change() {
     use std::io::{Read, Write};
     let mut cluster = Cluster::start().unwrap();
-    let client = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let client = TandemClient::connect(&cluster.addr).unwrap();
     let change = LocalPreparation::import(&client, "writer")
         .unwrap()
         .prepare(b"lost reply exact")
@@ -338,7 +330,6 @@ fn lost_http_response_retries_without_repreparing_the_change() {
     });
     let response = reqwest::blocking::Client::new()
         .post(proxy_url)
-        .bearer_auth(&cluster.admin_token)
         .header(
             "If-Match",
             jj_tandem_protocol::http::etag_for_version(before.version),
@@ -348,7 +339,7 @@ fn lost_http_response_retries_without_repreparing_the_change() {
     assert!(response.is_err());
     dropped.join().unwrap();
     cluster.cold_restart().unwrap();
-    let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let fresh = TandemClient::connect(&cluster.addr).unwrap();
     assert_published(
         &fresh,
         "writer",
@@ -359,7 +350,7 @@ fn lost_http_response_retries_without_repreparing_the_change() {
     assert_eq!(
         send(
             &cluster,
-            &cluster.admin_token,
+            None,
             &change.request,
             before.version
         )
@@ -369,7 +360,7 @@ fn lost_http_response_retries_without_repreparing_the_change() {
     assert_eq!(
         send(
             &cluster,
-            &cluster.admin_token,
+            None,
             &change.request,
             fresh.get_heads_state().unwrap().version
         )
@@ -377,7 +368,7 @@ fn lost_http_response_retries_without_repreparing_the_change() {
         200
     );
     cluster.cold_restart().unwrap();
-    let fresh = TandemClient::connect(&cluster.addr, &cluster.admin_token).unwrap();
+    let fresh = TandemClient::connect(&cluster.addr).unwrap();
     assert_published(
         &fresh,
         "writer",

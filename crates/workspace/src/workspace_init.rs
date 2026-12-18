@@ -53,29 +53,6 @@ type OpHeadsInit<'a> = &'a dyn Fn(
     jj_lib::backend::BackendInitError,
 >;
 
-/// Turn whatever token the caller was given into the one this workspace keeps.
-///
-/// A person setting up a workspace has the admin token — that is the one the
-/// server printed when it started — so the first thing init does is trade it
-/// for a token scoped to this workspace, and that scoped one is what gets
-/// written to disk. Handing an admin token to a store trait would give every
-/// later `jj` command in the workspace the authority to move `main`.
-///
-/// A caller who already holds a workspace token is refused the trade, and
-/// keeps what it has: that is how a workspace is set up somewhere the admin
-/// token is deliberately not present.
-pub fn workspace_token(server_addr: &str, token: &str, workspace_name: &str) -> Result<String> {
-    let client = TandemClient::connect(server_addr, token)
-        .with_context(|| format!("cannot reach the tandem server at {server_addr}"))?;
-    match client
-        .mint_workspace_token(workspace_name, None)
-        .context("cannot mint a workspace token")?
-    {
-        Some(minted) => Ok(minted.token),
-        None => Ok(token.to_string()),
-    }
-}
-
 /// Whether a clone made the workspace or found it already published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceOrigin {
@@ -124,12 +101,8 @@ pub const ABORT_AFTER_WORKSPACE_INIT_ENV: &str = "TANDEM_TEST_ABORT_AFTER_WORKSP
 /// commit is the empty commit on the root commit that jj's workspace creation
 /// makes, and a published snapshot is anything else. See
 /// `tests/integration/clone.rs::a_clone_killed_between_its_two_operations_does_not_cost_the_next_one_its_files`.
-fn published_workspace_head(
-    server_addr: &str,
-    token: &str,
-    workspace_name: &str,
-) -> Result<Option<CommitId>> {
-    let client = TandemClient::connect(server_addr, token)
+fn published_workspace_head(server_addr: &str, workspace_name: &str) -> Result<Option<CommitId>> {
+    let client = TandemClient::connect(server_addr)
         .with_context(|| format!("cannot reach the tandem server at {server_addr}"))?;
     let name = WorkspaceNameBuf::from(workspace_name.to_string());
 
@@ -234,12 +207,11 @@ fn is_fresh_workspace_placeholder(client: &TandemClient, commit_id: &CommitId) -
 pub fn init_tandem_workspace(
     settings: &UserSettings,
     server_addr: &str,
-    token: &str,
     workspace_name: &str,
     workspace_path: &Path,
 ) -> Result<PathBuf> {
     let (path, _origin) =
-        clone_tandem_workspace(settings, server_addr, token, workspace_name, workspace_path)?;
+        clone_tandem_workspace(settings, server_addr, workspace_name, workspace_path)?;
     Ok(path)
 }
 
@@ -253,14 +225,10 @@ pub fn init_tandem_workspace(
 /// already is — not at the root commit, or every agent would begin on its own
 /// island and the first publish would look like a fork.
 ///
-/// `token` is either the server's admin token or a token already scoped to
-/// this workspace; see [`workspace_token`].
-///
 /// Returns the canonical path of the workspace and which of the two happened.
 pub fn clone_tandem_workspace(
     settings: &UserSettings,
     server_addr: &str,
-    token: &str,
     workspace_name: &str,
     workspace_path: &Path,
 ) -> Result<(PathBuf, WorkspaceOrigin)> {
@@ -271,26 +239,20 @@ pub fn clone_tandem_workspace(
 
     let signer = signer_from_settings(settings).context("cannot create signer")?;
 
-    let scoped_token = workspace_token(server_addr, token, workspace_name)?;
-
     // Asked before a byte is written, because creating the workspace below
     // publishes an operation that points this name at a new empty commit.
-    let published_head = published_workspace_head(server_addr, &scoped_token, workspace_name)
+    let published_head = published_workspace_head(server_addr, workspace_name)
         .context("cannot ask the server whether this workspace already exists")?;
 
     let backend_addr = server_addr.to_string();
     let op_store_addr = server_addr.to_string();
     let op_heads_addr = server_addr.to_string();
     let op_heads_name = workspace_name.to_string();
-    let backend_token = scoped_token.clone();
-    let op_store_token = scoped_token.clone();
-    let op_heads_token = scoped_token.clone();
 
     let backend_init: BackendInit = &|_settings, store_path| {
         Ok(Box::new(backend::TandemBackend::init(
             store_path,
             &backend_addr,
-            &backend_token,
         )?))
     };
 
@@ -298,7 +260,6 @@ pub fn clone_tandem_workspace(
         Ok(Box::new(op_store::TandemOpStore::init(
             store_path,
             &op_store_addr,
-            &op_store_token,
             root_data,
         )?))
     };
@@ -307,7 +268,6 @@ pub fn clone_tandem_workspace(
         Ok(Box::new(op_heads_store::TandemOpHeadsStore::init(
             store_path,
             &op_heads_addr,
-            &op_heads_token,
             &op_heads_name,
         )?))
     };
@@ -348,15 +308,15 @@ pub fn clone_tandem_workspace(
     // and not from the server's merged head. That is a scope requirement and
     // not a preference. Creating the workspace published an operation pointing
     // this name at a fresh empty commit; moving the name off it retires that
-    // commit, and a workspace token may only retire a head some *base* of the
-    // operation calls its own. In the merged head that base is gone — the merge
-    // already resolved the name to the published commit — so the same
-    // transaction built there reads as this workspace deleting somebody else's
-    // head, and the server refuses it. Built here, the empty commit is still
-    // this workspace's own, and retiring it is exactly what a workspace token
-    // is for. The operation lands as a sibling of the published head and jj's
-    // own reconcile merges the two on the next load, which is the normal way
-    // two workspaces publish at once.
+    // commit, and a workspace-scoped capability may only retire a head some
+    // *base* of the operation calls its own. In the merged head that base is
+    // gone — the merge already resolved the name to the published commit — so
+    // the same transaction built there reads as this workspace deleting
+    // somebody else's head, and the server refuses it. Built here, the empty
+    // commit is still this workspace's own, and retiring it is exactly what a
+    // workspace-scoped capability is for. The operation lands as a sibling of
+    // the published head and jj's own reconcile merges the two on the next
+    // load, which is the normal way two workspaces publish at once.
     if let Some(published_head) = published_head {
         let existing_commit = repo
             .store()

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use blake2::{Blake2b512, Digest as _};
 use jj_lib::backend::BackendLoadError;
 
 use crate::{repo_link, TandemClient};
@@ -15,7 +14,7 @@ use crate::{repo_link, TandemClient};
 struct SessionKey {
     repository: PathBuf,
     address: String,
-    bearer_fingerprint: [u8; 64],
+    as_identity: Option<String>,
 }
 
 struct SessionSlot {
@@ -38,8 +37,8 @@ impl RepositorySessions {
     pub(crate) fn load(&self, store_path: &Path) -> Result<Arc<TandemClient>, BackendLoadError> {
         self.load_with(
             store_path,
-            |address, token| {
-                TandemClient::connect(address, token)
+            |address, as_identity| {
+                TandemClient::connect_as(address, as_identity)
                     .map_err(|error| BackendLoadError(error.into()))
             },
             || {},
@@ -53,7 +52,7 @@ impl RepositorySessions {
         waiting: W,
     ) -> Result<Arc<TandemClient>, BackendLoadError>
     where
-        C: Fn(&str, &str) -> Result<Arc<TandemClient>, BackendLoadError>,
+        C: Fn(&str, Option<&str>) -> Result<Arc<TandemClient>, BackendLoadError>,
         W: Fn(),
     {
         let repository = store_path
@@ -62,11 +61,11 @@ impl RepositorySessions {
             .canonicalize()
             .map_err(|error| BackendLoadError(error.into()))?;
         let address = repo_link::read_server_address(store_path)?;
-        let token = repo_link::read_token(store_path)?;
+        let as_identity = crate::env::as_identity();
         let key = SessionKey {
             repository,
             address: address.clone(),
-            bearer_fingerprint: Blake2b512::digest(token.as_bytes()).into(),
+            as_identity: as_identity.clone(),
         };
         loop {
             let (slot, leader) = {
@@ -87,7 +86,7 @@ impl RepositorySessions {
                 }
             };
             if leader {
-                match connect(&address, &token) {
+                match connect(&address, as_identity.as_deref()) {
                     Ok(client) => {
                         *slot.state.lock().map_err(|_| {
                             backend_error("repository session slot lock poisoned")
@@ -160,7 +159,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join(".jj/repo/store");
         std::fs::create_dir_all(&store).unwrap();
-        repo_link::write_link(&store, "example.test", "test-token").unwrap();
+        repo_link::write_link(&store, "example.test").unwrap();
         (temp, store)
     }
 

@@ -167,7 +167,6 @@ fn renewal_runs_during_a_debounce_window_longer_than_the_writer_ttl() {
 
     let response = common::http_client()
         .post(format!("http://{}/api/workspaces/agent-a/writer", fx.addr))
-        .bearer_auth(fx.token())
         .json(&serde_json::json!({"holder": "competing-daemon", "ttlSeconds": 1}))
         .send()
         .unwrap();
@@ -200,7 +199,6 @@ fn snapshot_revalidates_an_expired_writer_role_before_publishing() {
 
     let response = common::http_client()
         .post(format!("http://{}/api/workspaces/agent-a/writer", fx.addr))
-        .bearer_auth(fx.token())
         .json(&serde_json::json!({"holder": "replacement-daemon", "ttlSeconds": 30}))
         .send()
         .unwrap();
@@ -227,7 +225,7 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
     let server = jj_tandem_server::Server::new_with_faults_for_test(
         temporary.path().join("server-cache"),
         Some(bucket.to_str().unwrap()),
-        "renewal-secret",
+        jj_tandem_server::AuthMode::None,
         faults.clone(),
     )
     .unwrap();
@@ -320,16 +318,7 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
     std::fs::create_dir(&root).unwrap();
     let init = common::run_tandem_in(
         &root,
-        &[
-            "init",
-            "--server",
-            &address,
-            "--token",
-            "renewal-secret",
-            "--workspace",
-            "agent-a",
-            ".",
-        ],
+        &["init", "--server", &address, "--workspace", "agent-a", "."],
         &home,
     );
     common::assert_ok(&init, "initialize renewal workspace");
@@ -368,7 +357,6 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
     }
     let response = common::http_client()
         .post(format!("http://{address}/api/workspaces/agent-a/writer"))
-        .bearer_auth("renewal-secret")
         .json(&serde_json::json!({"holder": "competing-daemon", "ttlSeconds": 1}))
         .send()
         .unwrap();
@@ -381,7 +369,7 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
     ));
 
     std::fs::write(root.join("blocked.txt"), b"must remain unacknowledged\n").unwrap();
-    let version_before = common::api_get(&address, "renewal-secret", "/api/heads")
+    let version_before = common::api_get(&address, "/api/heads")
         .json::<serde_json::Value>()
         .unwrap()["version"]
         .as_u64()
@@ -416,7 +404,7 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
         outcome.unwrap(),
         jj_tandem_workspace::SnapshotOutcome::NotTheWriter { .. }
     ));
-    let version_after = common::api_get(&address, "renewal-secret", "/api/heads")
+    let version_after = common::api_get(&address, "/api/heads")
         .json::<serde_json::Value>()
         .unwrap()["version"]
         .as_u64()
@@ -488,7 +476,7 @@ impl Drop for DaemonProcess {
 /// What the server currently serves: the head version, and each workspace's
 /// last published operation.
 fn server_heads(fx: &ServerFixture) -> (u64, BTreeMap<String, String>) {
-    let body: serde_json::Value = common::api_get(&fx.addr, fx.token(), "/api/heads")
+    let body: serde_json::Value = common::api_get(&fx.addr, "/api/heads")
         .json()
         .expect("the heads endpoint answers JSON");
     let version = body["version"].as_u64().expect("a head version");

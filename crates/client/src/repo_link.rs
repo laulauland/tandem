@@ -2,13 +2,13 @@
 //!
 //! Three jj store traits — the backend, the op store and the op-heads store —
 //! each get their own directory under `.jj/repo/`, each are constructed by jj
-//! without reference to the other two, and each need the same three facts: the
-//! address to talk to, the bearer to talk with, and the workspace name to
-//! speak for. Every one of them wrote its own copy of the address-reading code
-//! before this file existed; adding the token would have made that three
-//! copies of two things.
+//! without reference to the other two, and each need the same two facts: the
+//! address to talk to and the workspace name to speak for. Every one of them
+//! wrote its own copy of the address-reading code before this file existed;
+//! adding authentication at the network layer left the address as the only
+//! connection fact a workspace stores.
 //!
-//! Each fact is a file next to the store, overridable by an environment
+//! Each fact comes from a file next to the store, overridable by an environment
 //! variable, because both halves have a use: the file is what `tandem init`
 //! leaves behind so an ordinary `jj` command in the workspace just works, and
 //! the variable is what a harness or a container sets when the workspace was
@@ -19,27 +19,15 @@ use std::path::Path;
 use jj_lib::backend::{BackendInitError, BackendLoadError};
 
 pub const SERVER_ADDRESS_FILE: &str = "server_address";
-pub const TOKEN_FILE: &str = "token";
 pub const WORKSPACE_ID_FILE: &str = "workspace_id";
 
 pub const SERVER_ADDRESS_ENV: &str = "TANDEM_SERVER";
-pub const TOKEN_ENV: &str = "TANDEM_TOKEN";
 pub const WORKSPACE_ID_ENV: &str = "TANDEM_WORKSPACE";
 
 /// Write everything a later `load` of this store will need.
-pub fn write_link(
-    store_path: &Path,
-    server_addr: &str,
-    token: &str,
-) -> Result<(), BackendInitError> {
+pub fn write_link(store_path: &Path, server_addr: &str) -> Result<(), BackendInitError> {
     std::fs::write(store_path.join(SERVER_ADDRESS_FILE), server_addr)
-        .map_err(|e| BackendInitError(e.into()))?;
-    write_token(store_path, token)
-}
-
-/// The token on its own, for the store that writes its address itself.
-pub fn write_token(store_path: &Path, token: &str) -> Result<(), BackendInitError> {
-    std::fs::write(store_path.join(TOKEN_FILE), token).map_err(|e| BackendInitError(e.into()))
+        .map_err(|e| BackendInitError(e.into()))
 }
 
 pub fn read_server_address(store_path: &Path) -> Result<String, BackendLoadError> {
@@ -56,29 +44,6 @@ pub fn read_server_address(store_path: &Path) -> Result<String, BackendLoadError
             .into(),
         )
     })
-}
-
-/// The bearer this workspace presents on every request.
-///
-/// Absent is a failure rather than an empty string: a server refuses an
-/// unauthenticated request, so a workspace with no token would fail later,
-/// somewhere less obvious, with an HTTP status instead of a sentence about
-/// where the token was supposed to be.
-pub fn read_token(store_path: &Path) -> Result<String, BackendLoadError> {
-    if let Some(token) = env_value(TOKEN_ENV) {
-        return Ok(token);
-    }
-    let path = store_path.join(TOKEN_FILE);
-    let token = std::fs::read_to_string(&path).map_err(|e| {
-        BackendLoadError(
-            anyhow::anyhow!(
-                "cannot read the tandem token from {} or {TOKEN_ENV} env: {e}",
-                path.display()
-            )
-            .into(),
-        )
-    })?;
-    Ok(token.trim().to_string())
 }
 
 /// The workspace this checkout speaks for. Unnamed means `default`.
@@ -120,13 +85,16 @@ mod tests {
     #[test]
     fn what_init_writes_is_what_load_reads() {
         let dir = tempfile::tempdir().expect("temp dir");
-        write_link(dir.path(), "127.0.0.1:13013", "tdmw_abc").expect("write the link");
+        write_link(dir.path(), "127.0.0.1:13013").expect("write the link");
 
         assert_eq!(
             read_server_address(dir.path()).expect("address"),
             "127.0.0.1:13013"
         );
-        assert_eq!(read_token(dir.path()).expect("token"), "tdmw_abc");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(SERVER_ADDRESS_FILE)).expect("server file"),
+            "127.0.0.1:13013"
+        );
     }
 
     #[test]
@@ -142,11 +110,11 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_token_says_where_it_was_looked_for() {
+    fn a_missing_server_address_says_where_it_was_looked_for() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let error = read_token(dir.path()).expect_err("no token file");
+        let error = read_server_address(dir.path()).expect_err("no server file");
         let message = format!("{error}");
-        assert!(message.contains(TOKEN_ENV), "{message}");
-        assert!(message.contains(TOKEN_FILE), "{message}");
+        assert!(message.contains(SERVER_ADDRESS_ENV), "{message}");
+        assert!(message.contains(SERVER_ADDRESS_FILE), "{message}");
     }
 }

@@ -29,6 +29,8 @@ use futures::io::Cursor;
 use jj_lib::backend::{CommitId, TreeId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
+use jj_lib::ref_name::WorkspaceName;
+use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -133,6 +135,13 @@ pub struct BucketStatus {
     pub replayed_heads: u64,
     pub replayed_entries: u64,
     pub replay_ms: u64,
+}
+
+/// What a local Git import brought into the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportLocalGitSummary {
+    pub imported_bookmarks: Vec<String>,
+    pub head_commit_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +271,14 @@ const MAX_OPERATION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OPERATION_PARENTS: usize = 1024;
 const MAX_OPERATION_PARENT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Marks a WAL commit record whose remaining bytes are a raw Git commit object.
+///
+/// Imported Git commits have no jj `change-id` header, so writing them back
+/// through jj's Git backend would add one and change their content hash. The
+/// marker keeps the original bytes so a cold replay restores the same commit
+/// IDs. A leading zero byte cannot start a valid protobuf commit record.
+const RAW_GIT_COMMIT_MAGIC: &[u8] = b"\0tandem-raw-git-commit\0";
+
 fn validate_operation_publish_size(
     data: &[u8],
     operation: &jj_lib::op_store::Operation,
@@ -352,6 +369,22 @@ impl Repository {
     }
 
     pub fn new_with_faults_and_budget(
+        settings: &jj_lib::settings::UserSettings,
+        repo: PathBuf,
+        bucket_spec: Option<&str>,
+        faults: Arc<FaultPoints>,
+        staging_budget: Arc<StagingBudget>,
+    ) -> Result<Self> {
+        let server =
+            Self::open_with_faults_and_budget(settings, repo, bucket_spec, faults, staging_budget)?;
+        server.recover_from_bucket()?;
+        Ok(server)
+    }
+
+    /// Construct the server over a repo directory and bucket without replaying
+    /// the bucket. Ordinary startup calls `recover_from_bucket` next; local Git
+    /// import seeds the freshly created bucket from the imported history instead.
+    fn open_with_faults_and_budget(
         settings: &jj_lib::settings::UserSettings,
         repo: PathBuf,
         bucket_spec: Option<&str>,
@@ -493,8 +526,201 @@ impl Repository {
             )
             .with_context(|| format!("decode {}", bootstrap_heads_path.display()))?;
         }
-        server.recover_from_bucket()?;
         Ok(server)
+    }
+
+    /// Import a local Git repository into a fresh Tandem repository.
+    pub fn import_local_git(
+        settings: &jj_lib::settings::UserSettings,
+        repo_dir: PathBuf,
+        bucket_spec: Option<&str>,
+        source_git_path: &Path,
+        branch: Option<&str>,
+    ) -> Result<(Self, ImportLocalGitSummary)> {
+        Self::import_local_git_with_faults_and_budget(
+            settings,
+            repo_dir,
+            bucket_spec,
+            source_git_path,
+            branch,
+            FaultPoints::from_environment(),
+            Arc::new(StagingBudget::default()),
+        )
+    }
+
+    /// Import a local Git repository under an explicit fault set and staging budget.
+    pub fn import_local_git_with_faults_and_budget(
+        settings: &jj_lib::settings::UserSettings,
+        repo_dir: PathBuf,
+        bucket_spec: Option<&str>,
+        source_git_path: &Path,
+        branch: Option<&str>,
+        faults: Arc<FaultPoints>,
+        staging_budget: Arc<StagingBudget>,
+    ) -> Result<(Self, ImportLocalGitSummary)> {
+        anyhow::ensure!(
+            source_git_path.exists(),
+            "source Git repository {} does not exist",
+            source_git_path.display()
+        );
+        let is_git_repo = source_git_path.join(".git").exists()
+            || (source_git_path.join("HEAD").is_file() && source_git_path.join("objects").is_dir());
+        anyhow::ensure!(
+            is_git_repo,
+            "source path {} is not a Git repository",
+            source_git_path.display()
+        );
+        let source_git_path = dunce::canonicalize(source_git_path).with_context(|| {
+            format!(
+                "canonicalize source Git repository {}",
+                source_git_path.display()
+            )
+        })?;
+
+        if repo_dir.join(".jj").exists() {
+            bail!(
+                "target repository directory {} is already initialized",
+                repo_dir.display()
+            );
+        }
+        fs::create_dir_all(&repo_dir)
+            .with_context(|| format!("create repository directory {}", repo_dir.display()))?;
+        Self::init_jj_git_repo(settings, &repo_dir)?;
+
+        let output = std::process::Command::new("git")
+            .args([
+                "-C",
+                &repo_dir.to_string_lossy(),
+                "fetch",
+                "--update-head-ok",
+                "--no-tags",
+                &source_git_path.to_string_lossy(),
+                "+refs/heads/*:refs/heads/*",
+            ])
+            .output()
+            .context("run git fetch for local Git import")?;
+        if !output.status.success() {
+            bail!(
+                "git fetch from {} failed: {}",
+                source_git_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+
+        let jj_repo_dir = dunce::canonicalize(repo_dir.join(".jj/repo"))
+            .with_context(|| format!("cannot canonicalize .jj/repo at {}", repo_dir.display()))?;
+        let factories = jj_lib::default_backend_factories::default_backend_factories();
+        let loader = factories
+            .load_repo(settings, &jj_repo_dir)
+            .context("load jj repo state for local Git import")?;
+        let loaded = pollster::block_on(loader.load_at_head(None))
+            .map_err(|e| anyhow!("load imported repository at head: {e}"))?;
+        let mut tx = loaded.start_transaction();
+        let import_options = jj_lib::git::GitImportOptions {
+            abandon_unreachable_commits: false,
+            record_synthetic_predecessors: false,
+            remote_auto_track_bookmarks: Default::default(),
+        };
+        pollster::block_on(jj_lib::git::import_refs(tx.repo_mut(), &import_options))
+            .map_err(|e| anyhow!("import Git refs: {e}"))?;
+
+        let all_bookmarks: BTreeMap<String, jj_lib::op_store::RefTarget> = tx
+            .repo()
+            .view()
+            .local_bookmarks()
+            .map(|(name, target)| (name.as_str().to_string(), target.clone()))
+            .collect();
+        let imported_bookmarks: Vec<String> = all_bookmarks
+            .iter()
+            .filter(|(_, target)| target.is_present())
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        let tip_commit_id: Option<CommitId> = if let Some(requested) = branch {
+            let Some(target) = all_bookmarks.get(requested) else {
+                bail!(
+                    "branch {requested:?} was not found in {} (available branches: {})",
+                    source_git_path.display(),
+                    if imported_bookmarks.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        imported_bookmarks.join(", ")
+                    }
+                );
+            };
+            if !target.is_present() {
+                bail!(
+                    "branch {requested:?} is absent in {}",
+                    source_git_path.display()
+                );
+            }
+            let Some(id) = target.as_normal() else {
+                bail!("branch {requested:?} is conflicted and has no single tip commit to import");
+            };
+            Some(id.clone())
+        } else {
+            let mut selected = None;
+            for candidate in ["main", "master"] {
+                if let Some(target) = all_bookmarks.get(candidate) {
+                    if target.is_present() {
+                        let Some(id) = target.as_normal() else {
+                            bail!("branch {candidate:?} is conflicted; select a branch explicitly");
+                        };
+                        selected = Some(id.clone());
+                        break;
+                    }
+                }
+            }
+            if selected.is_none() {
+                if let Some(name) = imported_bookmarks.first() {
+                    let target = all_bookmarks
+                        .get(name)
+                        .expect("imported bookmark exists in bookmark map");
+                    let Some(id) = target.as_normal() else {
+                        bail!("branch {name:?} is conflicted; select a branch explicitly");
+                    };
+                    selected = Some(id.clone());
+                }
+            }
+            selected
+        };
+
+        if let Some(tip_commit_id) = &tip_commit_id {
+            let tip_commit = tx.repo().store().get_commit(tip_commit_id)?;
+            let new_wc_commit = {
+                let builder = tx
+                    .repo_mut()
+                    .new_commit(vec![tip_commit_id.clone()], tip_commit.tree())
+                    .detach();
+                pollster::block_on(builder.write(tx.repo_mut()))
+                    .map_err(|e| anyhow!("create imported working-copy commit: {e}"))?
+            };
+            pollster::block_on(
+                tx.repo_mut()
+                    .edit(WorkspaceName::DEFAULT.to_owned(), &new_wc_commit),
+            )
+            .map_err(|e| anyhow!("point default workspace at imported commit: {e}"))?;
+            pollster::block_on(tx.repo_mut().rebase_descendants())
+                .map_err(|e| anyhow!("rebase imported descendants: {e}"))?;
+            pollster::block_on(tx.commit("import local git repository"))
+                .map_err(|e| anyhow!("commit local Git import operation: {e}"))?;
+        } else {
+            drop(tx);
+        }
+
+        let repo = Self::open_with_faults_and_budget(
+            settings,
+            repo_dir,
+            bucket_spec,
+            faults,
+            staging_budget,
+        )?;
+        repo.seed_imported_bucket()?;
+        let summary = ImportLocalGitSummary {
+            imported_bookmarks,
+            head_commit_id: tip_commit_id.as_ref().map(|id| id.hex()),
+        };
+        Ok((repo, summary))
     }
 
     /// Where the durable history lives and what this boot had to fetch from it.
@@ -898,6 +1124,14 @@ impl Repository {
                 Ok((tree_id.as_bytes().to_vec(), data.to_vec()))
             }
             "commit" => {
+                if let Some(raw) = data.strip_prefix(RAW_GIT_COMMIT_MAGIC) {
+                    let git_backend = self
+                        .store
+                        .backend_impl::<jj_lib::git_backend::GitBackend>()
+                        .context("raw Git commit replay requires the Git backend")?;
+                    let id = Self::write_raw_git_commit(git_backend, raw)?;
+                    return Ok((id, data.to_vec()));
+                }
                 let proto = jj_tandem_jj::protos::simple_store::Commit::decode(data)
                     .context("decode commit proto")?;
                 let commit = proto_convert::commit_from_proto(proto);
@@ -922,6 +1156,64 @@ impl Repository {
             }
             _ => bail!("unknown object kind: {kind}"),
         }
+    }
+
+    /// Read the raw Git commit bytes for an imported commit.
+    fn raw_git_commit_bytes(&self, id: &CommitId) -> Result<Vec<u8>> {
+        let backend = self
+            .store
+            .backend_impl::<jj_lib::git_backend::GitBackend>()
+            .context("raw Git commit access requires the Git backend")?;
+        let git_repo = backend.git_repo();
+        let oid = gix_hash::ObjectId::from_hex(id.hex().as_bytes())
+            .map_err(|e| anyhow!("invalid Git commit id {}: {e}", id.hex()))?;
+        let object = git_repo
+            .find_object(oid)
+            .map_err(|e| anyhow!("read raw Git commit {}: {e}", id.hex()))?;
+        Ok(object.data.clone())
+    }
+
+    fn write_raw_git_commit(
+        git_backend: &jj_lib::git_backend::GitBackend,
+        raw: &[u8],
+    ) -> Result<Vec<u8>> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let git_dir = git_backend.git_repo_path();
+        let mut child = std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                &git_dir.to_string_lossy(),
+                "hash-object",
+                "-w",
+                "-t",
+                "commit",
+                "--stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run git hash-object for raw commit replay")?;
+        {
+            let mut stdin = child.stdin.take().context("open git hash-object stdin")?;
+            stdin
+                .write_all(raw)
+                .context("write raw Git commit to git hash-object")?;
+        }
+        let output = child
+            .wait_with_output()
+            .context("wait for git hash-object")?;
+        if !output.status.success() {
+            bail!(
+                "git hash-object failed while replaying a raw commit: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let hex =
+            String::from_utf8(output.stdout).context("git hash-object output is not UTF-8")?;
+        let hex = hex.trim();
+        from_hex(hex).with_context(|| format!("decode Git object id {hex:?}"))
     }
 
     // ─── Operation/View operations ────────────────────────────────────
@@ -1484,6 +1776,216 @@ mod tests {
         assert_eq!(
             head_ids_for_wire(&heads),
             vec![vec![0x00, 0xff], vec![0x12, 0x34]]
+        );
+    }
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "tandem-repository-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("git stdout is UTF-8")
+    }
+
+    fn read_commit_tree_files(
+        store: &Arc<jj_lib::store::Store>,
+        commit_id: &CommitId,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let commit = store.get_commit(commit_id).expect("read commit");
+        let root_tree = commit.tree_ids().as_resolved().expect("resolved root tree");
+        let mut files = BTreeMap::new();
+        collect_tree_files(store, root_tree, "", &mut files);
+        files
+    }
+
+    fn collect_tree_files(
+        store: &Arc<jj_lib::store::Store>,
+        tree_id: &TreeId,
+        prefix: &str,
+        files: &mut BTreeMap<String, Vec<u8>>,
+    ) {
+        let tree = pollster::block_on(store.backend().read_tree(RepoPath::root(), tree_id))
+            .expect("read tree");
+        for entry in tree.entries() {
+            let name = entry.name().as_internal_str();
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match entry.value() {
+                jj_lib::backend::TreeValue::Tree(child) => {
+                    collect_tree_files(store, child, &path, files)
+                }
+                jj_lib::backend::TreeValue::File { id, .. } => {
+                    let mut reader =
+                        pollster::block_on(store.backend().read_file(RepoPath::root(), id))
+                            .expect("read file");
+                    let mut bytes = Vec::new();
+                    pollster::block_on(futures::io::AsyncReadExt::read_to_end(
+                        &mut reader,
+                        &mut bytes,
+                    ))
+                    .expect("read file bytes");
+                    files.insert(path, bytes);
+                }
+                jj_lib::backend::TreeValue::Symlink(_) => {}
+                jj_lib::backend::TreeValue::GitSubmodule(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn import_local_git_preserves_history_and_cold_recovers_from_bucket() {
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .expect("test settings");
+        let root = TestTempDir::new("import-local-git");
+        let source = root.path().join("source-git");
+        fs::create_dir_all(&source).expect("create source dir");
+        run_git(&source, &["init", "-q", "-b", "main"]);
+        run_git(&source, &["config", "user.name", "Test User"]);
+        run_git(&source, &["config", "user.email", "test@example.com"]);
+        run_git(&source, &["config", "commit.gpgsign", "false"]);
+
+        let first_hello = b"hello v1\x00\xff\n";
+        let first_root = b"root v1\n";
+        fs::create_dir_all(source.join("dir")).expect("create nested dir");
+        fs::write(source.join("dir/hello.txt"), first_hello).expect("write first hello");
+        fs::write(source.join("root.txt"), first_root).expect("write first root");
+        run_git(&source, &["add", "--all"]);
+        run_git(&source, &["commit", "-q", "-m", "first commit"]);
+        run_git(&source, &["branch", "feature"]);
+        let feature_tip = run_git(&source, &["rev-parse", "feature"])
+            .trim()
+            .to_string();
+
+        let second_hello = b"hello v2\n";
+        let second_root = b"root v2\n";
+        let second_only = b"only on the second commit\n";
+        fs::create_dir_all(source.join("dir/sub")).expect("create nested subdir");
+        fs::write(source.join("dir/hello.txt"), second_hello).expect("write second hello");
+        fs::write(source.join("root.txt"), second_root).expect("write second root");
+        fs::write(source.join("dir/sub/only-second.txt"), second_only)
+            .expect("write second-only file");
+        run_git(&source, &["add", "--all"]);
+        run_git(&source, &["commit", "-q", "-m", "second commit"]);
+        let main_tip = run_git(&source, &["rev-parse", "main"]).trim().to_string();
+
+        let bucket = root.path().join("bucket");
+        fs::create_dir_all(&bucket).expect("create bucket dir");
+        let bucket_spec = bucket.to_string_lossy().into_owned();
+        let (imported, summary) = Repository::import_local_git(
+            &settings,
+            root.path().join("imported-repo"),
+            Some(&bucket_spec),
+            &source,
+            None,
+        )
+        .expect("import local git repository");
+        assert_eq!(summary.imported_bookmarks, vec!["feature", "main"]);
+        assert_eq!(summary.head_commit_id.as_deref(), Some(main_tip.as_str()));
+        drop(imported);
+
+        let cold = Repository::new(
+            &settings,
+            root.path().join("cold-cache"),
+            Some(&bucket_spec),
+        )
+        .expect("cold recover imported repository from bucket");
+        let cold_repo = pollster::block_on(cold.repo_loader.load_at_head(None))
+            .expect("load cold replayed repo at head");
+        let bookmarks: BTreeMap<String, CommitId> = cold_repo
+            .view()
+            .local_bookmarks()
+            .filter(|(_, target)| target.is_present())
+            .map(|(name, target)| {
+                (
+                    name.as_str().to_string(),
+                    target
+                        .as_normal()
+                        .expect("imported bookmark is not conflicted")
+                        .clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bookmarks.keys().cloned().collect::<Vec<_>>(),
+            vec!["feature".to_string(), "main".to_string()]
+        );
+        assert_eq!(bookmarks["main"].hex(), main_tip);
+        assert_eq!(bookmarks["feature"].hex(), feature_tip);
+        assert_eq!(bookmarks["main"].hex(), summary.head_commit_id.unwrap());
+
+        assert_eq!(
+            cold_repo.view().wc_commit_ids().len(),
+            1,
+            "default workspace should point at the imported working-copy commit"
+        );
+
+        let main_commit = cold
+            .store
+            .get_commit(&bookmarks["main"])
+            .expect("read main commit");
+        assert_eq!(
+            main_commit.parent_ids(),
+            &[bookmarks["feature"].clone()],
+            "main should keep its imported parent chain"
+        );
+
+        let expected_feature = BTreeMap::from([
+            ("dir/hello.txt".to_string(), first_hello.to_vec()),
+            ("root.txt".to_string(), first_root.to_vec()),
+        ]);
+        let expected_main = BTreeMap::from([
+            ("dir/hello.txt".to_string(), second_hello.to_vec()),
+            ("dir/sub/only-second.txt".to_string(), second_only.to_vec()),
+            ("root.txt".to_string(), second_root.to_vec()),
+        ]);
+        assert_eq!(
+            read_commit_tree_files(&cold.store, &bookmarks["feature"]),
+            expected_feature
+        );
+        assert_eq!(
+            read_commit_tree_files(&cold.store, &bookmarks["main"]),
+            expected_main
         );
     }
 }

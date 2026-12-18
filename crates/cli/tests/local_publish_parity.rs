@@ -18,7 +18,7 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
     let server_dir = tempfile::tempdir()?;
     let server = Repository::new(&settings, server_dir.path().to_owned(), None)?;
     let mut cluster = jj_tandem_test_support::cluster::Cluster::start()?;
-    let client = jj_tandem_client::TandemClient::connect(&cluster.addr, &cluster.admin_token)?;
+    let client = jj_tandem_client::TandemClient::connect(&cluster.addr)?;
     let signature = jj_lib::backend::Signature {
         name: "Test User".into(),
         email: "test@tandem.dev".into(),
@@ -179,7 +179,6 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
             let index_before = std::fs::read(cluster.bucket.join(jj_tandem_wal::INDEX_KEY))?;
             let response = reqwest::blocking::Client::new()
                 .post(format!("{}/api/publish", cluster.base_url()))
-                .bearer_auth(&cluster.admin_token)
                 .header(
                     "If-Match",
                     jj_tandem_protocol::http::etag_for_version(before.version),
@@ -194,8 +193,7 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                 index_before
             );
             cluster.cold_restart()?;
-            let fresh =
-                jj_tandem_client::TandemClient::connect(&cluster.addr, &cluster.admin_token)?;
+            let fresh = jj_tandem_client::TandemClient::connect(&cluster.addr)?;
             assert_eq!(fresh.get_heads_state()?.heads, before.heads);
         }
     }

@@ -17,6 +17,10 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
 use jj_tandem_protocol::{
+    forge::{
+        CreateRepoRequest, ImportLocalGitRequest, ImportLocalGitResponse, ListReposResponse,
+        RepoSummary, WhoAmIResponse,
+    },
     hex::{from_hex, to_hex},
     http::etag_for_version,
     wire,
@@ -156,10 +160,9 @@ pub struct TandemClient {
     pub(crate) preparation: std::sync::Mutex<crate::prepared::Preparation>,
     http: reqwest::blocking::Client,
     target: ConnectorTarget,
-    /// The bearer every request carries. A server refuses a request without
-    /// one, the handshake included, so this is set before the first byte
-    /// leaves rather than being attached by whoever remembers to.
-    token: String,
+    /// Dev/test identity sent as `X-Tandem-As` when set. Production
+    /// authentication lives in the transport layer (`--auth tailscale`).
+    as_identity: Option<String>,
     repo_info: RepoInfoResponse,
     injected_rtt: Duration,
     /// Where an id that has already been fetched on this machine comes from
@@ -183,14 +186,14 @@ impl std::fmt::Debug for TandemClient {
 }
 
 impl TandemClient {
-    /// A separate HTTP session over the already validated target and bearer.
+    /// A separate HTTP session over the already validated target and identity.
     /// Background lease renewal must not repeat the handshake, because a
     /// transient second handshake cannot be allowed to silently disable it.
     pub fn independent_session(&self) -> Self {
         Self {
             http: self.http.clone(),
             target: self.target.clone(),
-            token: self.token.clone(),
+            as_identity: self.as_identity.clone(),
             repo_info: self.repo_info.clone(),
             injected_rtt: self.injected_rtt,
             cache: self.cache.clone(),
@@ -240,7 +243,7 @@ impl TandemClient {
         Arc::new(Self {
             http: build_http_client(Some(REQUEST_TIMEOUT)).unwrap(),
             target: ConnectorTarget::parse("example.test").unwrap(),
-            token: "test-token".to_string(),
+            as_identity: None,
             repo_info: RepoInfoResponse::default(),
             injected_rtt: Duration::ZERO,
             cache: None,
@@ -249,20 +252,38 @@ impl TandemClient {
         })
     }
 
-    pub fn connect(addr: &str, token: &str) -> Result<Arc<Self>> {
-        Self::connect_with_requirements(addr, token, &[])
+    /// Connect with the identity from `TANDEM_AS`, if set.
+    pub fn connect(addr: &str) -> Result<Arc<Self>> {
+        let as_identity = crate::env::as_identity();
+        Self::connect_as(addr, as_identity.as_deref())
     }
 
+    /// Connect with an explicit dev/test identity. `None` sends no
+    /// `X-Tandem-As` header, regardless of the environment.
+    pub fn connect_as(addr: &str, as_identity: Option<&str>) -> Result<Arc<Self>> {
+        Self::connect_with_requirements_as(addr, &[], as_identity)
+    }
+
+    /// Connect with the identity from `TANDEM_AS`, if set, and check that the
+    /// server advertises every required capability.
     pub fn connect_with_requirements(
         addr: &str,
-        token: &str,
         required_capabilities: &[RepoCapability],
+    ) -> Result<Arc<Self>> {
+        let as_identity = crate::env::as_identity();
+        Self::connect_with_requirements_as(addr, required_capabilities, as_identity.as_deref())
+    }
+
+    pub fn connect_with_requirements_as(
+        addr: &str,
+        required_capabilities: &[RepoCapability],
+        as_identity: Option<&str>,
     ) -> Result<Arc<Self>> {
         Self::connect_with_cache(
             addr,
-            token,
             required_capabilities,
             DiskCache::from_environment(),
+            as_identity,
         )
     }
 
@@ -271,9 +292,9 @@ impl TandemClient {
     /// without writing to a process-wide environment.
     pub fn connect_with_cache(
         addr: &str,
-        token: &str,
         required_capabilities: &[RepoCapability],
         cache: Option<Arc<DiskCache>>,
+        as_identity: Option<&str>,
     ) -> Result<Arc<Self>> {
         let target = ConnectorTarget::parse(addr)?;
         let http = build_http_client(Some(REQUEST_TIMEOUT))?;
@@ -281,7 +302,7 @@ impl TandemClient {
         let client = TandemClient {
             http,
             target,
-            token: token.to_string(),
+            as_identity: as_identity.map(str::to_string),
             // Filled in by the handshake immediately below.
             repo_info: RepoInfoResponse::default(),
             injected_rtt: bench_injected_rtt_delay(),
@@ -338,8 +359,11 @@ impl TandemClient {
         if !self.injected_rtt.is_zero() {
             std::thread::sleep(self.injected_rtt);
         }
+        let request = match &self.as_identity {
+            Some(identity) => request.header("X-Tandem-As", identity),
+            None => request,
+        };
         let response = request
-            .bearer_auth(&self.token)
             .send()
             .with_context(|| format!("request to tandem server {} failed", self.server_addr()))?;
         tracing::debug!(
@@ -472,36 +496,6 @@ impl TandemClient {
     #[allow(dead_code)]
     pub fn get_repo_info(&self) -> Result<RepoInfoResponse> {
         Ok(self.repo_info.clone())
-    }
-
-    /// The bearer this client presents, so that a caller holding one client
-    /// can hand the same credential to the next one it builds.
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    /// Ask for a workspace-scoped bearer.
-    ///
-    /// `Ok(None)` means the server refused this client's own token for the
-    /// job, which is what a workspace token gets: only the admin token mints.
-    /// The caller reads that as "what I am holding is already the workspace
-    /// token", which is what makes `tandem init --token` take either one.
-    pub fn mint_workspace_token(
-        &self,
-        workspace_id: &str,
-        ttl_seconds: Option<u64>,
-    ) -> Result<Option<wire::TokenBody>> {
-        let request = wire::MintTokenBody {
-            workspace_id: workspace_id.to_string(),
-            ttl_seconds,
-        };
-        let response = self.send(self.http.post(self.url("/api/tokens")).json(&request))?;
-        if response.status() == reqwest::StatusCode::FORBIDDEN {
-            return Ok(None);
-        }
-        let response = Self::check(response, "mint token")?;
-        let body: wire::TokenBody = response.json().context("decode minted token")?;
-        Ok(Some(body))
     }
 
     /// Take the writer role for a workspace, or keep it.
@@ -880,6 +874,135 @@ impl TandemClient {
     }
 }
 
+// ─── Forge control plane ──────────────────────────────────────────────────────
+
+/// Resolve the identity header for a forge control request. An explicit value
+/// is trimmed and used as given; `None` falls back to `TANDEM_AS`.
+fn forge_identity(as_identity: Option<&str>) -> Option<String> {
+    match as_identity {
+        Some(identity) => {
+            let trimmed = identity.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => crate::env::as_identity(),
+    }
+}
+
+fn forge_request(
+    http: &reqwest::blocking::Client,
+    method: reqwest::Method,
+    url: String,
+    as_identity: Option<&str>,
+) -> reqwest::blocking::RequestBuilder {
+    let request = http.request(method, url);
+    match forge_identity(as_identity) {
+        Some(identity) => request.header("X-Tandem-As", identity),
+        None => request,
+    }
+}
+
+fn forge_check(
+    request: reqwest::blocking::RequestBuilder,
+    server_addr: &str,
+    what: &str,
+) -> Result<reqwest::blocking::Response> {
+    let response = request
+        .send()
+        .with_context(|| format!("{what} request to {server_addr} failed"))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().unwrap_or_default();
+    bail!("{what} failed: HTTP {} — {body}", status.as_u16())
+}
+
+pub fn forge_whoami(server_addr: &str, as_identity: Option<&str>) -> Result<WhoAmIResponse> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let request = forge_request(
+        &http,
+        reqwest::Method::GET,
+        format!("{}/api/whoami", target.base_url()),
+        as_identity,
+    );
+    let response = forge_check(request, server_addr, "whoami")?;
+    response.json().context("decode whoami response")
+}
+
+pub fn forge_list_repos(server_addr: &str, as_identity: Option<&str>) -> Result<ListReposResponse> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let request = forge_request(
+        &http,
+        reqwest::Method::GET,
+        format!("{}/api/repos", target.base_url()),
+        as_identity,
+    );
+    let response = forge_check(request, server_addr, "list repos")?;
+    response.json().context("decode list repos response")
+}
+
+pub fn forge_create_repo(
+    server_addr: &str,
+    name: &str,
+    description: Option<&str>,
+    as_identity: Option<&str>,
+) -> Result<RepoSummary> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let body = CreateRepoRequest {
+        name: name.to_string(),
+        description: description.map(str::to_string),
+    };
+    let request = forge_request(
+        &http,
+        reqwest::Method::POST,
+        format!("{}/api/repos", target.base_url()),
+        as_identity,
+    )
+    .json(&body);
+    let response = forge_check(request, server_addr, "create repo")?;
+    response.json().context("decode create repo response")
+}
+
+pub fn forge_delete_repo(server_addr: &str, name: &str, as_identity: Option<&str>) -> Result<()> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let request = forge_request(
+        &http,
+        reqwest::Method::DELETE,
+        format!("{}/api/repos/{name}", target.base_url()),
+        as_identity,
+    );
+    forge_check(request, server_addr, "delete repo")?;
+    Ok(())
+}
+
+pub fn forge_import_local_git(
+    server_addr: &str,
+    name: &str,
+    path: &str,
+    branch: Option<&str>,
+    as_identity: Option<&str>,
+) -> Result<ImportLocalGitResponse> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let body = ImportLocalGitRequest {
+        path: path.to_string(),
+        branch: branch.map(str::to_string),
+    };
+    let request = forge_request(
+        &http,
+        reqwest::Method::POST,
+        format!("{}/api/repos/{name}/import-local", target.base_url()),
+        as_identity,
+    )
+    .json(&body);
+    let response = forge_check(request, server_addr, "import local git repository")?;
+    response.json().context("decode import-local response")
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn validate_file_response(
@@ -1059,12 +1182,6 @@ mod tests {
     // client's own bookkeeping. Fifty lines of HTTP/1.1 is cheaper than a
     // mocking crate, and the tree has no mocking crate for a reason.
 
-    /// What every request in these tests presents. The counting server does
-    /// not check it — the server's own tests do that — but it records it, so
-    /// that "the client sends the token it was given" is a fact a test can
-    /// state at the far end of a socket.
-    const TEST_TOKEN: &str = "tdmw_testtoken";
-
     #[test]
     fn failed_or_invalid_file_batches_retain_pending_bytes_and_do_not_warm_cache() {
         use crate::pending_files::PendingFiles;
@@ -1108,13 +1225,9 @@ mod tests {
                 CountingServer::start(HashMap::from([("/api/objects:batch".into(), response)]));
             let cache_dir = tempfile::tempdir().unwrap();
             let cache = Arc::new(DiskCache::open(cache_dir.path()));
-            let client = TandemClient::connect_with_cache(
-                &server.addr,
-                TEST_TOKEN,
-                &[],
-                Some(cache.clone()),
-            )
-            .unwrap();
+            let client =
+                TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None)
+                    .unwrap();
             let mut pending = PendingFiles::default();
             for (id, data) in &files {
                 pending.insert(id.clone(), data.clone());
@@ -1149,8 +1262,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(cache_dir.path()));
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], Some(cache.clone()))
-                .unwrap();
+            TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None).unwrap();
         client.put_files_batch(&files).unwrap();
         assert_eq!(cache.get("file", &[1; 20]), Some(vec![0, 255]));
     }
@@ -1162,8 +1274,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(cache_dir.path()));
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], Some(cache.clone()))
-                .unwrap();
+            TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None).unwrap();
         drop(server);
 
         let mut pending = PendingFiles::default();
@@ -1203,7 +1314,7 @@ mod tests {
     struct CountingServer {
         addr: String,
         requests: Arc<AtomicU64>,
-        authorizations: Arc<Mutex<Vec<String>>>,
+        identities: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         acceptor: Option<std::thread::JoinHandle<()>>,
         connections: Arc<Mutex<Vec<std::net::TcpStream>>>,
@@ -1222,14 +1333,14 @@ mod tests {
                 .expect("nonblocking listener");
 
             let requests = Arc::new(AtomicU64::new(0));
-            let authorizations = Arc::new(Mutex::new(Vec::new()));
+            let identities = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
             let objects = Arc::new(objects);
             let connections = Arc::new(Mutex::new(Vec::new()));
 
             let acceptor = {
                 let requests = Arc::clone(&requests);
-                let authorizations = Arc::clone(&authorizations);
+                let identities = Arc::clone(&identities);
                 let stop = Arc::clone(&stop);
                 let connections = Arc::clone(&connections);
                 std::thread::spawn(move || {
@@ -1244,11 +1355,11 @@ mod tests {
                                     .unwrap()
                                     .push(stream.try_clone().unwrap());
                                 let requests = Arc::clone(&requests);
-                                let authorizations = Arc::clone(&authorizations);
+                                let identities = Arc::clone(&identities);
                                 let objects = Arc::clone(&objects);
                                 let headers = headers.clone();
                                 std::thread::spawn(move || {
-                                    serve(stream, requests, authorizations, objects, headers)
+                                    serve(stream, requests, identities, objects, headers)
                                 });
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1263,7 +1374,7 @@ mod tests {
             Self {
                 addr,
                 requests,
-                authorizations,
+                identities,
                 stop,
                 acceptor: Some(acceptor),
                 connections,
@@ -1274,8 +1385,8 @@ mod tests {
             self.requests.load(Ordering::Relaxed)
         }
 
-        fn authorizations(&self) -> Vec<String> {
-            self.authorizations.lock().expect("authorizations").clone()
+        fn identities(&self) -> Vec<String> {
+            self.identities.lock().expect("identities").clone()
         }
     }
 
@@ -1294,7 +1405,7 @@ mod tests {
     fn serve(
         stream: std::net::TcpStream,
         requests: Arc<AtomicU64>,
-        authorizations: Arc<Mutex<Vec<String>>>,
+        identities: Arc<Mutex<Vec<String>>>,
         objects: Arc<HashMap<String, Vec<u8>>>,
         headers: String,
     ) {
@@ -1331,12 +1442,12 @@ mod tests {
                 }
                 if let Some(value) = header
                     .split_once(':')
-                    .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("x-tandem-as"))
                     .map(|(_, value)| value.trim())
                 {
-                    authorizations
+                    identities
                         .lock()
-                        .expect("authorizations")
+                        .expect("identities")
                         .push(value.to_string());
                 }
                 if let Some(value) = header
@@ -1448,8 +1559,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(temp.path()));
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], Some(cache.clone()))
-                .unwrap();
+            TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None).unwrap();
         let view = View::make_root(CommitId::from_bytes(&[37; 20]));
         let view_id = jj_lib::content_hash::blake2b_hash(&view).to_vec();
         let operation = Operation::make_root(ViewId::new(view_id.clone()));
@@ -1497,7 +1607,6 @@ mod tests {
         let store = crate::op_store::TandemOpStore::init(
             temp.path(),
             &server.addr,
-            TEST_TOKEN,
             RootOperationData {
                 root_commit_id: CommitId::from_bytes(&[0; 20]),
             },
@@ -1537,7 +1646,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp dir");
 
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], cache_at(tmp.path()))
+            TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
                 .expect("connect");
         assert_eq!(client.requests_sent(), 1, "the handshake, and nothing else");
 
@@ -1568,9 +1677,8 @@ mod tests {
         )]));
         let tmp = tempfile::tempdir().expect("temp dir");
 
-        let first =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], cache_at(tmp.path()))
-                .expect("connect the first client");
+        let first = TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
+            .expect("connect the first client");
         assert_eq!(
             first.get_object(KIND_FILE, &id).expect("cold read"),
             payload
@@ -1578,7 +1686,7 @@ mod tests {
         let after_warming = server.requests();
 
         let second =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], cache_at(tmp.path()))
+            TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
                 .expect("connect the second client");
         assert_eq!(
             second.get_object(KIND_FILE, &id).expect("warm read"),
@@ -1607,7 +1715,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp dir");
 
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], cache_at(tmp.path()))
+            TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
                 .expect("connect");
         assert_eq!(
             client.get_object(KIND_FILE, &id).expect("cold read"),
@@ -1654,7 +1762,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp dir");
 
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], cache_at(tmp.path()))
+            TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
                 .expect("connect");
         assert!(client.get_object(KIND_FILE, &id).is_err());
         assert!(
@@ -1681,7 +1789,7 @@ mod tests {
         )]));
 
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], None).expect("connect");
+            TandemClient::connect_with_cache(&server.addr, &[], None, None).expect("connect");
         assert_eq!(
             client.get_object(KIND_FILE, &id).expect("first read"),
             payload
@@ -1722,7 +1830,7 @@ mod tests {
     }
 
     #[test]
-    fn every_request_carries_the_token_the_client_was_given() {
+    fn every_request_carries_the_dev_identity_when_one_was_given() {
         let id = vec![0x01, 0x02];
         let server = CountingServer::start(HashMap::from([(
             format!("/api/objects/file/{}", to_hex(&id)),
@@ -1730,17 +1838,296 @@ mod tests {
         )]));
 
         let client =
-            TandemClient::connect_with_cache(&server.addr, TEST_TOKEN, &[], None).expect("connect");
+            TandemClient::connect_with_cache(&server.addr, &[], None, Some("workspace:agent-a"))
+                .expect("connect");
         client.get_object(KIND_FILE, &id).expect("read");
 
-        let seen = server.authorizations();
+        let seen = server.identities();
         assert_eq!(
             seen.len(),
             2,
-            "the handshake and the read, both authorized: {seen:?}"
+            "the handshake and the read, both identified: {seen:?}"
         );
-        for header in seen {
-            assert_eq!(header, format!("Bearer {TEST_TOKEN}"));
+        for identity in seen {
+            assert_eq!(identity, "workspace:agent-a");
         }
+    }
+
+    #[test]
+    fn requests_send_no_identity_header_without_one() {
+        let server = CountingServer::start(HashMap::new());
+        let client =
+            TandemClient::connect_with_cache(&server.addr, &[], None, None).expect("connect");
+        assert!(client.get_object(KIND_FILE, &[1]).is_err());
+        assert!(
+            server.identities().is_empty(),
+            "no X-Tandem-As header must be sent when no identity is set"
+        );
+    }
+
+    struct ForgeRequest {
+        method: String,
+        path: String,
+        identity: Option<String>,
+        body: String,
+    }
+
+    struct ForgeServer {
+        addr: String,
+        requests: Arc<Mutex<Vec<ForgeRequest>>>,
+        stop: Arc<AtomicBool>,
+        acceptor: Option<std::thread::JoinHandle<()>>,
+        connections: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    }
+
+    impl ForgeServer {
+        fn start(responses: HashMap<(String, String), (u16, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind forge server");
+            let addr = listener.local_addr().expect("local addr").to_string();
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let connections = Arc::new(Mutex::new(Vec::new()));
+            let responses = Arc::new(responses);
+            let acceptor = {
+                let requests = Arc::clone(&requests);
+                let stop = Arc::clone(&stop);
+                let connections = Arc::clone(&connections);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                stream.set_nonblocking(false).expect("blocking connection");
+                                connections
+                                    .lock()
+                                    .unwrap()
+                                    .push(stream.try_clone().unwrap());
+                                let requests = Arc::clone(&requests);
+                                let responses = Arc::clone(&responses);
+                                std::thread::spawn(move || {
+                                    serve_forge(stream, requests, responses)
+                                });
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+            };
+            Self {
+                addr,
+                requests,
+                stop,
+                acceptor: Some(acceptor),
+                connections,
+            }
+        }
+
+        fn take_requests(&self) -> Vec<ForgeRequest> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+
+    impl Drop for ForgeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.acceptor.take() {
+                let _ = handle.join();
+            }
+            for connection in self.connections.lock().unwrap().drain(..) {
+                let _ = connection.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    fn serve_forge(
+        stream: std::net::TcpStream,
+        requests: Arc<Mutex<Vec<ForgeRequest>>>,
+        responses: Arc<HashMap<(String, String), (u16, Vec<u8>)>>,
+    ) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+
+        let mut identity = None;
+        let mut content_length = 0usize;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("x-tandem-as") {
+                    identity = Some(value.trim().to_string());
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        requests.lock().unwrap().push(ForgeRequest {
+            method: method.clone(),
+            path: path.clone(),
+            identity,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
+
+        let (status, response_body) = responses
+            .get(&(method, path))
+            .cloned()
+            .unwrap_or_else(|| (404, br#"{"error":"not found"}"#.to_vec()));
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            403 => "Forbidden",
+            404 => "Not Found",
+            _ => "Status",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            response_body.len()
+        );
+        let _ = writer.write_all(response.as_bytes());
+        let _ = writer.write_all(&response_body);
+        let _ = writer.flush();
+    }
+
+    #[test]
+    fn forge_whoami_gets_whoami_with_the_explicit_identity() {
+        let who = WhoAmIResponse {
+            identity: "workspace:agent-a".to_string(),
+            node_name: Some("dev".to_string()),
+            auth_mode: "none".to_string(),
+            role: jj_tandem_protocol::forge::ForgeRole::Workspace,
+            workspace: Some("agent-a".to_string()),
+            repos: vec!["*".to_string()],
+            grants: Vec::new(),
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            ("GET".to_string(), "/api/whoami".to_string()),
+            (200, serde_json::to_vec(&who).unwrap()),
+        )]));
+
+        let answer = forge_whoami(&server.addr, Some("workspace:agent-a")).unwrap();
+        assert_eq!(answer, who);
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/api/whoami");
+        assert_eq!(requests[0].identity.as_deref(), Some("workspace:agent-a"));
+    }
+
+    #[test]
+    fn forge_list_repos_and_create_repo_use_the_control_endpoints() {
+        let summary = RepoSummary {
+            name: "project".to_string(),
+            description: Some("desc".to_string()),
+            created_at: 42,
+        };
+        let list = ListReposResponse {
+            repos: vec![summary.clone()],
+        };
+        let server = ForgeServer::start(HashMap::from([
+            (
+                ("GET".to_string(), "/api/repos".to_string()),
+                (200, serde_json::to_vec(&list).unwrap()),
+            ),
+            (
+                ("POST".to_string(), "/api/repos".to_string()),
+                (201, serde_json::to_vec(&summary).unwrap()),
+            ),
+        ]));
+
+        assert_eq!(
+            forge_list_repos(&server.addr, Some("readonly")).unwrap(),
+            list
+        );
+        assert_eq!(
+            forge_create_repo(&server.addr, "project", Some("desc"), Some("admin")).unwrap(),
+            summary
+        );
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].identity.as_deref(), Some("readonly"));
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].identity.as_deref(), Some("admin"));
+        let body: CreateRepoRequest = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(body.name, "project");
+        assert_eq!(body.description.as_deref(), Some("desc"));
+    }
+
+    #[test]
+    fn forge_delete_repo_reports_status_and_body_on_failure() {
+        let server = ForgeServer::start(HashMap::from([(
+            ("DELETE".to_string(), "/api/repos/project".to_string()),
+            (403, br#"{"error":"forbidden repo"}"#.to_vec()),
+        )]));
+        let error = forge_delete_repo(&server.addr, "project", None).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("forbidden repo"), "{message}");
+        let requests = server.take_requests();
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].path, "/api/repos/project");
+    }
+
+    #[test]
+    fn forge_import_local_git_posts_the_request_and_decodes_the_response() {
+        let response = ImportLocalGitResponse {
+            repo: RepoSummary {
+                name: "project".to_string(),
+                description: None,
+                created_at: 7,
+            },
+            imported_bookmarks: vec!["main".to_string()],
+            head_commit_id: Some("deadbeef".to_string()),
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "POST".to_string(),
+                "/api/repos/project/import-local".to_string(),
+            ),
+            (200, serde_json::to_vec(&response).unwrap()),
+        )]));
+        let actual = forge_import_local_git(
+            &server.addr,
+            "project",
+            "/tmp/repo",
+            Some("main"),
+            Some("admin"),
+        )
+        .unwrap();
+        assert_eq!(actual, response);
+        let requests = server.take_requests();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/repos/project/import-local");
+        assert_eq!(requests[0].identity.as_deref(), Some("admin"));
+        let body: ImportLocalGitRequest = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body.path, "/tmp/repo");
+        assert_eq!(body.branch.as_deref(), Some("main"));
     }
 }

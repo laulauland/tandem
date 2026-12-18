@@ -15,7 +15,10 @@ pub mod prepared;
 pub mod repo_link;
 mod sessions;
 
-pub use http_client::TandemClient;
+pub use http_client::{
+    forge_create_repo, forge_delete_repo, forge_import_local_git, forge_list_repos, forge_whoami,
+    TandemClient,
+};
 
 /// Register Tandem's three remote stores with jj.
 pub fn tandem_factories() -> StoreFactories {

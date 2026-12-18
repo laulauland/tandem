@@ -30,9 +30,6 @@ pub struct Cluster {
     pub addr: String,
     /// The faults this server is under. Shared with every restart of it.
     pub faults: Arc<FaultPoints>,
-    /// The token that mints workspace tokens. Fixed for the life of the
-    /// cluster, so that a restart keeps accepting what the agents hold.
-    pub admin_token: String,
     runtime: Runtime,
     running: Option<Running>,
 }
@@ -64,7 +61,6 @@ impl Cluster {
             bucket,
             addr: "127.0.0.1:0".to_string(),
             faults: FaultPoints::inert(),
-            admin_token: jj_tandem_server::generate_admin_token(),
             runtime,
             running: None,
         };
@@ -85,7 +81,7 @@ impl Cluster {
             Arc::clone(&self.faults),
         )
         .context("start the in-process server")?;
-        let server = Server::from_repository(repository, &self.admin_token);
+        let server = Server::from_repository(repository, jj_tandem_server::AuthMode::None);
 
         let app = jj_tandem_server::router(Arc::new(server));
 

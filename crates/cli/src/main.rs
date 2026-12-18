@@ -6,6 +6,10 @@
 //!   tandem daemon [dir]                          → watch, snapshot, publish
 //!   tandem <jj args>                             → stock jj via CliRunner
 
+use jj_tandem_client::{
+    forge_create_repo, forge_delete_repo, forge_import_local_git, forge_list_repos, forge_whoami,
+};
+use jj_tandem_protocol::forge::ForgeRole;
 use jj_tandem_server::{self as server, control, resolve_control_socket};
 use jj_tandem_workspace::{
     clone_tandem_workspace, init_tandem_workspace, is_running, read_status, resolve_debounce,
@@ -18,10 +22,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 mod address;
-mod credentials;
 use address::CloneTarget;
 
 // ─── Help text ────────────────────────────────────────────────────────────────
@@ -38,25 +41,21 @@ JJ COMMANDS:
       ... and every other jj command
 
 ENVIRONMENT:
-    TANDEM_SERVER           Server address (host:port) — used by the tandem
-                            backend when connecting to a remote store
+    TANDEM_SERVER           Server address (host:port or URL) — used by the
+                            tandem backend when connecting to a remote store
     TANDEM_WORKSPACE        Workspace name for `td init` when --workspace
                             is not provided
-    TANDEM_ADMIN_TOKEN      The token `td serve` and `td up` accept as
-                            the administrator's. It is what mints workspace
-                            tokens. Required for `td serve`. If unset,
-                            `td up` generates and prints it; treat that
-                            terminal output as secret
-    TANDEM_RETAINED_SIGNING_KEYS
-                            Comma-separated prior hosted signing keys accepted
-                            only for existing owner and workspace credentials.
-                            Configure through a protected environment file
-    TANDEM_TOKEN            The token `td init`, `td clone`, and
-                            `td watch` present.
-                            Either the admin token or one already scoped to the
-                            workspace. Hosted clone also reads the exact host
-                            from $XDG_CONFIG_HOME/td/credentials, else
-                            $HOME/.config/td/credentials
+    TANDEM_AUTH             Authentication mode for `td serve`: tailscale
+                            (default) or none
+    TANDEM_TAILSCALE_SOCKET Local tailscaled Unix socket for Tailscale
+                            authentication. Defaults to
+                            /var/run/tailscale/tailscaled.sock
+    TANDEM_TAILSCALE_CAP_KEY
+                            Capability key that carries forge grants in
+                            Tailscale WhoIs CapMap. Defaults to
+                            tandem.dev/cap/forge
+    TANDEM_AS               Dev/test identity for `--auth none` servers:
+                            admin, readonly, or workspace:<name>
     TANDEM_LISTEN           Listen address for `td up` (host:port).
                             If unset, tandem auto-selects a free port
                             in 0.0.0.0:13013-13063
@@ -73,14 +72,18 @@ ENVIRONMENT:
     TANDEM_DISABLE_CACHE    Set to 1/true to read everything from the server
 
 SETUP:
-    # Set TANDEM_ADMIN_TOKEN through a protected environment, then start a server
-    td serve --listen 0.0.0.0:13013 --repo /path/to/repo
+    # Start a multi-repository forge authenticated by Tailscale
+    td serve --listen 0.0.0.0:13013 --repo /srv/forge
 
-    # Set TANDEM_TOKEN through a protected environment, then create a workspace
-    td clone server:13013 my-workspace --workspace agent-a
+    # Check who you are and create a repository
+    td whoami --server forge.ts.net
+    td repo create --server forge.ts.net monorepo
+
+    # Clone a repository into a workspace (add --create to create it on demand)
+    td clone forge.ts.net/monorepo ./work --workspace agent-a
 
     # Let file changes publish themselves
-    cd my-workspace
+    cd work
     td daemon &
     echo 'hello' > hello.txt
 
@@ -90,22 +93,30 @@ SETUP:
 
 const SERVE_AFTER_HELP: &str = "\
 EXAMPLES:
-    td serve --listen 0.0.0.0:13013 --repo /srv/project
-    td serve --listen 127.0.0.1:13013 --repo .";
+    # Multi-repository forge, Tailscale capability authentication
+    td serve --listen 0.0.0.0:13013 --repo /srv/forge
+
+    # Single-repository server without authentication (local development)
+    td serve --listen 127.0.0.1:13013 --repo /srv/project --single-repo --auth none
+
+    # Point Tailscale authentication at a specific tailscaled socket
+    td serve --auth tailscale --tailscale-socket /var/run/tailscale/tailscaled.sock";
 
 const INIT_AFTER_HELP: &str = "\
 EXAMPLES:
-    TANDEM_SERVER=server:13013 TANDEM_TOKEN=tdma_… td init .";
+    TANDEM_SERVER=127.0.0.1:13013 td init .";
 
 const CLONE_AFTER_HELP: &str = "\
 EXAMPLES:
-    td clone tandem.example/you/my-project ./work --workspace agent-a
-    TANDEM_TOKEN=tdma_… td clone server:13013 ./work --workspace agent-a
+    td clone forge.ts.net/monorepo ./work --workspace agent-a
+    td clone forge.ts.net/monorepo ./work --workspace agent-a --create
+    td clone 127.0.0.1:13013 ./work --workspace agent-a
 
-A clone of a workspace name the server already knows attaches to it: the files
-that come back are the last snapshot that name published, wherever the machine
-that published them has gone. It also fills the local cache, which is what
-makes it the thing to run when baking an image.";
+A repository address names the forge repository to clone; `--create` creates
+it first when it does not exist. A clone of a workspace name the server already
+knows attaches to it: the files that come back are the last snapshot that name
+published, wherever the machine that published them has gone. It also fills the
+local cache, which is what makes it the thing to run when baking an image.";
 
 const DAEMON_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -142,6 +153,12 @@ struct Cli {
     command: Option<Commands>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AuthChoice {
+    Tailscale,
+    None,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Start the tandem server (foreground)
@@ -173,28 +190,39 @@ enum Commands {
         /// Defaults to a directory inside the repo.
         #[arg(long, env = "TANDEM_BUCKET")]
         bucket: Option<String>,
-        /// The token that mints workspace tokens. Generated and logged if
-        /// omitted.
-        #[arg(long, env = "TANDEM_ADMIN_TOKEN")]
-        admin_token: Option<String>,
-        /// Serve named repositories from the bucket
-        #[arg(long, env = "TANDEM_HOSTED")]
-        hosted: bool,
+        /// Authentication mode: Tailscale capability forge, or none for local
+        /// development
+        #[arg(long, env = "TANDEM_AUTH", default_value = "tailscale")]
+        auth: AuthChoice,
+        /// Local tailscaled Unix socket used for Tailscale WhoIs lookups
+        #[arg(
+            long,
+            env = "TANDEM_TAILSCALE_SOCKET",
+            default_value = server::tailscale::DEFAULT_TAILSCALE_SOCKET
+        )]
+        tailscale_socket: String,
+        /// Capability key that carries forge grants in Tailscale CapMap
+        #[arg(
+            long,
+            env = "TANDEM_TAILSCALE_CAP_KEY",
+            default_value = server::tailscale::DEFAULT_CAP_KEY
+        )]
+        cap_key: String,
+        /// Serve one repository at the root API instead of a multi-repository
+        /// forge
+        #[arg(long)]
+        single_repo: bool,
     },
 
     /// Initialize a tandem-backed workspace
     #[command(after_help = INIT_AFTER_HELP)]
     Init {
-        /// Server address (host:port)
+        /// Server address (host:port or URL)
         #[arg(long, env = "TANDEM_SERVER")]
         server: String,
         /// Workspace name (auto-generated if omitted)
         #[arg(long, env = "TANDEM_WORKSPACE")]
         workspace: Option<String>,
-        /// The server's admin token, or a token already scoped to this
-        /// workspace
-        #[arg(long, env = "TANDEM_TOKEN")]
-        token: String,
         /// Workspace directory
         #[arg(default_value = ".")]
         path: String,
@@ -203,7 +231,7 @@ enum Commands {
     /// Create a tandem workspace, or attach to one the server already has
     #[command(after_help = CLONE_AFTER_HELP)]
     Clone {
-        /// Server address (host:port)
+        /// Server address (host:port) or repository address (<host>/<repo>)
         #[arg(env = "TANDEM_SERVER")]
         server: String,
         /// Workspace directory
@@ -212,9 +240,25 @@ enum Commands {
         /// Workspace name (auto-generated if omitted)
         #[arg(long, env = "TANDEM_WORKSPACE")]
         workspace: Option<String>,
-        /// Owner or workspace token; hosted clone can read its credential file
-        #[arg(long, env = "TANDEM_TOKEN")]
-        token: Option<String>,
+        /// Create the named repository when the server does not have it yet
+        #[arg(long)]
+        create: bool,
+    },
+
+    /// Show the authenticated identity and forge grants
+    Whoami {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage forge repositories
+    Repo {
+        #[command(subcommand)]
+        command: RepoCommands,
     },
 
     /// Watch a workspace and publish its file changes as operations
@@ -240,12 +284,9 @@ enum Commands {
 
     /// Stream head change notifications (requires server)
     Watch {
-        /// Server address (host:port)
+        /// Server address (host:port or URL)
         #[arg(long, env = "TANDEM_SERVER")]
         server: String,
-        /// A token the server accepts
-        #[arg(long, env = "TANDEM_TOKEN")]
-        token: String,
     },
 
     /// Start tandem server as a background daemon
@@ -268,10 +309,6 @@ enum Commands {
         /// Bucket holding the write-ahead log (see `td serve --bucket`)
         #[arg(long, env = "TANDEM_BUCKET")]
         bucket: Option<String>,
-        /// The token that mints workspace tokens. Generated and printed if
-        /// omitted.
-        #[arg(long, env = "TANDEM_ADMIN_TOKEN")]
-        admin_token: Option<String>,
     },
 
     /// Stop the tandem daemon
@@ -286,6 +323,57 @@ enum Commands {
     Server {
         #[command(subcommand)]
         command: ServerCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCommands {
+    /// List repositories visible to this identity
+    List {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an empty repository
+    Create {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name
+        name: String,
+        /// Optional repository description
+        #[arg(long)]
+        description: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a repository
+    Delete {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name
+        name: String,
+    },
+    /// Import a local Git repository as a named forge repository
+    Import {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Path to the local Git repository
+        path: String,
+        /// Repository name on the forge
+        name: String,
+        /// Git branch to import (defaults to the default branch)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -327,8 +415,8 @@ pub fn main() -> ExitCode {
     match args.get(1).map(|s| s.as_str()) {
         None
         | Some(
-            "serve" | "init" | "clone" | "daemon" | "watch" | "up" | "down" | "server" | "--help"
-            | "-h" | "--version" | "-V",
+            "serve" | "init" | "clone" | "whoami" | "repo" | "daemon" | "watch" | "up" | "down"
+            | "server" | "--help" | "-h" | "--version" | "-V",
         ) => {}
         _ => return run_jj(),
     }
@@ -349,8 +437,10 @@ pub fn main() -> ExitCode {
             daemon,
             log_file,
             bucket,
-            admin_token,
-            hosted,
+            auth,
+            tailscale_socket,
+            cap_key,
+            single_repo,
         }) => run_serve(
             &listen,
             &repo,
@@ -360,27 +450,46 @@ pub fn main() -> ExitCode {
             daemon,
             log_file.as_deref(),
             bucket.as_deref(),
-            admin_token.as_deref(),
-            hosted,
+            auth,
+            &tailscale_socket,
+            &cap_key,
+            single_repo,
         ),
         Some(Commands::Init {
             server,
             workspace,
-            token,
             path,
         }) => {
             let workspace_name = resolve_init_workspace_name(workspace.as_deref());
-            run_tandem_init(&server, &token, &workspace_name, &path)
+            run_tandem_init(&server, &workspace_name, &path)
         }
         Some(Commands::Clone {
             server,
             dir,
             workspace,
-            token,
+            create,
         }) => {
             let workspace_name = resolve_init_workspace_name(workspace.as_deref());
-            run_clone(&server, token.as_deref(), &workspace_name, &dir)
+            run_clone(&server, create, &workspace_name, &dir)
         }
+        Some(Commands::Whoami { server, json }) => run_whoami(&server, json),
+        Some(Commands::Repo { command }) => match command {
+            RepoCommands::List { server, json } => run_repo_list(&server, json),
+            RepoCommands::Create {
+                server,
+                name,
+                description,
+                json,
+            } => run_repo_create(&server, &name, description.as_deref(), json),
+            RepoCommands::Delete { server, name } => run_repo_delete(&server, &name),
+            RepoCommands::Import {
+                server,
+                path,
+                name,
+                branch,
+                json,
+            } => run_repo_import(&server, &path, &name, branch.as_deref(), json),
+        },
         Some(Commands::Daemon {
             path,
             debounce_ms,
@@ -394,7 +503,7 @@ pub fn main() -> ExitCode {
                 run_workspace_daemon(&path, debounce_ms, writer_ttl_seconds)
             }
         }
-        Some(Commands::Watch { server, token }) => run_watch(&server, &token),
+        Some(Commands::Watch { server }) => run_watch(&server),
         Some(Commands::Up {
             repo,
             listen,
@@ -402,7 +511,6 @@ pub fn main() -> ExitCode {
             log_file,
             control_socket,
             bucket,
-            admin_token,
         }) => run_up(
             &repo,
             listen.as_deref(),
@@ -410,7 +518,6 @@ pub fn main() -> ExitCode {
             log_file.as_deref(),
             control_socket.as_deref(),
             bucket.as_deref(),
-            admin_token.as_deref(),
         ),
         Some(Commands::Down { control_socket }) => run_down(control_socket.as_deref()),
         Some(Commands::Server { command }) => match command {
@@ -427,10 +534,132 @@ pub fn main() -> ExitCode {
     }
 }
 
+// ─── Forge control plane ──────────────────────────────────────────────────────
+
+fn role_name(role: ForgeRole) -> &'static str {
+    match role {
+        ForgeRole::ReadOnly => "readonly",
+        ForgeRole::Workspace => "workspace",
+        ForgeRole::Admin => "admin",
+    }
+}
+
+fn run_whoami(server_addr: &str, json: bool) -> ExitCode {
+    match forge_whoami(server_addr, None) {
+        Ok(who) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&who).unwrap());
+            } else {
+                println!("identity: {}", who.identity);
+                println!("node: {}", who.node_name.as_deref().unwrap_or("-"));
+                println!("auth: {}", who.auth_mode);
+                println!("role: {}", role_name(who.role));
+                println!("workspace: {}", who.workspace.as_deref().unwrap_or("-"));
+                println!("repos: {}", who.repos.join(", "));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_list(server_addr: &str, json: bool) -> ExitCode {
+    match forge_list_repos(server_addr, None) {
+        Ok(listed) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&listed).unwrap());
+            } else if listed.repos.is_empty() {
+                println!("no repositories");
+            } else {
+                for repo in &listed.repos {
+                    match repo.description.as_deref() {
+                        Some(description) if !description.is_empty() => {
+                            println!("{}\t{}", repo.name, description)
+                        }
+                        _ => println!("{}", repo.name),
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_create(
+    server_addr: &str,
+    name: &str,
+    description: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    match forge_create_repo(server_addr, name, description, None) {
+        Ok(summary) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                println!("created repository {}", summary.name);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_delete(server_addr: &str, name: &str) -> ExitCode {
+    match forge_delete_repo(server_addr, name, None) {
+        Ok(()) => {
+            println!("deleted repository {name}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_import(
+    server_addr: &str,
+    path: &str,
+    name: &str,
+    branch: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    match forge_import_local_git(server_addr, name, path, branch, None) {
+        Ok(imported) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&imported).unwrap());
+            } else {
+                println!("imported repository {}", imported.repo.name);
+                if !imported.imported_bookmarks.is_empty() {
+                    println!("bookmarks: {}", imported.imported_bookmarks.join(", "));
+                }
+                if let Some(head) = imported.head_commit_id.as_deref() {
+                    println!("head: {head}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 // ─── Watch mode ───────────────────────────────────────────────────────────────
 
-fn run_watch(server_addr: &str, token: &str) -> ExitCode {
-    if let Err(err) = watch_heads(server_addr, token) {
+fn run_watch(server_addr: &str) -> ExitCode {
+    if let Err(err) = watch_heads(server_addr) {
         eprintln!("error: {err:#}");
         return ExitCode::FAILURE;
     }
@@ -448,8 +677,10 @@ fn run_serve(
     daemon: bool,
     log_file: Option<&str>,
     bucket: Option<&str>,
-    admin_token: Option<&str>,
-    hosted: bool,
+    auth: AuthChoice,
+    tailscale_socket: &str,
+    cap_key: &str,
+    single_repo: bool,
 ) -> ExitCode {
     // In daemon mode, stdout/stderr are already redirected to the log file
     // by `run_up` before spawning this process. Nothing extra needed here.
@@ -462,6 +693,13 @@ fn run_serve(
         .build()
         .unwrap();
 
+    let auth_config = match auth {
+        AuthChoice::Tailscale => server::AuthConfig::Tailscale {
+            socket_path: Path::new(tailscale_socket).to_path_buf(),
+            cap_key: cap_key.to_string(),
+        },
+        AuthChoice::None => server::AuthConfig::None,
+    };
     let opts = server::ServeOptions {
         listen_addr: listen_addr.to_string(),
         repo_path: repo_path.to_string(),
@@ -471,8 +709,8 @@ fn run_serve(
         daemon,
         log_file: log_file.map(|s| s.to_string()),
         bucket: bucket.map(|s| s.to_string()),
-        admin_token: admin_token.map(|s| s.to_string()),
-        hosted,
+        auth: auth_config,
+        single_repo,
     };
 
     if let Err(err) = rt.block_on(server::run_serve(opts)) {
@@ -492,7 +730,6 @@ fn run_up(
     log_file: Option<&str>,
     control_socket: Option<&str>,
     bucket: Option<&str>,
-    admin_token: Option<&str>,
 ) -> ExitCode {
     match server::start_background(
         repo,
@@ -501,14 +738,12 @@ fn run_up(
         log_file,
         control_socket,
         bucket,
-        admin_token,
     ) {
         Ok(started) => {
             println!(
                 "tandem running on {}, PID {}",
                 started.listen_addr, started.pid
             );
-            println!("admin token: {}", started.admin_token);
             ExitCode::SUCCESS
         }
         Err(message) => {
@@ -634,7 +869,6 @@ fn load_user_settings_from_environment() -> Result<jj_lib::settings::UserSetting
 
 fn run_tandem_init(
     server_addr: &str,
-    token: &str,
     workspace_name: &str,
     workspace_path_str: &str,
 ) -> ExitCode {
@@ -649,7 +883,6 @@ fn run_tandem_init(
     match init_tandem_workspace(
         &settings,
         server_addr,
-        token,
         workspace_name,
         Path::new(workspace_path_str),
     ) {
@@ -680,7 +913,7 @@ fn run_tandem_init(
 
 fn run_clone(
     server_addr: &str,
-    token: Option<&str>,
+    create: bool,
     workspace_name: &str,
     workspace_path_str: &str,
 ) -> ExitCode {
@@ -691,52 +924,41 @@ fn run_clone(
             return ExitCode::FAILURE;
         }
     };
-    let token = match credentials::resolve(token, target.credential_host.as_deref()) {
-        Ok(token) => token,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+    if let Some(repo_name) = target.repo.as_ref() {
+        let client = match jj_tandem_client::http_client::build_http_client(Some(
+            std::time::Duration::from_secs(30),
+        )) {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("error: cannot build HTTP client: {error:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut request = client.get(format!("{}/api/info", target.base_url));
+        if let Some(identity) = jj_tandem_client::env::as_identity() {
+            request = request.header("X-Tandem-As", identity);
         }
-    };
-    if target.name.is_some() {
-        let client = reqwest::blocking::Client::new();
-        let info = client
-            .get(format!("{}/api/info", target.base_url))
-            .bearer_auth(&token)
-            .send();
+        let info = request.send();
         match info {
             Ok(response) if response.status().is_success() => {}
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
-                match client
-                    .put(&target.base_url)
-                    .bearer_auth(&token)
-                    .body(Vec::new())
-                    .send()
-                {
-                    Ok(created) if created.status().is_success() => {}
-                    Ok(created) if created.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                        let retry = created
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .and_then(|value| value.to_str().ok())
-                            .and_then(|value| value.parse::<u64>().ok());
-                        match retry {
-                            Some(seconds) => eprintln!("error: repository creation at {} is rate limited; retry in {seconds} seconds", target.base_url),
-                            None => eprintln!("error: repository creation at {} is rate limited; try again later", target.base_url),
-                        }
+                if create {
+                    if let Err(error) = forge_create_repo(
+                        &target.forge_url,
+                        repo_name.as_str(),
+                        None,
+                        None,
+                    ) {
+                        eprintln!("error: {error:#}");
                         return ExitCode::FAILURE;
                     }
-                    Ok(created) => {
-                        eprintln!(
-                            "error: repository creation answered HTTP {}",
-                            created.status()
-                        );
-                        return ExitCode::FAILURE;
-                    }
-                    Err(error) => {
-                        eprintln!("error: cannot create {}: {error}", target.base_url);
-                        return ExitCode::FAILURE;
-                    }
+                } else {
+                    eprintln!(
+                        "error: repository `{repo_name}` was not found at {}; create it with \
+                         `td repo create --server {} {repo_name}` or pass --create",
+                        target.forge_url, target.forge_url
+                    );
+                    return ExitCode::FAILURE;
                 }
             }
             Ok(response) => {
@@ -764,7 +986,6 @@ fn run_clone(
     match clone_tandem_workspace(
         &settings,
         &target.base_url,
-        &token,
         workspace_name,
         Path::new(workspace_path_str),
     ) {

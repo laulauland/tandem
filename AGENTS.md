@@ -35,8 +35,10 @@ CLI flags, routes, traits, source trees, or test lists into prose.
    a correctness failure.
 6. One workspace has one active writer. A daemon may mark a workspace stale,
    but must not move files with `workspace update-stale` on the user's behalf.
-7. Authentication and publish-scope checks are server-enforced. Never log or
-   persist bearer tokens in images, evidence, command lines, or fixtures.
+7. Authentication and publish-scope checks are server-enforced via Tailscale
+   peer identity and capability grants (or explicit dev `--auth none` identity
+   headers). Never log or persist infrastructure secrets (S3 keys, Tailscale
+   auth keys) in images, evidence, command lines, or fixtures.
 8. Integration acceptance claims about repository content must assert exact
    file bytes, not descriptions alone.
 9. Tandem-owned help and argument errors must work without a server and name

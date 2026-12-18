@@ -26,8 +26,6 @@ pub fn clone_workspace(fx: &ServerFixture, dir_name: &str, workspace: &str) -> (
             ".",
             "--workspace",
             workspace,
-            "--token",
-            fx.token(),
         ],
         &fx.home,
     );
@@ -234,8 +232,6 @@ fn kill_a_clone_halfway(fx: &ServerFixture, dir_name: &str, workspace: &str) {
             ".",
             "--workspace",
             workspace,
-            "--token",
-            fx.token(),
         ],
         &[
             ("TANDEM_TEST_ABORT_AFTER_WORKSPACE_INIT", "1"),
@@ -475,8 +471,6 @@ fn a_clone_fills_the_cache_it_is_pointed_at() {
             ".",
             "--workspace",
             "agent-a",
-            "--token",
-            fx.token(),
         ],
         &[("TANDEM_CACHE_DIR", cache.to_str().unwrap())],
         &home,

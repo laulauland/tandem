@@ -20,14 +20,12 @@ struct Gate {
 
 struct Host {
     addr: String,
-    token: String,
     runtime: Option<tokio::runtime::Runtime>,
 }
 impl Host {
     fn start(
         root: &std::path::Path,
         addr: &str,
-        token: &str,
         gate: Arc<Gate>,
         entered: std::sync::mpsc::Sender<()>,
         claims: std::sync::mpsc::Sender<u16>,
@@ -35,7 +33,7 @@ impl Host {
         let server = jj_tandem_server::Server::new_with_faults_for_test(
             root.join("server"),
             Some(root.join("bucket").to_str().unwrap()),
-            token,
+            jj_tandem_server::AuthMode::None,
             jj_tandem_repository::FaultPoints::inert(),
         )
         .unwrap();
@@ -92,7 +90,6 @@ impl Host {
         });
         Self {
             addr,
-            token: token.into(),
             runtime: Some(runtime),
         }
     }
@@ -112,11 +109,9 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
     let gate = Arc::new(Gate::default());
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (claims_tx, claims_rx) = std::sync::mpsc::channel();
-    let token = jj_tandem_server::generate_admin_token();
     let host = Host::start(
         temporary.path(),
         "127.0.0.1:0",
-        &token,
         gate.clone(),
         entered_tx.clone(),
         claims_tx.clone(),
@@ -129,7 +124,7 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
             &common::run_tandem_in_with_env(
                 root,
                 &["init", "--server", &host.addr, "--workspace", name, "."],
-                &[("TANDEM_TOKEN", &host.token), ("TANDEM_DISABLE_CACHE", "1")],
+                &[("TANDEM_DISABLE_CACHE", "1")],
                 &home,
             ),
             "initialize workspace",
@@ -165,7 +160,7 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
         &common::run_tandem_in_with_env(&b, &["status"], &[("TANDEM_DISABLE_CACHE", "1")], &home),
         "snapshot B descendant",
     );
-    let admin = TandemClient::connect_with_cache(&host.addr, &host.token, &[], None).unwrap();
+    let admin = TandemClient::connect_with_cache(&host.addr, &[], None, None).unwrap();
     // Settle the operation-head merge before the measured rewrite attempt.
     common::assert_ok(
         &common::run_tandem_in_with_env(
@@ -253,12 +248,11 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
     let _recovered = Host::start(
         temporary.path(),
         &address,
-        &token,
         gate,
         entered_tx,
         claims_tx,
     );
-    let recovered = TandemClient::connect_with_cache(&address, &token, &[], None).unwrap();
+    let recovered = TandemClient::connect_with_cache(&address, &[], None, None).unwrap();
     assert_eq!(
         recovered.get_heads_state().unwrap().workspace_heads["a"],
         jj_tandem_protocol::hex::from_hex(&retried.operation_id).unwrap()

@@ -108,22 +108,6 @@ fn concurrent_clones_after_rewrites(seed_name: &str, reattach: bool) {
             let dir = fx.dir(&name);
             let home = fx.home.clone();
             let addr = fx.addr.clone();
-            let token: String = common::http_client()
-                .post(format!("http://{}/api/tokens", fx.addr))
-                .bearer_auth(fx.token())
-                .json(&serde_json::json!({
-                    "workspaceId": name,
-                    "ttlSeconds": 3_600,
-                }))
-                .send()
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json::<serde_json::Value>()
-                .unwrap()["token"]
-                .as_str()
-                .unwrap()
-                .to_string();
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
@@ -131,7 +115,6 @@ fn concurrent_clones_after_rewrites(seed_name: &str, reattach: bool) {
                     &dir,
                     &["clone", &addr, ".", "--workspace", &name],
                     &[
-                        ("TANDEM_TOKEN", &token),
                         ("TANDEM_DISABLE_CACHE", "1"),
                         ("TANDEM_BENCH_INJECT_RTT_MS", "20"),
                     ],

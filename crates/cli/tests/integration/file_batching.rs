@@ -50,7 +50,7 @@ fn pending_files_are_readable_and_flush_before_trees_and_commits() {
     use pollster::FutureExt as _;
 
     let fx = ServerFixture::builder().log_to_file().start();
-    let backend = TandemBackend::init(&fx.dir("store"), &fx.addr, fx.token()).unwrap();
+    let backend = TandemBackend::init(&fx.dir("store"), &fx.addr).unwrap();
     // A fresh fixture-specific payload cannot have been warmed into an
     // ambient disk cache by an earlier test run.
     let mut payload = fx
@@ -89,11 +89,7 @@ fn pending_files_are_readable_and_flush_before_trees_and_commits() {
         .unwrap();
     assert_eq!(fx.rpc_request_count("putObjectsBatch"), 1);
     assert_eq!(
-        common::api_get(
-            &fx.addr,
-            fx.token(),
-            &format!("/api/objects/file/{}", id.hex())
-        )
+        common::api_get(&fx.addr, &format!("/api/objects/file/{}", id.hex()))
         .bytes()
         .unwrap()
         .as_ref(),
@@ -114,11 +110,7 @@ fn pending_files_are_readable_and_flush_before_trees_and_commits() {
     backend.write_commit(commit, None).block_on().unwrap();
     assert_eq!(fx.rpc_request_count("putObjectsBatch"), 2);
     assert_eq!(
-        common::api_get(
-            &fx.addr,
-            fx.token(),
-            &format!("/api/objects/file/{}", later_id.hex())
-        )
+        common::api_get(&fx.addr, &format!("/api/objects/file/{}", later_id.hex()))
         .bytes()
         .unwrap()
         .as_ref(),
@@ -135,7 +127,7 @@ fn a_file_larger_than_the_batch_budget_uploads_without_being_buffered() {
     use pollster::FutureExt as _;
 
     let fx = ServerFixture::builder().log_to_file().start();
-    let backend = TandemBackend::init(&fx.dir("store"), &fx.addr, fx.token()).unwrap();
+    let backend = TandemBackend::init(&fx.dir("store"), &fx.addr).unwrap();
     let first = b"queued first";
     backend
         .write_file(RepoPath::root(), &mut futures::io::Cursor::new(first))
@@ -156,12 +148,8 @@ fn a_file_larger_than_the_batch_budget_uploads_without_being_buffered() {
         1,
         "the large file uses the ordinary endpoint"
     );
-    let actual = common::api_get(
-        &fx.addr,
-        fx.token(),
-        &format!("/api/objects/file/{}", id.hex()),
-    )
-    .bytes()
+    let actual = common::api_get(&fx.addr, &format!("/api/objects/file/{}", id.hex()))
+        .bytes()
     .unwrap();
     assert_eq!(actual.as_ref(), large);
 }

@@ -17,8 +17,8 @@ use serde::Serialize;
 use tempfile::TempDir;
 
 // The readiness handshake is the same question in both suites and encodes the
-// same contract — `GET /api/info`, this caller's bearer, a `200`. It is written
-// once, next to the test suite that explains it, and compiled in here. The two
+// same contract — `GET /api/info` or `/healthz`, a `200`. It is written once,
+// next to the test suite that explains it, and compiled in here. The two
 // `wait_for_server` wrappers stay apart on purpose: the tests panic, the benches
 // return a `Result`, and they wait for different lengths of time.
 use jj_tandem_test_support::readiness;
@@ -180,6 +180,9 @@ impl BenchHarness {
             &server_addr,
             "--repo",
             repo.to_string_lossy().as_ref(),
+            "--single-repo",
+            "--auth",
+            "none",
             "--log-level",
             "error",
         ]);
@@ -187,7 +190,7 @@ impl BenchHarness {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
         let mut server = cmd.spawn().context("spawn tandem server")?;
 
-        wait_for_server(&server_addr, &mut server, None)?;
+        wait_for_server(&server_addr, &mut server)?;
 
         Ok(Self {
             root,
@@ -544,10 +547,10 @@ pub fn free_addr() -> Result<String> {
     Ok(format!("127.0.0.1:{port}"))
 }
 
-pub fn wait_for_server(addr: &str, child: &mut Child, token: Option<&str>) -> Result<()> {
+pub fn wait_for_server(addr: &str, child: &mut Child) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if server_is_answering(addr, token) {
+        if server_is_answering(addr) {
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {

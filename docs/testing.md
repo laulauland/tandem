@@ -101,8 +101,8 @@ cargo bench -p jj-tandem-benchmarks --bench snapshot_publish_latency
 TANDEM_TEST_S3_BUCKET='s3://your-test-bucket/snapshot-bench' \
   cargo bench -p jj-tandem-benchmarks --bench snapshot_publish_latency
 
-# An existing disposable host. Set TANDEM_BENCH_TOKEN in a protected environment.
-TANDEM_BENCH_SERVER=https://your-benchmark-host.example \
+# An existing disposable forge host (Tailscale auth on your tailnet, or --auth none).
+TANDEM_BENCH_SERVER=https://forge.tailnet.ts.net/bench-repo \
   cargo bench -p jj-tandem-benchmarks --bench snapshot_publish_latency
 
 # Check which packages rebuild after client and server source changes.
@@ -118,6 +118,6 @@ network transit or object-store processing.
 The default reports stay beneath `target/benchmarks/` in the checkout. Set
 `TANDEM_BENCH_OUTPUT_DIR` to an absolute evidence directory to retain a run.
 `TANDEM_BENCH_BIN` selects an existing matching CLI binary; a copied standalone
-benchmark needs both paths. Never capture bearer values in reports or command
-arguments. Require exact-byte reads after restart when a benchmark also claims
-recovery correctness.
+benchmark needs both paths. Never capture infrastructure credentials in reports
+or command arguments. Require exact-byte reads after restart when a benchmark
+also claims recovery correctness.

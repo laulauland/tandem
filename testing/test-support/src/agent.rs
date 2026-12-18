@@ -49,9 +49,8 @@ impl Agent {
     pub fn join(cluster: &Cluster, name: &str) -> Result<Self> {
         let settings = super::test_settings()?;
         let path = cluster.workspace_root().join(name);
-        let path =
-            init_tandem_workspace(&settings, &cluster.addr, &cluster.admin_token, name, &path)
-                .with_context(|| format!("initialize workspace {name}"))?;
+        let path = init_tandem_workspace(&settings, &cluster.addr, name, &path)
+            .with_context(|| format!("initialize workspace {name}"))?;
         let repo_dir = dunce::canonicalize(path.join(".jj/repo"))?;
         Ok(Self {
             name: name.to_string(),
@@ -187,7 +186,8 @@ impl Agent {
         cluster: &Cluster,
         operation: &UnpublishedOperation,
     ) -> Result<bool> {
-        let client = TandemClient::connect(&cluster.addr, &cluster.admin_token)?;
+        let client =
+            TandemClient::connect_as(&cluster.addr, Some(&format!("workspace:{}", self.name)))?;
         let version = client.get_heads_state()?.version;
         let operation = operation.operation();
         let parents: Vec<_> = operation

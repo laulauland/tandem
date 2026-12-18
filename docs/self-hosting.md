@@ -1,13 +1,12 @@
 # Self-host Tandem
 
-Run the native Rust host on your own machine with an independently operated
-S3-compatible bucket. The same process serves named repositories, the website,
-and the installer. Neither exe.dev nor Cloudflare is required.
+Run the native Rust forge on your own Tailscale node with an independently
+operated S3-compatible bucket. The same binary serves the multi-repository
+forge API and acts as the `td` client.
 
-Agents keep working files, builds, and tests on their own machines. The host's
-jj caches are disposable; namespace ownership, the repository catalog, and
-published history live in the bucket. Signing secrets and deployment
-configuration need a separate protected backup. See the
+Agents keep working files, builds, and tests on their own machines or sandboxes.
+The host's jj caches are disposable; the repository catalog and published
+history live in the bucket. See the
 [architecture diagram](../ARCHITECTURE.md#deployment-shape) and the
 [durability contract](reliability.md).
 
@@ -54,48 +53,74 @@ rejection of stale versions, and reads. It does not establish a provider's
 physical durability or disaster-recovery guarantees. Qualify a publish and
 empty-cache recovery against that provider before admitting real work.
 
+## Configure Tailscale capability grants
+
+In `--auth tailscale` mode (the default), Tandem inspects connecting peers via
+the local `tailscaled` `WhoIs` socket (`/var/run/tailscale/tailscaled.sock`, or
+`tailscale serve` headers on loopback) and evaluates structured Tailscale App
+Capability grants under `tandem.dev/cap/forge`:
+
+```jsonc
+{
+  "grants": [
+    {
+      // Human operators / integrators: full admin access across all repos
+      "src": ["autogroup:member"],
+      "dst": ["tag:tandem-forge"],
+      "app": {
+        "tandem.dev/cap/forge": [
+          { "role": "admin", "repos": ["*"] }
+        ]
+      }
+    },
+    {
+      // Agent sandboxes: scoped automatically to their own Tailscale node name
+      "src": ["tag:agent"],
+      "dst": ["tag:tandem-forge"],
+      "app": {
+        "tandem.dev/cap/forge": [
+          { "role": "workspace", "repos": ["*"], "workspace": "$node" }
+        ]
+      }
+    },
+    {
+      // CI runners: read-only access to inspect trees and history
+      "src": ["tag:ci"],
+      "dst": ["tag:tandem-forge"],
+      "app": {
+        "tandem.dev/cap/forge": [
+          { "role": "readonly", "repos": ["*"] }
+        ]
+      }
+    }
+  ]
+}
+```
+
+When a peer has no explicit `tandem.dev/cap/forge` grant, Tandem applies
+zero-config defaults for tagged devices and untagged members (`tag:ci` →
+`readonly`, `tag:agent` / `tag:sandbox` → `workspace` bound to the node name,
+untagged member → `admin`) and rejects unknown tags.
+
 ## Build and supervise the host
 
 These examples use a Linux machine with Rust, Cargo, a native C toolchain,
-`pkg-config`, OpenSSL development headers, and systemd. Start from a source
-checkout; the public package release may predate the hosted-server code.
+`pkg-config`, OpenSSL development headers, `tailscaled`, and systemd.
 
 ```bash
 cargo build --locked --release -p jj-tandem --bin tandem
 sudo install -m 0755 target/release/tandem /usr/local/bin/tandem
 sudo useradd --system --user-group --home-dir /var/cache/tandem \
   --shell /usr/sbin/nologin tandem
-sudo install -d -m 0755 /etc/tandem /opt/tandem/dist
+sudo install -d -m 0755 /etc/tandem
 sudo install -m 0600 deploy/self-hosted/host.env.example /etc/tandem/host.env
 sudoedit /etc/tandem/host.env
 ```
 
-In the protected file, replace every placeholder. Generate a long random admin
-secret with your password manager and preserve it: it also signs owner and
-workspace credentials. Set `TANDEM_PUBLIC_URL` to the public HTTPS origin,
-without a path, and supply your bucket configuration above. The host renders
-this origin into the website and installer.
-
-On **GNU/Linux** (`x86_64` or `ARM64`), also install the matching client artifact
-so the host's installer can distribute it. For `x86_64`:
-
-```bash
-sudo install -m 0755 target/release/tandem \
-  /opt/tandem/dist/td-x86_64-unknown-linux-gnu
-```
-
-For Linux ARM64, build on an ARM64 Linux host (or cross-compile for
-`aarch64-unknown-linux-gnu`) and install it as
-`/opt/tandem/dist/td-aarch64-unknown-linux-gnu`.
-
-The installer also supports **Apple Silicon macOS**. To serve those clients,
-build the same source revision on an Apple Silicon Mac with the Cargo command
-above. Transfer that Mac binary to your Linux host and install it as
-`/opt/tandem/dist/td-aarch64-apple-darwin`. The installer selects the matching
-artifact automatically; each platform requires a binary built for that target.
-
-Clients can also build the source themselves and use the owner bootstrap below
-when their platform artifact is not available on the host.
+In `/etc/tandem/host.env`, supply `TANDEM_BUCKET` and your S3 credentials. Ensure
+the `tandem` service user has read/write permission to `TANDEM_TAILSCALE_SOCKET`
+(by default `/var/run/tailscale/tailscaled.sock`, or configure `tailscale serve`
+to proxy HTTPS to loopback).
 
 Install the [service definition](../deploy/self-hosted/tandem.service):
 
@@ -108,90 +133,38 @@ curl --fail http://127.0.0.1:13013/healthz
 sudo journalctl -u tandem --since today
 ```
 
-The service binds to loopback. Put your TLS reverse proxy on the same host and
-forward the chosen domain to `127.0.0.1:13013`. Point DNS at that proxy. It must
-pass authorization and conditional request headers, allow the bounded publish
-body (up to 64 MiB), and support long-lived server-sent event responses without
-buffering them. Tandem does not terminate TLS itself. A health response proves
-the process is listening, not that repository recovery succeeded.
+A `/healthz` response proves the HTTP listener is up, not that bucket recovery
+succeeded. Never run two active hosts against the same bucket prefix; replacement
+is a fenced restart against the same bucket.
 
-Hosted mode includes **public owner registration** through the installer.
-Anyone able to reach it can obtain an owner credential and claim an available
-namespace. For a private team host, restrict access to the whole origin through
-your VPN or an access proxy that also works for CLI requests. There is no
-built-in invitation-only registration switch.
+## Connect humans, agents, and repositories
 
-The host service user writes only its cache and runtime directories. Keep
-`/etc/tandem/host.env`, release artifacts, the service definition, and proxy
-configuration backed up outside that machine. Never run two hosts against the
-same catalog/prefix; initial failover is a fenced restart or replacement.
-
-## Connect an owner and an agent
-
-On GNU/Linux (`x86_64` or `ARM64`) or Apple Silicon macOS, use your own host's installer:
+Build or install `td` on each client (GNU/Linux `x86_64` / `ARM64` or Apple
+Silicon macOS) joined to your tailnet:
 
 ```bash
-curl -fsSL https://tandem.example/install -o /tmp/tandem-install.sh
-sh /tmp/tandem-install.sh
-export PATH="$HOME/.local/bin:$PATH"
-td clone https://tandem.example/your-name/project ./project --workspace agent-a
+td whoami --server https://forge.tailnet.ts.net
+td repo create --server https://forge.tailnet.ts.net project
+# Or import an existing local Git repository:
+td repo import --server https://forge.tailnet.ts.net /path/to/repo project
+td clone https://forge.tailnet.ts.net/project ./project --workspace agent-a
 cd project
 td daemon
 ```
 
-Choose your own available namespace in place of `your-name`. The installer
-stores a host-specific owner credential; the first clone claims the namespace
-and creates the repository. The daemon stays in the foreground. Edit files
-from another terminal; use your ordinary jj operations through `td`.
-
-For a source-built client, obtain an owner credential without downloading a
-binary. This command keeps the response and token out of terminal output and
-process arguments. Preserve the resulting credential in protected storage;
-requesting another token creates a different owner:
-
-```bash
-# Disable shell tracing before handling credentials.
-set +x
-export TANDEM_ORIGIN=https://tandem.example
-export TANDEM_TOKEN="$(curl -fsS -X POST "$TANDEM_ORIGIN/install/token" |
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
-test -n "$TANDEM_TOKEN"
-tandem clone "$TANDEM_ORIGIN/your-name/project" ./project --workspace agent-a
-```
-
-A second machine running the installer independently gets a different owner,
-not access to your namespace. Instead, the existing owner mints a distinct
-workspace credential for each agent. With that owner's token in
-`TANDEM_TOKEN`, save a scoped credential to a protected file:
-
-```bash
-set +x
-umask 077
-printf 'header = "Authorization: Bearer %s"\n' "$TANDEM_TOKEN" |
-  curl --config - --fail --silent --show-error \
-    "$TANDEM_ORIGIN/your-name/project/api/tokens" \
-    -H 'content-type: application/json' \
-    --data '{"workspaceId":"agent-b","ttlSeconds":3600}' |
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' \
-    > agent-b.token
-```
-
-Deliver that file through your secret-management channel. On the second
-machine, load it into `TANDEM_TOKEN` without printing it, then clone the
-existing repository with `--workspace agent-b`. Scope and workspace name must
-match. Workspace tokens expire; see
-[workspace access](operations.md#workspace-access) for rotation and access
-limitations. One active writer uses each workspace identity. The daemon never
-updates another agent's working files automatically.
+The daemon stays in the foreground. Edit files from another terminal and use
+ordinary jj operations through `td`. On another tailnet sandbox (`agent-b`),
+run `td clone https://forge.tailnet.ts.net/project ./project --workspace agent-b`
+directly—no bearer tokens or credential files are needed.
 
 ## Try a local S3 instance in Docker
 
-This local-only example uses SeaweedFS and an ordinary source-built Tandem
-process. It proves the S3 integration without needing a cloud account. It has
-no storage authentication, binds only to loopback, and keeps its bucket inside
-the container. **Removing the container deletes that history.** A container or
-volume on the host's disk is not durable storage independent of that host.
-For a durable SeaweedFS deployment, follow the provider's
+This local-only example uses SeaweedFS and `--auth none` on loopback. It proves
+the S3 integration without needing a cloud account or Tailscale. It has no
+authentication, binds only to loopback, and keeps its bucket inside the
+container. **Removing the container deletes that history.** A container or volume
+on the host's disk is not durable storage independent of that host. For a
+durable SeaweedFS deployment, follow the provider's
 [deployment documentation](https://github.com/seaweedfs/seaweedfs), then use
 its protected S3 endpoint in the service configuration above.
 
@@ -205,26 +178,24 @@ curl --fail --silent --show-error -X PUT http://127.0.0.1:18333/tandem-local
 In a terminal at the source root:
 
 ```bash
-set +x
-export TANDEM_ADMIN_TOKEN="$(openssl rand -hex 32)"
 export TANDEM_BUCKET='s3://tandem-local/demo?endpoint=http://127.0.0.1:18333&anonymous=true'
-export TANDEM_PUBLIC_URL=http://127.0.0.1:13013
-target/release/tandem serve --hosted --listen 127.0.0.1:13013 \
+target/release/tandem serve --auth none --listen 127.0.0.1:13013 \
   --repo /tmp/tandem-local-cache
 ```
 
-Keep that shell's secret unchanged for the whole demo, including restarts.
 Use a fresh cache path if `/tmp/tandem-local-cache` already belongs to another
-server. In another terminal, follow the source-built owner bootstrap with
-`TANDEM_ORIGIN=http://127.0.0.1:13013`, then clone and run the daemon. This demo
-does not configure the binary download directory; use your built client.
+server. In another terminal:
+
+```bash
+target/release/tandem repo create --server http://127.0.0.1:13013 demo
+target/release/tandem clone http://127.0.0.1:13013/demo /tmp/demo-a --workspace agent-a
+```
 
 To exercise recovery, stop the daemon after an acknowledged snapshot, record
 its exact file bytes, stop the host, and restart it with the **same** bucket
-and signing secret but a new empty cache directory. Reattach from a fresh
-client directory with the original scoped credential and workspace identity.
-Compare exact bytes and publish another change. Do not wipe the agent's local
-working directory or the bucket to test host-cache recovery.
+and `--auth none` against a new empty cache directory. Reattach from a fresh
+client directory (`agent-b` or a fresh `agent-a` clone), compare exact bytes,
+and publish another change. Do not wipe the bucket to test host-cache recovery.
 
 When finished, stop the host and remove only this demo container:
 
@@ -232,9 +203,6 @@ When finished, stop the host and remove only this demo container:
 docker rm -f tandem-local-s3
 ```
 
-The SeaweedFS 4.42 storage contract, hosted owner/scoped onboarding, normal
-daemon publish, and fresh-client exact-byte reads after an empty host-cache
-restart were exercised for this recipe. The systemd unit is an example for
-your host; qualify your own TLS proxy and storage placement before use. Routine
-backups, replacement, and incident procedures belong in
-[operations.md](operations.md).
+The systemd unit is an example for your host; qualify your own Tailscale ACLs
+and storage placement before use. Routine backups, replacement, and incident
+procedures belong in [operations.md](operations.md).

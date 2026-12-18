@@ -1,10 +1,9 @@
 use crate::control;
 
-/// Successful startup; the bearer must only be delivered to the operator.
+/// Successful startup.
 pub struct StartedServer {
     pub listen_addr: String,
     pub pid: u32,
-    pub admin_token: String,
 }
 
 fn default_control_socket() -> String {
@@ -103,7 +102,6 @@ pub fn start_background(
     log_file: Option<&str>,
     control_socket: Option<&str>,
     bucket: Option<&str>,
-    admin_token: Option<&str>,
 ) -> Result<StartedServer, String> {
     let sock_path = resolve_control_socket(control_socket);
 
@@ -129,13 +127,6 @@ pub fn start_background(
     // Spawn tandem serve --daemon
     let exe = std::env::current_exe()
         .map_err(|e| format!("error: cannot determine executable path: {e}"))?;
-    // The daemon needs an admin token, and whoever ran `tandem up` needs to
-    // know it — the log the daemon writes is not where a person looks. So the
-    // token is decided here, handed to the daemon, and printed below.
-    let admin_token = match admin_token {
-        Some(given) => given.to_string(),
-        None => crate::auth::generate_admin_token(),
-    };
 
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
@@ -151,13 +142,13 @@ pub fn start_background(
         "--log-file",
         &log_file_path,
         "--daemon",
+        "--single-repo",
+        "--auth",
+        "none",
     ]);
     if let Some(bucket) = bucket {
         cmd.args(["--bucket", bucket]);
     }
-    // Through the environment, not the argument list: a command line is
-    // readable by every process on the machine, and this is a secret.
-    cmd.env("TANDEM_ADMIN_TOKEN", &admin_token);
 
     // Redirect stdout/stderr to log file for daemon
     let log_file_handle = std::fs::File::create(&log_file_path)
@@ -190,7 +181,6 @@ pub fn start_background(
                         return Ok(StartedServer {
                             listen_addr,
                             pid,
-                            admin_token,
                         });
                     }
                 }

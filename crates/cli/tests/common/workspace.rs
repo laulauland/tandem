@@ -144,7 +144,6 @@ fn find_commit_id_maybe_ignoring_working_copy(
 /// on the event, and spawns a process only when there is a reason to.
 pub fn wait_for<T>(
     addr: &str,
-    token: &str,
     timeout: Duration,
     mut probe: impl FnMut() -> Option<T>,
 ) -> Option<T> {
@@ -159,7 +158,6 @@ pub fn wait_for<T>(
     let stream = super::http_client()
         .get(format!("http://{addr}/api/events"))
         .header(reqwest::header::ACCEPT, "text/event-stream")
-        .bearer_auth(token)
         .timeout(timeout)
         .send();
 

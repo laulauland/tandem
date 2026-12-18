@@ -1,15 +1,15 @@
 //! Network host around the headless Tandem repository authority.
 
-mod auth;
-mod clone_limits;
+pub mod auth;
 pub mod control;
-mod hosted;
+pub mod forge;
 mod http;
 mod logging;
 mod process;
+pub mod tailscale;
 mod writer;
 
-pub use auth::generate_admin_token;
+pub use auth::{AuthConfig, AuthMode, Authority};
 pub use http::router;
 pub use process::{resolve_control_socket, start_background, stop_background, StartedServer};
 
@@ -20,14 +20,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jj_tandem_protocol::wire;
-use jj_tandem_repository::{PublishAuthority, Repository, UpdateResult};
+use jj_tandem_repository::{MalformedId, NotFound, PublishAuthority, Repository, UpdateResult, ScopeDenied};
 use tokio::sync::broadcast;
-
-use jj_tandem_repository::{MalformedId, NotFound, ScopeDenied};
 
 pub struct Server {
     repository: Arc<Repository>,
-    tokens: auth::TokenStore,
+    auth_mode: AuthMode,
     writer_roles: writer::WriterRoles,
     body_admission: Arc<tokio::sync::Semaphore>,
     control_body_admission: Arc<tokio::sync::Semaphore>,
@@ -37,6 +35,11 @@ pub struct Server {
 const MAX_DECODED_BODIES: usize = 4;
 const MAX_ACTIVE_PUBLISHES: usize = 4;
 const MAX_QUEUED_PUBLISHES_PER_REPOSITORY: usize = 8;
+
+/// Default host body admission shared by all repository engines in a forge.
+pub(crate) const FORGE_BODY_ADMISSION: usize = MAX_DECODED_BODIES - 1;
+pub(crate) const FORGE_CONTROL_BODY_ADMISSION: usize = 1;
+pub(crate) const FORGE_PUBLISH_ADMISSION: usize = MAX_ACTIVE_PUBLISHES;
 
 struct PublishAdmission {
     repository: Arc<tokio::sync::Semaphore>,
@@ -135,46 +138,22 @@ impl Server {
     async fn acquire_publish(&self) -> Result<PublishPermit> {
         self.publish_admission.acquire().await
     }
-    pub fn new(repo: PathBuf, bucket: Option<&str>, admin_token: &str) -> Result<Self> {
+
+    pub fn new(repo: PathBuf, bucket: Option<&str>, auth_mode: AuthMode) -> Result<Self> {
         let settings = user_settings()?;
-        Ok(Self::from_repository_with_admission(
+        Ok(Self::from_repository_with_admissions(
             Repository::new(&settings, repo, bucket)?,
-            admin_token,
-            Vec::new(),
-            Arc::new(tokio::sync::Semaphore::new(MAX_DECODED_BODIES - 1)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES)),
+            auth_mode,
+            Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_PUBLISH_ADMISSION)),
         ))
     }
 
     pub(crate) fn new_with_faults_and_budget(
         repo: PathBuf,
         bucket: Option<&str>,
-        admin_token: &str,
-        faults: Arc<jj_tandem_repository::FaultPoints>,
-        staging_budget: Arc<jj_tandem_repository::StagingBudget>,
-        body_admission: Arc<tokio::sync::Semaphore>,
-        control_body_admission: Arc<tokio::sync::Semaphore>,
-        publish_admission: Arc<tokio::sync::Semaphore>,
-    ) -> Result<Self> {
-        Self::new_with_signing_keys_and_budget(
-            repo,
-            bucket,
-            admin_token,
-            Vec::new(),
-            faults,
-            staging_budget,
-            body_admission,
-            control_body_admission,
-            publish_admission,
-        )
-    }
-
-    pub(crate) fn new_with_signing_keys_and_budget(
-        repo: PathBuf,
-        bucket: Option<&str>,
-        admin_token: &str,
-        retained_signing_keys: Vec<String>,
+        auth_mode: AuthMode,
         faults: Arc<jj_tandem_repository::FaultPoints>,
         staging_budget: Arc<jj_tandem_repository::StagingBudget>,
         body_admission: Arc<tokio::sync::Semaphore>,
@@ -182,16 +161,15 @@ impl Server {
         publish_admission: Arc<tokio::sync::Semaphore>,
     ) -> Result<Self> {
         let settings = user_settings()?;
-        Ok(Self::from_repository_with_admission(
-            jj_tandem_repository::Repository::new_with_faults_and_budget(
+        Ok(Self::from_repository_with_admissions(
+            Repository::new_with_faults_and_budget(
                 &settings,
                 repo,
                 bucket,
                 faults,
                 staging_budget,
             )?,
-            admin_token,
-            retained_signing_keys,
+            auth_mode,
             body_admission,
             control_body_admission,
             publish_admission,
@@ -203,43 +181,41 @@ impl Server {
     pub fn new_with_faults_for_test(
         repo: PathBuf,
         bucket: Option<&str>,
-        admin_token: &str,
+        auth_mode: AuthMode,
         faults: Arc<jj_tandem_repository::FaultPoints>,
     ) -> Result<Self> {
         Self::new_with_faults_and_budget(
             repo,
             bucket,
-            admin_token,
+            auth_mode,
             faults,
             Arc::new(jj_tandem_repository::StagingBudget::default()),
-            Arc::new(tokio::sync::Semaphore::new(MAX_DECODED_BODIES - 1)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_PUBLISH_ADMISSION)),
         )
     }
 
-    pub fn from_repository(repository: Repository, admin_token: &str) -> Self {
-        Self::from_repository_with_admission(
+    pub fn from_repository(repository: Repository, auth_mode: AuthMode) -> Self {
+        Self::from_repository_with_admissions(
             repository,
-            admin_token,
-            Vec::new(),
-            Arc::new(tokio::sync::Semaphore::new(MAX_DECODED_BODIES - 1)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES)),
+            auth_mode,
+            Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
+            Arc::new(tokio::sync::Semaphore::new(FORGE_PUBLISH_ADMISSION)),
         )
     }
 
-    fn from_repository_with_admission(
+    pub(crate) fn from_repository_with_admissions(
         repository: Repository,
-        admin_token: &str,
-        retained_signing_keys: Vec<String>,
+        auth_mode: AuthMode,
         body_admission: Arc<tokio::sync::Semaphore>,
         control_body_admission: Arc<tokio::sync::Semaphore>,
         host_publish: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         Self {
             repository: Arc::new(repository),
-            tokens: auth::TokenStore::with_retained(admin_token, retained_signing_keys),
+            auth_mode,
             writer_roles: writer::WriterRoles::new(),
             body_admission,
             control_body_admission,
@@ -250,10 +226,6 @@ impl Server {
     #[doc(hidden)]
     pub fn durably_initialize(&self) -> Result<()> {
         self.repository.durably_initialize()
-    }
-
-    fn authority_for(&self, presented: &str) -> Option<auth::Authority> {
-        self.tokens.authority_for(presented)
     }
 
     pub(crate) fn repo_info_body(&self) -> wire::RepoInfoBody {
@@ -286,16 +258,6 @@ impl Server {
         }
     }
 
-    pub(crate) fn mint_token_sync(&self, workspace_id: &str, ttl: Duration) -> wire::TokenBody {
-        let minted = self.tokens.mint(workspace_id, ttl);
-        tracing::info!(workspace_id = %minted.workspace_id, ttl_seconds = minted.ttl.as_secs(), "minted a workspace token");
-        wire::TokenBody {
-            token: minted.token,
-            workspace_id: minted.workspace_id,
-            ttl_seconds: minted.ttl.as_secs(),
-        }
-    }
-
     pub(crate) fn claim_writer_role_sync(
         &self,
         workspace_id: &str,
@@ -320,18 +282,14 @@ impl Server {
         new_id: Vec<u8>,
         expected_version: u64,
         workspace_id: Option<String>,
-        authority: &auth::Authority,
+        authority: &PublishAuthority,
     ) -> Result<UpdateResult> {
-        let authority = match authority {
-            auth::Authority::Admin => PublishAuthority::Admin,
-            auth::Authority::Workspace(name) => PublishAuthority::Workspace(name.clone()),
-        };
         self.repository.update_op_heads_sync(
             old_ids,
             new_id,
             expected_version,
             workspace_id,
-            &authority,
+            authority,
         )
     }
 }
@@ -365,7 +323,7 @@ fn test_repo_info_capabilities() -> Vec<String> {
     caps
 }
 
-fn user_settings() -> Result<jj_lib::settings::UserSettings> {
+pub(crate) fn user_settings() -> Result<jj_lib::settings::UserSettings> {
     let config_env = jj_cli::config::ConfigEnv::from_environment();
     let mut config =
         jj_cli::config::config_from_environment(jj_cli::config::default_config_layers());
@@ -389,48 +347,61 @@ pub struct ServeOptions {
     pub daemon: bool,
     pub log_file: Option<String>,
     pub bucket: Option<String>,
-    pub hosted: bool,
-    pub admin_token: Option<String>,
+    pub auth: AuthConfig,
+    pub single_repo: bool,
 }
 
 pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     let (log_tx, _) = broadcast::channel::<control::LogEvent>(1024);
     logging::init_tracing(&opts.log_level, &opts.log_format, log_tx.clone())?;
-    tracing::info!(listen_addr = %opts.listen_addr, repo = %opts.repo_path, daemon = opts.daemon, log_level = %opts.log_level, log_format = %opts.log_format, bucket = opts.bucket.as_deref().unwrap_or("<repo-local>"), "starting tandem server");
+    tracing::info!(
+        listen_addr = %opts.listen_addr,
+        repo = %opts.repo_path,
+        daemon = opts.daemon,
+        log_level = %opts.log_level,
+        log_format = %opts.log_format,
+        bucket = opts.bucket.as_deref().unwrap_or("<repo-local>"),
+        single_repo = opts.single_repo,
+        "starting tandem server"
+    );
     if let Some(path) = opts.log_file.as_deref() {
         tracing::debug!(log_file = %path, "serve log file argument");
     }
-    let admin_token = match opts.admin_token.clone() {
-        Some(token) if !token.trim().is_empty() => token,
-        _ => anyhow::bail!("serve requires TANDEM_ADMIN_TOKEN; configure a protected service secret or use `tandem up` for local startup"),
-    };
-    let hosted = opts
-        .hosted
-        .then(|| {
-            opts.bucket
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("--hosted requires --bucket"))
-        })
-        .transpose()?
-        .map(|bucket| {
-            let retained = std::env::var("TANDEM_RETAINED_SIGNING_KEYS").ok();
-            let keys = hosted::SigningKeys::parse(&admin_token, retained.as_deref())?;
-            hosted::HostedServer::new_with_signing_keys(
-                PathBuf::from(&opts.repo_path),
-                bucket,
-                keys,
-            )
-        })
-        .transpose()?;
-    let server = if hosted.is_none() {
-        Some(Arc::new(Server::new(
-            PathBuf::from(&opts.repo_path),
+
+    let cache_root = PathBuf::from(&opts.repo_path);
+    let auth_mode = opts.auth.into_mode();
+    let (router, bucket_status) = if opts.single_repo {
+        let server = Arc::new(Server::new(
+            cache_root,
             opts.bucket.as_deref(),
-            &admin_token,
-        )?))
+            auth_mode,
+        )?);
+        let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
+        (http::router(server), bucket_status)
     } else {
-        None
+        let bucket_spec = opts.bucket.clone().unwrap_or_else(|| {
+            cache_root
+                .join("bucket")
+                .to_string_lossy()
+                .into_owned()
+        });
+        let forge = Arc::new(forge::ForgeServer::new(
+            cache_root,
+            bucket_spec.clone(),
+            auth_mode,
+        )?);
+        let bucket_status = control::BucketStatus {
+            backend: "forge".to_string(),
+            location: bucket_spec,
+            conditional_put: true,
+            materialized: false,
+            replayed_heads: 0,
+            replayed_entries: 0,
+            replay_ms: 0,
+        };
+        (forge::router(forge), bucket_status)
     };
+
     let listener = tokio::net::TcpListener::bind(&opts.listen_addr)
         .await
         .with_context(|| format!("failed to bind {}", opts.listen_addr))?;
@@ -446,18 +417,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             listen: local_addr.to_string(),
             shutdown_tx: shutdown_tx.clone(),
             log_tx,
-            bucket: match &server {
-                Some(server) => server.repository.bucket_status().into(),
-                None => control::BucketStatus {
-                    backend: "hosted".to_string(),
-                    location: opts.bucket.clone().unwrap_or_default(),
-                    conditional_put: true,
-                    materialized: false,
-                    replayed_heads: 0,
-                    replayed_entries: 0,
-                    replay_ms: 0,
-                },
-            },
+            bucket: bucket_status,
         });
         tokio::spawn(async move {
             if let Err(error) = control::run_control_socket(sock_path.clone(), state).await {
@@ -491,10 +451,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     let serve = tokio::spawn(std::future::IntoFuture::into_future(
         axum::serve(
             listener,
-            match hosted {
-                Some(hosted) => hosted::router(Arc::new(hosted)),
-                None => http::router(server.expect("single repository server")),
-            },
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             let _ = drain_rx.await;

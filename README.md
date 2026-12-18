@@ -1,26 +1,45 @@
 # Tandem
 
-Tandem gives coding agents **local jj workspaces with shared history**.
-Agents work on the same project from different machines. Each keeps its own
-files, builds and tests; published changes become visible to the others.
+Tandem is a self-hosted, Jujutsu-backed version control forge for agent swarms.
+Each agent keeps real local files, builds, and tests in its own workspace;
+published changes become visible to every other workspace through shared history.
 
 The `td` and `tandem` commands are the same binary. It embeds
-[Jujutsu](https://jj-vcs.github.io/jj/latest/), with remote stores for shared
-history. Ordinary jj commands remain ordinary jj commands.
+[Jujutsu](https://jj-vcs.github.io/jj/latest/), backed by a Tailscale-authenticated
+forge server and S3-compatible object storage. Ordinary jj commands remain
+ordinary jj commands.
 
-Use [tandem.land](https://tandem.land), or [run your own native Rust host with
-an S3-compatible bucket](docs/self-hosting.md).
+## Quick start (self-hosted + Tailscale)
 
-## Get started on tandem.land
-
-The hosted installer supports GNU/Linux (`x86_64` and `ARM64`) and Apple Silicon macOS. It saves
-an owner credential for this host. Replace `you` with your namespace and `my-project` with your
-repository name; the first clone creates them when needed.
+Build the `tandem` binary (GNU/Linux `x86_64` / `ARM64` or Apple Silicon macOS):
 
 ```bash
-curl -fsSL https://tandem.land/install | sh
-export PATH="$HOME/.local/bin:$PATH"
-td clone https://tandem.land/you/my-project my-project --workspace agent-a
+cargo build --locked --release -p jj-tandem --bin tandem
+```
+
+Start the forge on your tailnet host (see [the self-hosting guide](docs/self-hosting.md)
+for S3 bucket setup, systemd unit, and Tailscale ACL grants; pass `--auth none`
+only on an isolated loopback network during local testing):
+
+```bash
+td serve --auth tailscale --listen 0.0.0.0:13013 \
+  --repo /var/cache/tandem \
+  --bucket s3://your-bucket/tandem
+```
+
+Check your peer identity and create or import a repository:
+
+```bash
+td whoami --server https://forge.tailnet.ts.net
+td repo create --server https://forge.tailnet.ts.net my-project
+# Or import an existing local Git repository:
+td repo import --server https://forge.tailnet.ts.net /path/to/repo my-project
+```
+
+Clone a workspace for Agent A and run the workspace daemon:
+
+```bash
+td clone https://forge.tailnet.ts.net/my-project my-project --workspace agent-a
 cd my-project
 td daemon .
 ```
@@ -35,44 +54,32 @@ td log
 td bookmark create agent-a/greeting -r @
 ```
 
-Give each additional agent a distinct workspace and a scoped credential for
-this repository. An independently installed owner credential does not grant
-access to somebody else's namespace. The [access instructions](docs/self-hosting.md)
-show how the owner provisions agents without sharing its own credential.
-After receiving its credential through `TANDEM_TOKEN`, agent B can clone and
-read A's published file:
+On a second tailnet peer (such as an agent sandbox or CI node), clone with its
+workspace name—no bearer tokens or credential files required:
 
 ```bash
-td clone https://tandem.land/you/my-project my-project --workspace agent-b
+td clone https://forge.tailnet.ts.net/my-project my-project --workspace agent-b
 cd my-project
 td file show --ignore-working-copy -r 'agent-a@' hello.txt
 td daemon .
 ```
 
-For other platforms or a source installation, build this checkout:
-
-```bash
-cargo build --locked --release -p jj-tandem --bin tandem
-```
-
-Use `target/release/tandem` in place of `td`. Source-built clients can obtain
-an owner credential using the self-hosting guide; building a binary does not
-provision access. Run `tandem --help` for the current command reference.
+For pre-built `tandem` usage and current command reference, run `tandem --help`.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    A["Agent A · local jj workspace<br/>Files, builds and tests"] --> P["HTTPS proxy"]
-    B["Agent B · local jj workspace<br/>Files, builds and tests"] --> P
-    P --> H["One supervised Rust Tandem host<br/>Website, installer and repository API"]
+    A["Agent A · Tailscale peer<br/>Local jj workspace · files, builds, tests"] --> T["Tailscale / HTTPS"]
+    B["Agent B · Tailscale peer<br/>Local jj workspace · files, builds, tests"] --> T
+    T --> H["Self-hosted Rust Tandem forge<br/>Tailscale WhoIs + capability auth · repo catalog"]
     H --- C["Local disk<br/>Disposable jj caches"]
-    H --> S["Your S3-compatible storage<br/>Namespace ownership and repository catalog<br/>Objects in WAL + durable head index"]
+    H --> S["S3-compatible storage<br/>Repo catalog · WAL + durable head index"]
 ```
 
 The daemon prepares snapshots through jj and publishes each graph in one
-combined mutation request. The host validates it and persists the WAL and
-head index before acknowledging. Warm repositories reuse cached history;
+combined mutation request. The forge validates capability scope and persists the
+WAL and head index before acknowledging. Warm repositories reuse cached history;
 an empty host cache is reconstructed from the bucket.
 
 Concurrent history survives. Stacked rewrites can produce divergent jj
@@ -85,24 +92,18 @@ The complete state ownership and publish boundaries are in
 
 ## Host it yourself
 
-Run the same native host on your own machine with an independently durable
-S3-compatible bucket, a protected signing secret and an HTTPS reverse proxy.
-Cloudflare and exe.dev are choices for tandem.land, not requirements for
-self-hosting. The current hosted service runs in Frankfurt with R2 in Western
-Europe.
+Run the native forge host on your own tailnet node with an independently durable
+S3-compatible bucket and Tailscale daemon (`tailscaled`). Run one active host,
+and keep bucket configuration outside its disposable cache.
 
 The [self-hosting guide](docs/self-hosting.md) includes:
 
 - A source build and supervised systemd service.
+- Tailscale `WhoIs` and `tandem.dev/cap/forge` capability grant examples.
 - Configuration for your own S3 endpoint and bucket.
-- A local Docker S3 example for trying the setup.
-- Owner and workspace credentials, exact-file verification and cold recovery.
+- A local Docker SeaweedFS example (`--auth none`) for trying the setup.
 
-Run one active host. Preserve signing secrets and deployment configuration
-outside its disposable cache. A Docker bucket on the same machine is a local
-demo; it cannot protect data against losing that machine.
-
-[Operations](docs/operations.md) covers deployment, monitoring, backups and
+[Operations](docs/operations.md) covers deployment, monitoring, backups, and
 replacement. [Agent image instructions](docs/images/README.md) cover reusable
 client workspaces.
 

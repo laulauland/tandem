@@ -1,75 +1,28 @@
 //! Who is asking, and what they are allowed to ask for.
 //!
-//! There are exactly two authorities. The **admin token** is the one the
-//! operator configures when the server starts: it mints the others and is the
-//! only thing that may publish outside a single workspace's namespace. A
-//! **workspace token** is minted from it, carries one workspace name, and
-//! expires.
-//!
-//! A minted token is not written down anywhere. It carries its own workspace
-//! and its own expiry in the clear, followed by a BLAKE2b tag over both keyed
-//! by the admin token, so the server can tell a token it issued from a token
-//! somebody wrote by hand without keeping a table of them. Three things follow
-//! from that, and all three are the point:
-//!
-//! * A restart does not invalidate the tokens the workspaces on disk are
-//!   holding. The server's memory is not where the truth was.
-//! * A copy of the server's memory is not a set of usable credentials: what is
-//!   in it is the admin token's digest, and the admin token itself only for as
-//!   long as the process needs it to sign with.
-//! * There is no revocation short of changing the admin token, which is why the
-//!   expiry is short by default.
-//!
-//! The word for a token's authority over a workspace is the **writer role**
-//! (`crate::writer`), which is a separate thing entirely: a token says
-//! what a client *may* do, the writer role says which client is currently the
-//! one doing it.
+//! Authentication yields an [`Authority`] from either explicit local mode or
+//! Tailscale identity plus capability grants. The authority is the single input
+//! every mutation check uses; there are no bearer tokens or token stores.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use blake2::{Blake2b512, Digest as _};
-use rand::TryRngCore as _;
+use axum::http::{HeaderMap, StatusCode};
+use jj_tandem_protocol::forge::{ForgeGrant, ForgeRole, WhoAmIResponse};
+use jj_tandem_repository::PublishAuthority;
 
-use jj_tandem_protocol::hex::{from_hex, to_hex};
+use crate::tailscale::{self, PeerResolver, TailscaleSocketResolver};
 
-/// How long a minted workspace token lives when the caller does not say.
-///
-/// Long enough that a working session does not stop halfway through, short
-/// enough that a token copied out of a process listing is not a permanent
-/// credential. Nothing refreshes a client's token yet — the workspace daemon
-/// that will is a later stage — so this is also the longest a workspace can go
-/// without being handed a new one.
-pub const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The longest TTL a caller may ask for.
-pub const MAX_TOKEN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// The prefix on a workspace token, so a leaked string says what it is.
-const WORKSPACE_PREFIX: &str = "tdmw";
-/// The prefix on an admin token.
-const ADMIN_PREFIX: &str = "tdma";
-
-/// A token is its prefix, an underscore, and its body.
-///
-/// The separator lives here and nowhere else, so a prefix exists in exactly one
-/// spelling and cannot drift by an underscore between the two ends of it.
-fn prefixed(prefix: &str, body: &str) -> String {
-    format!("{prefix}_{body}")
-}
-
-/// The body of `token` behind `prefix`, or `None` when it is not one of those.
-fn behind_prefix<'a>(prefix: &str, token: &'a str) -> Option<&'a str> {
-    token.strip_prefix(prefix)?.strip_prefix('_')
-}
-
-/// What a presented token turns out to be.
+/// What an authenticated caller may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authority {
-    /// The operator's token: mints tokens, and publishes without a namespace
-    /// restriction because it is the integrator.
+    /// Full forge administration and unscoped repository access.
     Admin,
-    /// One workspace, named. Everything it publishes is checked against this.
+    /// One workspace, named. Mutations are checked against this workspace.
     Workspace(String),
+    /// Read-only access: all reads, no mutations.
+    ReadOnly,
 }
 
 impl Authority {
@@ -77,314 +30,566 @@ impl Authority {
         matches!(self, Authority::Admin)
     }
 
+    pub fn is_readonly(&self) -> bool {
+        matches!(self, Authority::ReadOnly)
+    }
+
     /// Whether this authority may act on `workspace`.
     pub fn may_act_for(&self, workspace: &str) -> bool {
         match self {
             Authority::Admin => true,
             Authority::Workspace(own) => own == workspace,
+            Authority::ReadOnly => false,
+        }
+    }
+
+    /// The repository publish authority, or `None` when publishing is denied.
+    pub fn to_publish_authority(&self) -> Option<PublishAuthority> {
+        match self {
+            Authority::Admin => Some(PublishAuthority::Admin),
+            Authority::Workspace(workspace) => {
+                Some(PublishAuthority::Workspace(workspace.clone()))
+            }
+            Authority::ReadOnly => None,
+        }
+    }
+
+    pub fn role(&self) -> ForgeRole {
+        match self {
+            Authority::Admin => ForgeRole::Admin,
+            Authority::Workspace(_) => ForgeRole::Workspace,
+            Authority::ReadOnly => ForgeRole::ReadOnly,
+        }
+    }
+
+    pub fn workspace_name(&self) -> Option<&str> {
+        match self {
+            Authority::Workspace(name) => Some(name),
+            Authority::Admin | Authority::ReadOnly => None,
         }
     }
 }
 
-/// A freshly minted token, as the client is told about it exactly once.
+/// How the server resolves identities for incoming requests.
+#[derive(Clone)]
+pub enum AuthMode {
+    Tailscale {
+        resolver: Arc<dyn PeerResolver>,
+        cap_key: String,
+    },
+    None,
+}
+
+/// Operator-facing authentication configuration.
 #[derive(Debug, Clone)]
-pub struct MintedToken {
-    /// The bearer itself. The server keeps nothing.
-    pub token: String,
-    pub workspace_id: String,
-    pub ttl: Duration,
+pub enum AuthConfig {
+    Tailscale {
+        socket_path: PathBuf,
+        cap_key: String,
+    },
+    None,
 }
 
-/// The admin token, and the authority to mint and to check workspace tokens.
-pub struct TokenStore {
-    /// Kept in the clear because it is the signing key. Nothing prints it.
-    admin_token: String,
-    admin_digest: [u8; 64],
-    retained_signing_keys: Vec<String>,
-}
-
-impl std::fmt::Debug for TokenStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TokenStore").finish_non_exhaustive()
-    }
-}
-
-impl TokenStore {
-    /// A store whose admin token is `admin_token`.
-    #[cfg(test)]
-    pub fn new(admin_token: &str) -> Self {
-        Self {
-            admin_token: admin_token.to_string(),
-            admin_digest: digest(admin_token),
-            retained_signing_keys: Vec::new(),
+impl AuthConfig {
+    pub fn into_mode(self) -> AuthMode {
+        match self {
+            AuthConfig::Tailscale {
+                socket_path,
+                cap_key,
+            } => AuthMode::Tailscale {
+                resolver: Arc::new(TailscaleSocketResolver::new(
+                    socket_path,
+                    cap_key.clone(),
+                )),
+                cap_key,
+            },
+            AuthConfig::None => AuthMode::None,
         }
     }
+}
 
-    pub fn with_retained(admin_token: &str, retained_signing_keys: Vec<String>) -> Self {
-        Self {
-            admin_token: admin_token.to_string(),
-            admin_digest: digest(admin_token),
-            retained_signing_keys,
-        }
-    }
+/// The authenticated identity and its resolved authority for one request.
+#[derive(Debug, Clone)]
+pub struct PeerContext {
+    pub identity: String,
+    pub node_name: Option<String>,
+    pub auth_mode: &'static str,
+    pub authority: Authority,
+    pub grants: Vec<ForgeGrant>,
+}
 
-    /// Mint a workspace-scoped bearer. `ttl` is clamped to [`MAX_TOKEN_TTL`].
-    pub fn mint(&self, workspace_id: &str, ttl: Duration) -> MintedToken {
-        let ttl = ttl.min(MAX_TOKEN_TTL);
-        let expires_at = unix_now().saturating_add(ttl.as_secs());
-        let payload = format!("{workspace_id}:{expires_at}");
-        let tag = self.tag(&payload);
-        MintedToken {
-            token: prefixed(
-                WORKSPACE_PREFIX,
-                &format!("{}_{}", to_hex(payload.as_bytes()), to_hex(&tag[..32])),
-            ),
-            workspace_id: workspace_id.to_string(),
-            ttl,
+impl PeerContext {
+    pub fn to_whoami(&self) -> WhoAmIResponse {
+        let mut repos: Vec<String> = Vec::new();
+        for grant in &self.grants {
+            for repo in &grant.repos {
+                if !repos.contains(repo) {
+                    repos.push(repo.clone());
+                }
+            }
         }
-    }
-
-    /// What `presented` authorizes, or `None` when it authorizes nothing.
-    ///
-    /// An expired token is indistinguishable from one that was never minted,
-    /// which is the point: expiry is not a state a caller can probe for.
-    pub fn authority_for(&self, presented: &str) -> Option<Authority> {
-        if constant_time_eq(&digest(presented), &self.admin_digest) {
-            return Some(Authority::Admin);
+        if repos.is_empty() {
+            repos.push("*".to_string());
         }
-
-        let body = behind_prefix(WORKSPACE_PREFIX, presented)?;
-        let (payload_hex, tag_hex) = body.split_once('_')?;
-        let payload = String::from_utf8(from_hex(payload_hex).ok()?).ok()?;
-        let presented_tag = from_hex(tag_hex).ok()?;
-        if presented_tag.len() != 32 {
-            return None;
+        WhoAmIResponse {
+            identity: self.identity.clone(),
+            node_name: self.node_name.clone(),
+            auth_mode: self.auth_mode.to_string(),
+            role: self.authority.role(),
+            workspace: self.authority.workspace_name().map(str::to_string),
+            repos,
+            grants: self.grants.clone(),
         }
-        if !self
-            .signing_keys()
-            .any(|key| constant_time_eq(&tag(key, &payload)[..32], &presented_tag))
-        {
-            return None;
-        }
-
-        // The workspace name is everything before the last colon: a name may
-        // contain one, an expiry may not.
-        let (workspace_id, expires_at) = payload.rsplit_once(':')?;
-        if workspace_id.is_empty() {
-            return None;
-        }
-        if expires_at.parse::<u64>().ok()? <= unix_now() {
-            return None;
-        }
-        Some(Authority::Workspace(workspace_id.to_string()))
-    }
-
-    /// The tag that makes a payload a token: a keyed BLAKE2b over it.
-    ///
-    /// The key goes in first and BLAKE2b is not length-extendable, so this is a
-    /// MAC rather than a hash somebody can extend. The separator byte keeps the
-    /// key and the payload from running together into an ambiguity.
-    fn tag(&self, payload: &str) -> [u8; 64] {
-        tag(&self.admin_token, payload)
-    }
-
-    fn signing_keys(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.admin_token.as_str())
-            .chain(self.retained_signing_keys.iter().map(String::as_str))
     }
 }
 
-fn tag(key: &str, payload: &str) -> [u8; 64] {
-    let mut hasher = Blake2b512::new();
-    hasher.update(key.as_bytes());
-    hasher.update([0x1f]);
-    hasher.update(payload.as_bytes());
-    hasher.finalize().into()
+fn wildcard_grant(role: ForgeRole, workspace: Option<String>) -> Vec<ForgeGrant> {
+    vec![ForgeGrant {
+        role,
+        repos: vec!["*".to_string()],
+        workspace,
+    }]
 }
 
-/// A token nobody can guess: 32 bytes from the system CSPRNG, in hex, behind a
-/// prefix that says at a glance what a leaked string is.
-pub fn generate_token(prefix: &str) -> String {
-    let mut raw = [0u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut raw)
-        .expect("the operating system random source");
-    prefixed(prefix, &to_hex(&raw))
-}
-
-/// The admin token a server generates for itself when the operator names none.
-pub fn generate_admin_token() -> String {
-    generate_token(ADMIN_PREFIX)
-}
-
-fn digest(token: &str) -> [u8; 64] {
-    let mut hasher = Blake2b512::new();
-    hasher.update(token.as_bytes());
-    hasher.finalize().into()
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-/// Compare without letting the time taken say where the first difference was.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
+fn local_context(identity: String, node_name: Option<String>, authority: Authority) -> PeerContext {
+    let role = authority.role();
+    let workspace = authority.workspace_name().map(str::to_string);
+    let grants = wildcard_grant(role, workspace);
+    PeerContext {
+        identity,
+        node_name,
+        auth_mode: "none",
+        authority,
+        grants,
     }
-    let mut difference = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
+}
+
+fn nonempty_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Authenticate a request under `auth_mode` for an optional repository scope.
+///
+/// Failures carry the HTTP status and a human-readable message suitable for
+/// the API error body.
+pub async fn authenticate_request(
+    auth_mode: &AuthMode,
+    peer_addr: Option<SocketAddr>,
+    headers: &HeaderMap,
+    repo: Option<&str>,
+) -> Result<PeerContext, (StatusCode, String)> {
+    match auth_mode {
+        AuthMode::None => {
+            let Some(header) = headers.get("x-tandem-as") else {
+                return Ok(local_context("local".to_string(), None, Authority::Admin));
+            };
+            let value = header
+                .to_str()
+                .map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "X-Tandem-As header is not text".to_string(),
+                    )
+                })?
+                .trim();
+            match value {
+                "admin" => Ok(local_context("local".to_string(), None, Authority::Admin)),
+                "readonly" => Ok(local_context(
+                    "local:readonly".to_string(),
+                    None,
+                    Authority::ReadOnly,
+                )),
+                other => {
+                    if let Some(workspace) = other.strip_prefix("workspace:") {
+                        let workspace = workspace.trim();
+                        if workspace.is_empty() {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                "X-Tandem-As workspace name is empty".to_string(),
+                            ));
+                        }
+                        return Ok(local_context(
+                            format!("local:{workspace}"),
+                            Some(workspace.to_string()),
+                            Authority::Workspace(workspace.to_string()),
+                        ));
+                    }
+                    Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("unsupported X-Tandem-As value {other:?}"),
+                    ))
+                }
+            }
+        }
+        AuthMode::Tailscale {
+            resolver,
+            cap_key: _,
+        } => {
+            let Some(addr) = peer_addr else {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    "missing peer address for Tailscale authentication".to_string(),
+                ));
+            };
+
+            if addr.ip().is_loopback() {
+                if let Some(login) = nonempty_header(headers, "tailscale-user-login") {
+                    let node_name = nonempty_header(headers, "tailscale-node-name");
+                    let grants = wildcard_grant(ForgeRole::Admin, None);
+                    return Ok(PeerContext {
+                        identity: login,
+                        node_name,
+                        auth_mode: "tailscale",
+                        authority: Authority::Admin,
+                        grants,
+                    });
+                }
+
+                let forwarded = headers
+                    .get("x-forwarded-for")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(',').next())
+                    .and_then(|value| value.trim().parse::<IpAddr>().ok());
+                let target = forwarded
+                    .map(|ip| SocketAddr::new(ip, 0))
+                    .unwrap_or(addr);
+                resolve_tailscale_peer(resolver.as_ref(), target, repo).await
+            } else {
+                resolve_tailscale_peer(resolver.as_ref(), addr, repo).await
+            }
+        }
     }
-    difference == 0
+}
+
+async fn resolve_tailscale_peer(
+    resolver: &dyn PeerResolver,
+    addr: SocketAddr,
+    repo: Option<&str>,
+) -> Result<PeerContext, (StatusCode, String)> {
+    let peer = resolver
+        .whois(addr)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::UNAUTHORIZED,
+                format!("tailscale whois failed: {error}"),
+            )
+        })?;
+
+    let Some((authority, grants)) = tailscale::resolve_peer_authority(&peer, repo) else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "this Tailscale identity has no forge authority for the requested scope".to_string(),
+        ));
+    };
+
+    let identity = peer
+        .login_name
+        .clone()
+        .unwrap_or_else(|| peer.node_name.clone());
+    Ok(PeerContext {
+        identity,
+        node_name: Some(peer.node_name),
+        auth_mode: "tailscale",
+        authority,
+        grants,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
 
-    #[test]
-    fn the_admin_token_is_the_admin_authority_and_nothing_else_is() {
-        let store = TokenStore::new("s3cret");
+    use anyhow::Result;
 
-        assert_eq!(store.authority_for("s3cret"), Some(Authority::Admin));
-        assert_eq!(store.authority_for("s3cre"), None);
-        assert_eq!(store.authority_for(""), None);
-        assert_eq!(store.authority_for("s3cret "), None);
+    use crate::tailscale::TailscalePeer;
+
+    struct RecordingResolver {
+        requested: Mutex<Vec<SocketAddr>>,
+        result: Result<TailscalePeer, String>,
     }
 
-    #[test]
-    fn a_minted_token_carries_its_workspace_and_only_that_workspace() {
-        let store = TokenStore::new("admin");
-        let minted = store.mint("agent-a", DEFAULT_TOKEN_TTL);
+    impl RecordingResolver {
+        fn new(result: Result<TailscalePeer, String>) -> Self {
+            Self {
+                requested: Mutex::new(Vec::new()),
+                result,
+            }
+        }
 
-        let authority = store
-            .authority_for(&minted.token)
-            .expect("the minted token resolves");
-        assert_eq!(authority, Authority::Workspace("agent-a".to_string()));
-        assert!(authority.may_act_for("agent-a"));
-        assert!(!authority.may_act_for("agent-b"));
-        assert!(!authority.is_admin());
+        fn requested(&self) -> Vec<SocketAddr> {
+            self.requested.lock().unwrap().clone()
+        }
     }
 
-    #[test]
-    fn two_mints_of_the_same_workspace_are_both_good() {
-        let store = TokenStore::new("admin");
-        let first = store.mint("agent-a", DEFAULT_TOKEN_TTL);
-        let second = store.mint("agent-a", DEFAULT_TOKEN_TTL);
-        assert!(store.authority_for(&first.token).is_some());
-        assert!(store.authority_for(&second.token).is_some());
+    impl PeerResolver for RecordingResolver {
+        fn whois<'a>(
+            &'a self,
+            peer: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = Result<TailscalePeer>> + Send + 'a>> {
+            self.requested.lock().unwrap().push(peer);
+            Box::pin(async move {
+                match &self.result {
+                    Ok(peer) => Ok(peer.clone()),
+                    Err(message) => Err(anyhow::anyhow!(message.clone())),
+                }
+            })
+        }
     }
 
-    #[test]
-    fn a_token_whose_ttl_has_passed_authorizes_nothing() {
-        let store = TokenStore::new("admin");
-        let minted = store.mint("agent-a", Duration::from_secs(0));
-        assert_eq!(store.authority_for(&minted.token), None);
+    fn persona(grants: Vec<ForgeGrant>) -> TailscalePeer {
+        TailscalePeer {
+            login_name: Some("person@example.com".to_string()),
+            node_name: "node-1".to_string(),
+            tags: Vec::new(),
+            grants,
+        }
     }
 
-    #[test]
-    fn a_ttl_past_the_ceiling_is_clamped_rather_than_refused() {
-        let store = TokenStore::new("admin");
-        let minted = store.mint("agent-a", MAX_TOKEN_TTL * 4);
-        assert_eq!(minted.ttl, MAX_TOKEN_TTL);
-    }
-
-    #[test]
-    fn a_token_survives_the_server_that_issued_it() {
-        let issuer = TokenStore::new("admin");
-        let minted = issuer.mint("agent-a", DEFAULT_TOKEN_TTL);
-
-        // Same admin token, new process: what a restart looks like from here.
-        let restarted = TokenStore::new("admin");
-        assert_eq!(
-            restarted.authority_for(&minted.token),
-            Some(Authority::Workspace("agent-a".to_string()))
-        );
-
-        // A different admin token is a different server, and rejects it.
-        let stranger = TokenStore::new("another-admin");
-        assert_eq!(stranger.authority_for(&minted.token), None);
-    }
-
-    #[test]
-    fn rotation_retains_old_scoped_tokens_without_retaining_old_admin_authority() {
-        let old = TokenStore::new("key-one");
-        let old_scoped = old.mint("agent-a", DEFAULT_TOKEN_TTL);
-        let rotated = TokenStore::with_retained("key-two", vec!["key-one".into()]);
-        assert_eq!(
-            rotated.authority_for(&old_scoped.token),
-            Some(Authority::Workspace("agent-a".into()))
-        );
-        assert_eq!(rotated.authority_for("key-one"), None);
-        assert_eq!(rotated.authority_for("key-two"), Some(Authority::Admin));
-        let new_scoped = rotated.mint("agent-a", DEFAULT_TOKEN_TTL);
-        assert_eq!(old.authority_for(&new_scoped.token), None);
-    }
-
-    #[test]
-    fn a_token_edited_to_name_another_workspace_is_refused() {
-        let store = TokenStore::new("admin");
-        let minted = store.mint("agent-a", DEFAULT_TOKEN_TTL);
-
-        // Rewrite the payload to say `agent-b`, keeping the tag: the tag is
-        // over the payload, so it no longer matches.
-        let body = behind_prefix(WORKSPACE_PREFIX, &minted.token).expect("the prefix");
-        let (payload_hex, tag_hex) = body.split_once('_').expect("payload and tag");
-        let payload = String::from_utf8(from_hex(payload_hex).expect("hex")).expect("utf8");
-        let forged_payload = payload.replace("agent-a", "agent-b");
-        let forged = prefixed(
-            WORKSPACE_PREFIX,
-            &format!("{}_{tag_hex}", to_hex(forged_payload.as_bytes())),
-        );
-
-        assert_eq!(store.authority_for(&forged), None);
-    }
-
-    #[test]
-    fn a_token_edited_to_last_longer_is_refused() {
-        let store = TokenStore::new("admin");
-        let minted = store.mint("agent-a", Duration::from_secs(0));
-        let body = behind_prefix(WORKSPACE_PREFIX, &minted.token).expect("the prefix");
-        let (payload_hex, tag_hex) = body.split_once('_').expect("payload and tag");
-        let payload = String::from_utf8(from_hex(payload_hex).expect("hex")).expect("utf8");
-        let (workspace, _) = payload.rsplit_once(':').expect("an expiry");
-        let forged = prefixed(
-            WORKSPACE_PREFIX,
-            &format!(
-                "{}_{tag_hex}",
-                to_hex(format!("{workspace}:{}", unix_now() + 9_000).as_bytes())
-            ),
-        );
-
-        assert_eq!(store.authority_for(&forged), None);
-    }
-
-    #[test]
-    fn a_token_that_is_not_one_is_refused_rather_than_panicking() {
-        let store = TokenStore::new("admin");
-        for nonsense in [
-            "tdmw_",
-            "tdmw_zz_zz",
-            "tdmw_6161_6161",
-            "tdmw__",
-            "Bearer",
-            "tdmw_3a3a_00",
-        ] {
-            assert_eq!(store.authority_for(nonsense), None, "for {nonsense}");
+    fn tailscale_mode(resolver: Arc<RecordingResolver>) -> AuthMode {
+        AuthMode::Tailscale {
+            resolver: resolver.clone(),
+            cap_key: tailscale::DEFAULT_CAP_KEY.to_string(),
         }
     }
 
     #[test]
-    fn a_generated_token_is_long_enough_to_be_worth_generating() {
-        let token = generate_token(WORKSPACE_PREFIX);
+    fn authority_helpers_expose_role_workspace_and_publish_conversion() {
+        let admin = Authority::Admin;
+        assert!(admin.is_admin());
+        assert!(!admin.is_readonly());
+        assert!(admin.may_act_for("anything"));
+        assert_eq!(admin.to_publish_authority(), Some(PublishAuthority::Admin));
+        assert_eq!(admin.role(), ForgeRole::Admin);
+        assert_eq!(admin.workspace_name(), None);
+
+        let workspace = Authority::Workspace("agent-a".to_string());
+        assert!(!workspace.is_admin());
+        assert!(!workspace.is_readonly());
+        assert!(workspace.may_act_for("agent-a"));
+        assert!(!workspace.may_act_for("agent-b"));
         assert_eq!(
-            behind_prefix(WORKSPACE_PREFIX, &token).map(str::len),
-            Some(64)
+            workspace.to_publish_authority(),
+            Some(PublishAuthority::Workspace("agent-a".to_string()))
         );
-        assert_ne!(token, generate_token(WORKSPACE_PREFIX));
+        assert_eq!(workspace.role(), ForgeRole::Workspace);
+        assert_eq!(workspace.workspace_name(), Some("agent-a"));
+
+        let readonly = Authority::ReadOnly;
+        assert!(!readonly.is_admin());
+        assert!(readonly.is_readonly());
+        assert!(!readonly.may_act_for("agent-a"));
+        assert_eq!(readonly.to_publish_authority(), None);
+        assert_eq!(readonly.role(), ForgeRole::ReadOnly);
+        assert_eq!(readonly.workspace_name(), None);
+    }
+
+    #[test]
+    fn whoami_deduplicates_repos_and_defaults_to_wildcard() {
+        let duplicate = ForgeGrant {
+            role: ForgeRole::Workspace,
+            repos: vec!["project".into(), "monorepo".into()],
+            workspace: Some("ws".into()),
+        };
+        let ctx = PeerContext {
+            identity: "local:ws".into(),
+            node_name: Some("ws".into()),
+            auth_mode: "none",
+            authority: Authority::Workspace("ws".into()),
+            grants: vec![
+                duplicate.clone(),
+                ForgeGrant {
+                    repos: vec!["project".into()],
+                    ..duplicate
+                },
+            ],
+        };
+        let who = ctx.to_whoami();
+        assert_eq!(who.repos, vec!["project".to_string(), "monorepo".to_string()]);
+        assert_eq!(who.role, ForgeRole::Workspace);
+        assert_eq!(who.workspace.as_deref(), Some("ws"));
+
+        let empty = PeerContext {
+            identity: "empty".into(),
+            node_name: None,
+            auth_mode: "none",
+            authority: Authority::Admin,
+            grants: Vec::new(),
+        };
+        assert_eq!(empty.to_whoami().repos, vec!["*".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn auth_none_honors_only_documented_identity_header_values() {
+        let mode = AuthMode::None;
+        let headers = HeaderMap::new();
+        let admin = authenticate_request(&mode, None, &headers, None).await.unwrap();
+        assert_eq!(admin.identity, "local");
+        assert_eq!(admin.authority, Authority::Admin);
+        assert_eq!(admin.auth_mode, "none");
+        assert_eq!(admin.grants.len(), 1);
+        assert_eq!(admin.grants[0].repos, vec!["*".to_string()]);
+
+        let mut readonly_headers = HeaderMap::new();
+        readonly_headers.insert("x-tandem-as", "readonly".parse().unwrap());
+        let readonly = authenticate_request(&mode, None, &readonly_headers, None)
+            .await
+            .unwrap();
+        assert_eq!(readonly.identity, "local:readonly");
+        assert_eq!(readonly.authority, Authority::ReadOnly);
+
+        let mut workspace_headers = HeaderMap::new();
+        workspace_headers.insert("x-tandem-as", "workspace:agent-a".parse().unwrap());
+        let workspace = authenticate_request(&mode, None, &workspace_headers, None)
+            .await
+            .unwrap();
+        assert_eq!(workspace.identity, "local:agent-a");
+        assert_eq!(workspace.node_name.as_deref(), Some("agent-a"));
+        assert_eq!(
+            workspace.authority,
+            Authority::Workspace("agent-a".to_string())
+        );
+        assert_eq!(
+            workspace.grants,
+            vec![ForgeGrant {
+                role: ForgeRole::Workspace,
+                repos: vec!["*".to_string()],
+                workspace: Some("agent-a".to_string()),
+            }]
+        );
+
+        for invalid in ["", "root", "workspace:", "workspace:   "] {
+            let mut bad = HeaderMap::new();
+            bad.insert("x-tandem-as", invalid.parse().unwrap());
+            let (status, _) = authenticate_request(&mode, None, &bad, None)
+                .await
+                .expect_err("invalid identity header must be refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "for {invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tailscale_loopback_proxy_headers_authenticate_a_human_admin() {
+        let resolver = Arc::new(RecordingResolver::new(Err("unused".into())));
+        let mode = tailscale_mode(resolver.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert("tailscale-user-login", "human@example.com".parse().unwrap());
+        headers.insert("tailscale-node-name", "laptop".parse().unwrap());
+        headers.insert("x-tandem-as", "readonly".parse().unwrap());
+        let ctx = authenticate_request(
+            &mode,
+            Some(SocketAddr::from(([127, 0, 0, 1], 5000))),
+            &headers,
+            Some("project"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx.identity, "human@example.com");
+        assert_eq!(ctx.node_name.as_deref(), Some("laptop"));
+        assert_eq!(ctx.auth_mode, "tailscale");
+        assert_eq!(ctx.authority, Authority::Admin);
+        assert_eq!(ctx.grants.len(), 1);
+        assert_eq!(ctx.grants[0].role, ForgeRole::Admin);
+        assert!(resolver.requested().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tailscale_loopback_uses_forwarded_for_and_never_x_tandem_as() {
+        let resolver = Arc::new(RecordingResolver::new(Ok(persona(vec![ForgeGrant {
+            role: ForgeRole::ReadOnly,
+            repos: vec!["project".to_string()],
+            workspace: None,
+        }]))));
+        let mode = tailscale_mode(resolver.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "100.64.0.7, 10.0.0.1".parse().unwrap(),
+        );
+        headers.insert("x-tandem-as", "admin".parse().unwrap());
+        let ctx = authenticate_request(
+            &mode,
+            Some(SocketAddr::from(([127, 0, 0, 1], 5000))),
+            &headers,
+            Some("project"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctx.authority, Authority::ReadOnly);
+        assert_eq!(
+            resolver.requested(),
+            vec![SocketAddr::new("100.64.0.7".parse().unwrap(), 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn tailscale_direct_peer_resolves_and_enforces_repo_scope() {
+        let resolver = Arc::new(RecordingResolver::new(Ok(persona(vec![ForgeGrant {
+            role: ForgeRole::Workspace,
+            repos: vec!["project".to_string()],
+            workspace: Some("agent-a".to_string()),
+        }]))));
+        let mode = tailscale_mode(resolver.clone());
+        let peer = SocketAddr::new("100.64.0.8".parse().unwrap(), 41000);
+        let headers = HeaderMap::new();
+        let ctx = authenticate_request(&mode, Some(peer), &headers, Some("project"))
+            .await
+            .unwrap();
+        assert_eq!(ctx.authority, Authority::Workspace("agent-a".to_string()));
+        assert_eq!(resolver.requested(), vec![peer]);
+
+        let (status, _) = authenticate_request(&mode, Some(peer), &headers, Some("other"))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn tailscale_failures_are_missing_address_whois_and_denied() {
+        let mode = tailscale_mode(Arc::new(RecordingResolver::new(Err(
+            "daemon unavailable".into(),
+        ))));
+        let headers = HeaderMap::new();
+        let (status, message) = authenticate_request(&mode, None, &headers, None)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(message.contains("missing peer address"));
+
+        let (status, message) = authenticate_request(
+            &mode,
+            Some(SocketAddr::new("100.64.0.9".parse().unwrap(), 4000)),
+            &headers,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(message.contains("tailscale whois failed"));
+        assert!(message.contains("daemon unavailable"));
+
+        let denied = tailscale_mode(Arc::new(RecordingResolver::new(Ok(TailscalePeer {
+            login_name: None,
+            node_name: "untagged".into(),
+            tags: vec!["tag:database".into()],
+            grants: Vec::new(),
+        }))));
+        let (status, _) = authenticate_request(
+            &denied,
+            Some(SocketAddr::new("100.64.0.10".parse().unwrap(), 4000)),
+            &headers,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

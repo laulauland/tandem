@@ -5,10 +5,7 @@ fn assert_init_fails_with_env(env: &[(&str, &str)], expected_field: &str) {
     let fx = ServerFixture::builder().envs(env).start();
     let workspace = fx.dir("workspace");
 
-    let init = fx.run(
-        &workspace,
-        &["init", "--server", &fx.addr, "--token", fx.token(), "."],
-    );
+    let init = fx.run(&workspace, &["init", "--server", &fx.addr, "."]);
     assert!(
         !init.status.success(),
         "init unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
@@ -49,10 +46,7 @@ fn missing_watch_capability_is_gated() {
         .envs(&[("TANDEM_TEST_REPO_INFO_CAPABILITIES", "")])
         .start();
 
-    let watch = fx.run(
-        fx.path(),
-        &["watch", "--server", &fx.addr, "--token", fx.token()],
-    );
+    let watch = fx.run(fx.path(), &["watch", "--server", &fx.addr]);
     assert!(
         !watch.status.success(),
         "watch unexpectedly succeeded\nstdout:\n{}\nstderr:\n{}",
@@ -142,7 +136,7 @@ fn concurrent_repository_loads_keep_independent_sessions_and_fresh_heads() {
 }
 
 #[test]
-fn factory_sessions_separate_repository_paths_addresses_and_credentials() {
+fn factory_sessions_separate_repository_paths_and_addresses() {
     let fx = ServerFixture::builder().log_to_file().start();
     let first = fx.init_workspace("first", Some("first"));
     let second = fx.init_workspace("second", Some("second"));
@@ -161,14 +155,12 @@ fn factory_sessions_separate_repository_paths_addresses_and_credentials() {
     let _second = factories.load_backend(&settings, &second_path).unwrap();
     assert_eq!(fx.rpc_request_count("getInfo") - before, 2);
 
-    // A live session authenticated with the old bearer must not authorize a
-    // load after the caller changes its credentials, even at the same path.
-    std::fs::write(first_path.join("token"), "invalid-credential").unwrap();
+    // A live session must not be reused after the caller points the store at
+    // another address, even at the same path.
+    jj_tandem_client::repo_link::write_link(&first_path, "127.0.0.1:1").unwrap();
     assert!(factories.load_backend(&settings, &first_path).is_err());
-    jj_tandem_client::repo_link::write_link(&first_path, &other.addr, other.token()).unwrap();
+    jj_tandem_client::repo_link::write_link(&first_path, &other.addr).unwrap();
     let before = other.rpc_request_count("getInfo");
     let _other = factories.load_backend(&settings, &first_path).unwrap();
     assert_eq!(other.rpc_request_count("getInfo") - before, 1);
-    assert!(!fx.log_text().contains(fx.token()));
-    assert!(!other.log_text().contains(other.token()));
 }

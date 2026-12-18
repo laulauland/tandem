@@ -13,7 +13,6 @@ fn store(fx: &ServerFixture, name: &str) -> TandemOpStore {
     TandemOpStore::init(
         &fx.dir(name),
         &fx.addr,
-        fx.token(),
         RootOperationData {
             root_commit_id: CommitId::from_bytes(&[0; 20]),
         },
@@ -46,13 +45,9 @@ fn pending_views_read_flush_and_upload_with_exact_semantic_ids() {
     let second = view(32);
     let second_id = store.write_view(&second).block_on().unwrap();
     assert_eq!(fx.rpc_request_count("putView"), 1);
-    let bytes = common::api_get(
-        &fx.addr,
-        fx.token(),
-        &format!("/api/views/{}", first_id.hex()),
-    )
-    .bytes()
-    .unwrap();
+    let bytes = common::api_get(&fx.addr, &format!("/api/views/{}", first_id.hex()))
+        .bytes()
+        .unwrap();
     assert_eq!(
         &bytes[..],
         proto_convert::view_to_proto(&first).encode_to_vec()
@@ -115,7 +110,7 @@ fn concurrent_calls_keep_each_view_reachable() {
 }
 
 #[test]
-fn upload_authenticates_and_rejects_mismatched_view_before_staging() {
+fn upload_rejects_readonly_identity_and_mismatched_view_before_staging() {
     let fx = ServerFixture::start();
     let store = store(&fx, "metadata");
     let contents = view(73);
@@ -130,16 +125,16 @@ fn upload_authenticates_and_rejects_mismatched_view_before_staging() {
     assert_eq!(
         common::http_client()
             .post(&url)
+            .header("X-Tandem-As", "readonly")
             .body(body.clone())
             .send()
             .unwrap()
             .status()
             .as_u16(),
-        401
+        403
     );
     assert!(!common::http_client()
         .post(&url)
-        .bearer_auth(fx.token())
         .body(body)
         .send()
         .unwrap()
@@ -151,7 +146,6 @@ fn upload_authenticates_and_rejects_mismatched_view_before_staging() {
                 &fx.addr,
                 &format!("/api/views/{}", id.hex())
             ))
-            .bearer_auth(fx.token())
             .send()
             .unwrap()
             .status()
@@ -167,8 +161,7 @@ fn combined_upload_rejects_unexpected_operation_response_id() {
     let contents = view(81);
     let id = store.write_view(&contents).block_on().unwrap();
     let operation = operation(&store, id);
-    let client =
-        jj_tandem_client::http_client::TandemClient::connect(&fx.addr, fx.token()).unwrap();
+    let client = jj_tandem_client::http_client::TandemClient::connect(&fx.addr).unwrap();
     let error = client
         .put_operation_with_view(
             &proto_convert::view_to_proto(&contents).encode_to_vec(),
@@ -227,7 +220,6 @@ fn oversized_operation_metadata_is_rejected_before_the_view_is_stored() {
                 &fx.addr,
                 &format!("/api/views/{}", view_id.hex()),
             ))
-            .bearer_auth(fx.token())
             .send()
             .unwrap()
             .status()

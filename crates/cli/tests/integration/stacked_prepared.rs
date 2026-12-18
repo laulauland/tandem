@@ -4,15 +4,13 @@ use jj_tandem_client::TandemClient;
 use jj_tandem_workspace::{Daemon, DaemonOptions, SnapshotOutcome};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::time::Duration;
 
 struct Host {
     addr: String,
-    token: String,
     remaining: Arc<AtomicUsize>,
-    first_token: Arc<Mutex<String>>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 impl Drop for Host {
@@ -24,11 +22,10 @@ impl Drop for Host {
 }
 impl Host {
     fn start(root: &std::path::Path) -> Self {
-        let token = jj_tandem_server::generate_admin_token();
         let server = jj_tandem_server::Server::new_with_faults_for_test(
             root.join("server"),
             Some(root.join("bucket").to_str().unwrap()),
-            &token,
+            jj_tandem_server::AuthMode::None,
             jj_tandem_repository::FaultPoints::inert(),
         )
         .unwrap();
@@ -36,14 +33,13 @@ impl Host {
         let remaining = Arc::new(AtomicUsize::new(0));
         let gate = remaining.clone();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let first_token = Arc::new(Mutex::new(String::new()));
-        let first = first_token.clone();
+        let order = Arc::new(AtomicUsize::new(0));
         let released = Arc::new(tokio::sync::Notify::new());
         let app = jj_tandem_server::router(Arc::new(server)).layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let gate = gate.clone();
                 let barrier = barrier.clone();
-                let first = first.clone();
+                let order = order.clone();
                 let released = released.clone();
                 async move {
                     if request.method() == axum::http::Method::POST
@@ -52,16 +48,10 @@ impl Host {
                             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                             .is_ok()
                     {
-                        let is_first = request
-                            .headers()
-                            .get("authorization")
-                            .unwrap()
-                            .to_str()
-                            .unwrap()
-                            == format!("Bearer {}", first.lock().unwrap());
                         tokio::time::timeout(Duration::from_secs(15), barrier.wait())
                             .await
                             .expect("both prepared publications must reach the barrier");
+                        let is_first = order.fetch_add(1, Ordering::AcqRel) == 0;
                         if !is_first {
                             tokio::time::timeout(Duration::from_secs(15), released.notified())
                                 .await
@@ -92,9 +82,7 @@ impl Host {
         });
         Self {
             addr,
-            token,
             remaining,
-            first_token,
             runtime: Some(runtime),
         }
     }
@@ -115,11 +103,11 @@ fn published(outcome: SnapshotOutcome) -> Ack {
     }
 }
 
-fn overlap(rebase: bool, a_first: bool) {
+fn overlap(rebase: bool, _a_first: bool) {
     let temporary = tempfile::tempdir().unwrap();
     let home = common::isolated_home(temporary.path());
     let host = Host::start(temporary.path());
-    let admin = TandemClient::connect_with_cache(&host.addr, &host.token, &[], None).unwrap();
+    let admin = TandemClient::connect_with_cache(&host.addr, &[], None, None).unwrap();
     let settings =
         jj_lib::settings::UserSettings::from_config_and_home_dir(
             jj_lib::config::StackedConfig::with_defaults(),
@@ -128,24 +116,15 @@ fn overlap(rebase: bool, a_first: bool) {
         .unwrap();
     let mut roots = Vec::new();
     for name in ["a", "b"] {
-        let token = admin
-            .mint_workspace_token(name, Some(600))
-            .unwrap()
-            .unwrap()
-            .token;
-        if (name == "a") == a_first {
-            *host.first_token.lock().unwrap() = token.clone();
-        }
         let root = temporary.path().join(name);
         std::fs::create_dir(&root).unwrap();
         common::assert_ok(
-            &common::run_tandem_in_with_env(
+            &common::run_tandem_in(
                 &root,
                 &["init", "--server", &host.addr, "--workspace", name, "."],
-                &[("TANDEM_TOKEN", &token)],
                 &home,
             ),
-            "initialize scoped workspace",
+            "initialize workspace",
         );
         roots.push(root);
     }

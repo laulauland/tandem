@@ -1,7 +1,7 @@
 [Unit]
 Description=Tandem native repository host
 Wants=network-online.target
-After=network-online.target
+After=network-online.target tailscaled.service
 
 [Service]
 Type=simple
@@ -12,7 +12,7 @@ CacheDirectory=tandem
 CacheDirectoryMode=0700
 RuntimeDirectory=tandem
 RuntimeDirectoryMode=0700
-ExecStart=/usr/local/bin/tandem serve --hosted --listen 127.0.0.1:13013 --repo /var/cache/tandem --control-socket /run/tandem/control.sock --log-format json
+ExecStart=/usr/local/bin/tandem serve --auth tailscale --listen 0.0.0.0:13013 --repo /var/cache/tandem --control-socket /run/tandem/control.sock --log-format json
 Restart=on-failure
 RestartSec=3
 UMask=0077

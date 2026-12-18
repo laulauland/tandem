@@ -46,16 +46,11 @@ impl fmt::Debug for TandemBackend {
 
 impl TandemBackend {
     /// Initialize a new tandem backend (called during workspace init).
-    pub fn init(
-        store_path: &Path,
-        server_addr: &str,
-        token: &str,
-    ) -> Result<Self, BackendInitError> {
+    pub fn init(store_path: &Path, server_addr: &str) -> Result<Self, BackendInitError> {
         // Write the link for future loads.
-        repo_link::write_link(store_path, server_addr, token)?;
+        repo_link::write_link(store_path, server_addr)?;
 
-        let client =
-            TandemClient::connect(server_addr, token).map_err(|e| BackendInitError(e.into()))?;
+        let client = TandemClient::connect(server_addr).map_err(|e| BackendInitError(e.into()))?;
         let info = client.repo_info().clone();
 
         Ok(Self {
@@ -72,9 +67,7 @@ impl TandemBackend {
     /// Load an existing tandem backend from `store_path`.
     pub fn load(_settings: &UserSettings, store_path: &Path) -> Result<Self, BackendLoadError> {
         let server_addr = repo_link::read_server_address(store_path)?;
-        let token = repo_link::read_token(store_path)?;
-        let client =
-            TandemClient::connect(&server_addr, &token).map_err(|e| BackendLoadError(e.into()))?;
+        let client = TandemClient::connect(&server_addr).map_err(|e| BackendLoadError(e.into()))?;
         Ok(Self::from_client(client))
     }
 

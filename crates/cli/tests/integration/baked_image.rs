@@ -147,8 +147,6 @@ fn clone_named_workspace_with(
             ".",
             "--workspace",
             workspace,
-            "--token",
-            fx.token(),
         ],
         env,
         &fx.home,

@@ -87,14 +87,13 @@ impl TandemOpHeadsStore {
     pub fn init(
         store_path: &Path,
         server_addr: &str,
-        token: &str,
         workspace_id: &str,
     ) -> Result<Self, jj_lib::backend::BackendInitError> {
-        repo_link::write_link(store_path, server_addr, token)?;
+        repo_link::write_link(store_path, server_addr)?;
         std::fs::write(store_path.join(repo_link::WORKSPACE_ID_FILE), workspace_id)
             .map_err(|e| jj_lib::backend::BackendInitError(e.into()))?;
 
-        let client = TandemClient::connect(server_addr, token)
+        let client = TandemClient::connect(server_addr)
             .map_err(|e| jj_lib::backend::BackendInitError(e.into()))?;
         let version_cache_path = store_path.join(VERSION_CACHE_FILE);
         let optimistic_version_cache = optimistic_version_cache_enabled();
@@ -118,9 +117,7 @@ impl TandemOpHeadsStore {
     /// Load an existing tandem op heads store from `store_path`.
     pub fn load(_settings: &UserSettings, store_path: &Path) -> Result<Self, BackendLoadError> {
         let server_addr = repo_link::read_server_address(store_path)?;
-        let token = repo_link::read_token(store_path)?;
-        let client =
-            TandemClient::connect(&server_addr, &token).map_err(|e| BackendLoadError(e.into()))?;
+        let client = TandemClient::connect(&server_addr).map_err(|e| BackendLoadError(e.into()))?;
         Self::from_client(client, store_path)
     }
 

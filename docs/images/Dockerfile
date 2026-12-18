@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Linux client image with a prepared workspace. See README.md for build and run.
-# BuildKit supplies a scoped token; the image contains repository data but no token.
+# Authentication comes from Tailscale peer identity at runtime; no tokens are baked.
 
 ARG RUST_IMAGE=rust:1-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
@@ -39,13 +39,10 @@ WORKDIR /work
 
 ARG BAKE_STAMP=unstamped
 
-RUN --mount=type=secret,id=tandem_token \
-    printf 'bake_stamp=%s\nserver=%s\nworkspace=%s\n' \
+RUN printf 'bake_stamp=%s\nserver=%s\nworkspace=%s\n' \
       "${BAKE_STAMP}" "${TANDEM_SERVER}" "${TANDEM_WORKSPACE}" > /etc/tandem-bake \
-    && export TANDEM_TOKEN="$(cat /run/secrets/tandem_token)" \
     && tandem clone "${TANDEM_SERVER}" . --workspace "${TANDEM_WORKSPACE}" \
-    && tandem workspace update-stale \
-    && find /work/.jj -type f -name token -delete
+    && tandem workspace update-stale
 
 RUN printf '%s\n' \
     '#!/bin/sh' \

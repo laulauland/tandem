@@ -27,13 +27,16 @@ use jj_tandem_protocol::{hex::to_hex, wire};
 /// The stream has no request timeout: it is meant to stay open, and a
 /// keep-alive comment rather than a reconnect is what says the server is
 /// still there.
-pub fn subscribe(server_addr: &str, token: &str) -> Result<EventStream<ResponseLines>> {
+pub fn subscribe(server_addr: &str) -> Result<EventStream<ResponseLines>> {
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(None)?;
-    let events = http
+    let mut request = http
         .get(format!("{}/api/events", target.base_url()))
-        .header(reqwest::header::ACCEPT, "text/event-stream")
-        .bearer_auth(token)
+        .header(reqwest::header::ACCEPT, "text/event-stream");
+    if let Some(identity) = jj_tandem_client::env::as_identity() {
+        request = request.header("X-Tandem-As", identity);
+    }
+    let events = request
         .send()
         .with_context(|| format!("event subscription failed for {server_addr}"))?;
 
@@ -47,13 +50,13 @@ pub fn subscribe(server_addr: &str, token: &str) -> Result<EventStream<ResponseL
     Ok(EventStream::new(events))
 }
 
-pub fn run_watch(server_addr: &str, token: &str) -> Result<()> {
+pub fn run_watch(server_addr: &str) -> Result<()> {
     // Refuse a server that cannot do this before opening a long-lived stream.
     let client =
-        TandemClient::connect_with_requirements(server_addr, token, &[RepoCapability::WatchHeads])
+        TandemClient::connect_with_requirements(server_addr, &[RepoCapability::WatchHeads])
             .with_context(|| format!("watch preflight failed for {server_addr}"))?;
 
-    let events = subscribe(server_addr, token)?;
+    let events = subscribe(server_addr)?;
 
     eprintln!("watching heads on {server_addr}...");
 

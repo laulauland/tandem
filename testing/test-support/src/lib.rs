@@ -56,6 +56,7 @@ pub fn isolate_process_environment() {
         // of them, so there must be no value at all.
         std::env::remove_var("TANDEM_SERVER");
         std::env::remove_var("TANDEM_WORKSPACE");
+        std::env::remove_var(jj_tandem_client::env::AS_IDENTITY_ENV);
         // No client disk cache in this process. The oracle's strongest
         // invariant is that every byte an agent wrote reads back *over the
         // wire, out of a store that has not seen it before*; a cache shared by

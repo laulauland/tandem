@@ -330,12 +330,10 @@ impl Daemon {
         let op_heads_path = workspace.repo_path().join("op_heads");
         let server_addr = repo_link::read_server_address(&op_heads_path)
             .map_err(|e| anyhow!("cannot read this workspace's server address: {e}"))?;
-        let token = repo_link::read_token(&op_heads_path)
-            .map_err(|e| anyhow!("cannot read this workspace's token: {e}"))?;
         let workspace_id = repo_link::read_workspace_id(&op_heads_path)
             .map_err(|e| anyhow!("cannot read this workspace's name: {e}"))?;
 
-        let client = TandemClient::connect(&server_addr, &token)
+        let client = TandemClient::connect(&server_addr)
             .with_context(|| format!("cannot reach the tandem server at {server_addr}"))?;
 
         // Every head that exists before this daemon does is one it is already
@@ -727,11 +725,7 @@ impl Daemon {
 
         let root = self.workspace_root().to_path_buf();
         let _watcher = watch_files(&root, wakes.clone())?;
-        spawn_event_subscription(
-            self.server_addr().to_string(),
-            self.client.token().to_string(),
-            wakes.clone(),
-        );
+        spawn_event_subscription(self.server_addr().to_string(), wakes.clone());
         spawn_ticker(self.writer_ttl / RENEWALS_PER_TTL, wakes.clone());
 
         eprintln!(
@@ -1151,11 +1145,11 @@ fn is_workspace_content(root: &Path, path: &Path) -> bool {
 /// every attempt: the backoff would reset each time and no line would ever be
 /// printed, leaving a daemon reconnecting once a second in silence for as long
 /// as it lasts. See [`classify_stream`].
-fn spawn_event_subscription(server_addr: String, token: String, wakes: Arc<WakeQueue>) {
+fn spawn_event_subscription(server_addr: String, wakes: Arc<WakeQueue>) {
     std::thread::spawn(move || {
         let mut backoff = ResubscribeBackoff::new();
         loop {
-            let attempt = match watch::subscribe(&server_addr, &token) {
+            let attempt = match watch::subscribe(&server_addr) {
                 Ok(events) => {
                     let opened = Instant::now();
                     let mut delivered = 0usize;

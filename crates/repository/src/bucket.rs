@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use super::{
     decode_operation_with_id, decode_view_with_id, from_hex, head_ids_for_wire, to_hex,
-    write_bytes_if_missing, HeadsMetadata, Repository, UpdateResult,
+    write_bytes_if_missing, HeadsMetadata, Repository, UpdateResult, RAW_GIT_COMMIT_MAGIC,
 };
 use jj_tandem_jj::ids::is_root_operation_hex;
 use jj_tandem_storage::CasError;
@@ -1393,6 +1393,191 @@ impl Repository {
             }
         }
         Ok(())
+    }
+
+    /// Seed an empty bucket from a freshly imported local Git repository.
+    ///
+    /// Unlike `seed_bucket_from_local`, this stages every reachable commit,
+    /// tree, file, and symlink from the current view so cold recovery from an
+    /// empty cache can rebuild the imported history without the source disk.
+    pub(super) fn seed_imported_bucket(&self) -> Result<()> {
+        let repo = pollster::block_on(self.repo_loader.load_at_head(None))
+            .map_err(|e| anyhow!("load imported repository at head: {e}"))?;
+        let mut pending_commits: Vec<CommitId> = Vec::new();
+        {
+            let view = repo.view();
+            pending_commits.extend(view.wc_commit_ids().values().cloned());
+            for (_, target) in view.local_bookmarks() {
+                pending_commits.extend(target.present_adds().cloned());
+            }
+            pending_commits.extend(view.heads().iter().cloned());
+        }
+        // Every local operation's view is replayed on a cold boot, including
+        // the initialization operation that preceded the import. Collect the
+        // commits those views name too, so the replayed index never points at
+        // an object the bucket did not carry.
+        let mut seen_ops: HashSet<String> = HashSet::new();
+        let mut pending_ops = self.read_jj_op_heads()?;
+        while let Some(op_hex) = pending_ops.pop() {
+            if is_root_operation_hex(&op_hex) || !seen_ops.insert(op_hex.clone()) {
+                continue;
+            }
+            let (_, operation) = self.read_operation_by_hex(&op_hex)?;
+            pending_ops.extend(operation.parents.iter().map(|id| id.hex()));
+            let view =
+                pollster::block_on(self.repo_loader.op_store().read_view(&operation.view_id))
+                    .map_err(|e| anyhow!("read view for operation {op_hex}: {e}"))?;
+            pending_commits.extend(view.wc_commit_ids.values().cloned());
+            pending_commits.extend(view.head_ids.iter().cloned());
+            for target in view.local_bookmarks.values() {
+                pending_commits.extend(target.present_adds().cloned());
+            }
+            for target in view.local_tags.values() {
+                pending_commits.extend(target.present_adds().cloned());
+            }
+            for remote_view in view.remote_views.values() {
+                for target in remote_view.bookmarks.values() {
+                    pending_commits.extend(target.target.present_adds().cloned());
+                }
+                for target in remote_view.tags.values() {
+                    pending_commits.extend(target.target.present_adds().cloned());
+                }
+            }
+            for target in view.git_refs.values().chain(view.git_heads.values()) {
+                pending_commits.extend(target.present_adds().cloned());
+            }
+        }
+
+        let root_commit_id = self.store.root_commit_id().clone();
+        let mut seen_commits: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen_trees: HashSet<Vec<u8>> = HashSet::new();
+        let mut staging_exceeded = false;
+
+        while let Some(commit_id) = pending_commits.pop() {
+            if commit_id == root_commit_id || !seen_commits.insert(commit_id.as_bytes().to_vec()) {
+                continue;
+            }
+            let commit = self
+                .store
+                .get_commit(&commit_id)
+                .map_err(|e| anyhow!("read commit {}: {e}", commit_id.hex()))?;
+            for parent_id in commit.parent_ids() {
+                if parent_id != &root_commit_id {
+                    pending_commits.push(parent_id.clone());
+                }
+            }
+            if !self.stage_imported_object("commit", commit_id.as_bytes())? {
+                staging_exceeded = true;
+                break;
+            }
+
+            let mut trees: Vec<TreeId> = commit.tree_ids().iter().cloned().collect();
+            while let Some(tree_id) = trees.pop() {
+                if !seen_trees.insert(tree_id.as_bytes().to_vec()) {
+                    continue;
+                }
+                let tree = pollster::block_on(
+                    self.store
+                        .backend()
+                        .read_tree(jj_lib::repo_path::RepoPath::root(), &tree_id),
+                )
+                .map_err(|e| anyhow!("read tree {}: {e}", tree_id.hex()))?;
+                if !self.stage_imported_object("tree", tree_id.as_bytes())? {
+                    staging_exceeded = true;
+                    break;
+                }
+                for entry in tree.entries() {
+                    let staged = match entry.value() {
+                        TreeValue::File { id, .. } => {
+                            self.stage_imported_object("file", id.as_bytes())?
+                        }
+                        TreeValue::Symlink(id) => {
+                            self.stage_imported_object("symlink", id.as_bytes())?
+                        }
+                        TreeValue::Tree(id) => {
+                            trees.push(id.clone());
+                            true
+                        }
+                        TreeValue::GitSubmodule(_) => true,
+                    };
+                    if !staged {
+                        staging_exceeded = true;
+                        break;
+                    }
+                }
+                if staging_exceeded {
+                    break;
+                }
+            }
+            if staging_exceeded {
+                break;
+            }
+        }
+        if staging_exceeded {
+            tracing::warn!(
+                "imported repository objects exceed the staging budget; seeding the bucket with \
+                 the objects that fit"
+            );
+        }
+
+        let local = self.read_heads_metadata()?;
+        let mut pending_publishes = Vec::new();
+        for head in self.read_jj_op_heads()? {
+            if let Some(publish) = self
+                .write_publish_wal_entry(&head)
+                .with_context(|| format!("seed imported bucket with op head {head}"))?
+            {
+                pending_publishes.push(publish);
+            }
+        }
+        if self.republish_local_heads(&local)? {
+            for publish in pending_publishes {
+                publish.mark_index_committed()?;
+            }
+        } else {
+            tracing::warn!(
+                "could not seed the imported bucket index; another writer got there first"
+            );
+            self.reload_index()?;
+        }
+        Ok(())
+    }
+
+    /// Stage one imported object, or report that it no longer fits the budget.
+    fn stage_imported_object(&self, kind: &str, id: &[u8]) -> Result<bool> {
+        let Some(record_kind) = record_kind_for_object(kind) else {
+            return Ok(true);
+        };
+        let data = if kind == "commit" {
+            let raw = self.raw_git_commit_bytes(&CommitId::new(id.to_vec()))?;
+            let mut data = Vec::with_capacity(RAW_GIT_COMMIT_MAGIC.len() + raw.len());
+            data.extend_from_slice(RAW_GIT_COMMIT_MAGIC);
+            data.extend_from_slice(&raw);
+            data
+        } else {
+            self.get_object_sync(kind, id)
+                .with_context(|| format!("read {kind} {} to stage it", to_hex(id)))?
+        };
+        let mut pending = self
+            .pending_blobs
+            .lock()
+            .map_err(|e| anyhow!("pending blobs lock: {e}"))?;
+        match pending.stage(wal::WalRecord {
+            kind: record_kind,
+            id: id.to_vec(),
+            data,
+        }) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                tracing::warn!(
+                    kind,
+                    id = %to_hex(id),
+                    error = %err,
+                    "imported object exceeds the staging budget; stopping object staging"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Put one already-stored object into the staging buffer, in the same form

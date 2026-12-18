@@ -1,37 +1,39 @@
 //! What `td clone <address>` was given, and what it means.
 //!
-//! Two shapes reach this module. `tandem.land/laurynas/my-project` is a hosted
-//! repository: a host, then a name of exactly two segments, spoken to over
-//! HTTPS with the name as the path prefix. `server:13013` is a classic
-//! one-repository server, which is what the VM host is, and keeps the meaning
-//! it always had. An explicit `http://` or `https://` URL settles the scheme
-//! itself, which is how a hosted repository is reached over plain HTTP in a
-//! test.
+//! Two shapes reach this module. `forge.ts.net/monorepo` (or
+//! `https://forge.ts.net/repos/monorepo`) names one repository on a
+//! self-hosted forge: the forge origin is spoken to at the root, and the
+//! repository's API lives under `/repos/<name>`. `server:13013` is a classic
+//! one-repository server, which keeps the meaning it always had. An explicit
+//! `http://` or `https://` URL settles the scheme itself, which is how a forge
+//! repository is reached over plain HTTP in a test.
 //!
-//! The name rules are the ones the service enforces (see
-//! `docs/hosting-on-cloudflare.md`): each segment is lowercase
-//! `[a-z0-9._-]`, 2 to 64 characters, first and last alphanumeric. Checking
-//! them here means a typo costs a message, not a round trip.
-
-/// Where a clone points, and the name it asks for when the host has more than
-/// one repository.
-#[derive(Debug)]
-pub struct CloneTarget {
-    /// The base URL every request is built on, path prefix included.
-    pub base_url: String,
-    /// `<namespace>/<repository>`, when the address named one.
-    pub name: Option<RepositoryName>,
-    /// Host key used by the installer-managed credential file.
-    pub credential_host: Option<String>,
-}
+//! A repository name is one segment validated by
+//! [`RepositoryName`]: lowercase `[a-z0-9._-]`, 1 to 64 characters, first and
+//! last alphanumeric. Checking it here means a typo costs a message, not a
+//! round trip.
 
 use jj_tandem_protocol::names::RepositoryName;
+
+/// Where a clone points, and the repository it asks for when the host serves
+/// more than one.
+#[derive(Debug)]
+pub struct CloneTarget {
+    /// The forge origin every control-plane request is built on.
+    pub forge_url: String,
+    /// The base URL the repository's own API is built on, path prefix included.
+    pub base_url: String,
+    /// The repository name, when the address named one.
+    pub repo: Option<RepositoryName>,
+}
 
 impl CloneTarget {
     pub fn parse(address: &str) -> Result<Self, String> {
         let address = address.trim();
         if address.is_empty() {
-            return Err("no address: clone takes <host>/<namespace>/<repository>".to_string());
+            return Err(
+                "no address: clone takes <host>[/repos]/<repo> or <host>:<port>".to_string(),
+            );
         }
 
         let (scheme, rest) = match address.split_once("://") {
@@ -57,50 +59,50 @@ impl CloneTarget {
             return Err(format!("no host in {address:?}"));
         }
 
-        let name = match path {
+        let repo = match path {
             None => None,
             Some(path) => Some(Self::parse_name(address, path)?),
         };
 
         let scheme = scheme.unwrap_or_else(|| {
-            // A name means a hosted repository, and the service that hosts
-            // repositories is on the public internet. A bare host:port is the
-            // VM host, where the operator terminates TLS or does not. A host
-            // that wants the other answer says so with an explicit scheme;
-            // there is no list of addresses that quietly mean plain HTTP.
-            if name.is_some() {
+            // A repository address names the self-hosted forge, whose
+            // transport is HTTPS. A bare host:port is the classic
+            // one-repository server, where the operator terminates TLS or does
+            // not. A host that wants the other answer says so with an explicit
+            // scheme.
+            if repo.is_some() {
                 "https".to_string()
             } else {
                 "http".to_string()
             }
         });
 
-        let base_url = match &name {
-            Some(name) => format!(
-                "{scheme}://{host}/{}/{}",
-                name.namespace(),
-                name.repository()
-            ),
-            None => format!("{scheme}://{host}"),
+        let forge_url = format!("{scheme}://{host}");
+        let base_url = match &repo {
+            Some(repo) => format!("{forge_url}/repos/{}", repo.as_str()),
+            None => forge_url.clone(),
         };
 
-        let credential_host = name.is_some().then(|| host.to_string());
         Ok(Self {
+            forge_url,
             base_url,
-            name,
-            credential_host,
+            repo,
         })
     }
 
     fn parse_name(address: &str, path: &str) -> Result<RepositoryName, String> {
         let segments: Vec<&str> = path.split('/').collect();
-        if segments.len() != 2 {
-            return Err(format!(
-                "{address:?} is not a repository address: a name is exactly \
-                 <namespace>/<repository>"
-            ));
-        }
-        RepositoryName::parse(segments[0], segments[1])
+        let raw_name = match segments.as_slice() {
+            [name] => *name,
+            ["repos", name] => *name,
+            _ => {
+                return Err(format!(
+                    "{address:?} is not a repository address: expected <host>/<repository> or \
+                     <host>/repos/<repository>"
+                ));
+            }
+        };
+        RepositoryName::parse(raw_name)
             .map_err(|error| format!("invalid repository address {address:?}: {error}"))
     }
 }
@@ -110,42 +112,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hosted_address_is_a_host_and_a_two_segment_name() {
-        let target = CloneTarget::parse("tandem.land/laurynas/my-project").expect("parse");
-        assert_eq!(target.base_url, "https://tandem.land/laurynas/my-project");
-        let name = target.name.as_ref().expect("a name");
-        assert_eq!(name.namespace(), "laurynas");
-        assert_eq!(name.repository(), "my-project");
+    fn a_forge_repository_address_has_a_single_segment_name() {
+        let target = CloneTarget::parse("forge.ts.net/monorepo").expect("parse");
+        assert_eq!(target.forge_url, "https://forge.ts.net");
+        assert_eq!(target.base_url, "https://forge.ts.net/repos/monorepo");
+        let repo = target.repo.as_ref().expect("a repository");
+        assert_eq!(repo.as_str(), "monorepo");
+    }
+
+    #[test]
+    fn an_explicit_repos_prefix_is_accepted() {
+        let target = CloneTarget::parse("https://forge.ts.net/repos/monorepo").expect("parse");
+        assert_eq!(target.forge_url, "https://forge.ts.net");
+        assert_eq!(target.base_url, "https://forge.ts.net/repos/monorepo");
+        assert_eq!(
+            target.repo.as_ref().map(RepositoryName::as_str),
+            Some("monorepo")
+        );
     }
 
     #[test]
     fn a_classic_server_address_keeps_its_meaning() {
         let target = CloneTarget::parse("server:13013").expect("parse");
+        assert_eq!(target.forge_url, "http://server:13013");
         assert_eq!(target.base_url, "http://server:13013");
-        assert!(target.name.is_none());
+        assert!(target.repo.is_none());
     }
 
     #[test]
-    fn only_an_explicit_scheme_makes_a_named_address_plain_http() {
-        let implied = CloneTarget::parse("127.0.0.1:13013/ns/repo").expect("parse");
-        assert_eq!(implied.base_url, "https://127.0.0.1:13013/ns/repo");
-        let explicit = CloneTarget::parse("http://127.0.0.1:13013/ns/repo").expect("parse");
-        assert_eq!(explicit.base_url, "http://127.0.0.1:13013/ns/repo");
+    fn loopback_repo_addresses_use_http_only_when_the_scheme_says_so() {
+        let implied = CloneTarget::parse("127.0.0.1:13013/monorepo").expect("parse");
+        assert_eq!(implied.forge_url, "https://127.0.0.1:13013");
+        assert_eq!(implied.base_url, "https://127.0.0.1:13013/repos/monorepo");
+
+        for address in [
+            "http://127.0.0.1:13013/monorepo",
+            "http://127.0.0.1:13013/repos/monorepo",
+        ] {
+            let explicit = CloneTarget::parse(address).expect("parse");
+            assert_eq!(explicit.forge_url, "http://127.0.0.1:13013");
+            assert_eq!(explicit.base_url, "http://127.0.0.1:13013/repos/monorepo");
+            assert_eq!(
+                explicit.repo.as_ref().map(RepositoryName::as_str),
+                Some("monorepo")
+            );
+        }
     }
 
     #[test]
     fn an_explicit_scheme_is_kept() {
-        let target = CloneTarget::parse("https://example.test/ns/repo").expect("parse");
-        assert_eq!(target.base_url, "https://example.test/ns/repo");
+        let target = CloneTarget::parse("https://example.test/repos/repo").expect("parse");
+        assert_eq!(target.forge_url, "https://example.test");
+        assert_eq!(target.base_url, "https://example.test/repos/repo");
         let plain = CloneTarget::parse("http://example.test:8080").expect("parse");
+        assert_eq!(plain.forge_url, "http://example.test:8080");
         assert_eq!(plain.base_url, "http://example.test:8080");
+        assert!(plain.repo.is_none());
     }
 
     #[test]
-    fn one_segment_is_not_a_repository_name() {
-        let error = CloneTarget::parse("tandem.land/laurynas").expect_err("one segment");
+    fn a_second_path_segment_must_be_prefixed_by_repos() {
+        let error =
+            CloneTarget::parse("tandem.land/laurynas/my-project").expect_err("two segments");
         assert!(
-            error.contains("tandem.land/laurynas") && error.contains("<namespace>/<repository>"),
+            error.contains("tandem.land/laurynas/my-project")
+                && error.contains("/repos/<repository>"),
             "{error}"
         );
     }
@@ -157,16 +188,15 @@ mod tests {
     }
 
     #[test]
-    fn a_name_segment_is_lowercase_and_bounded() {
+    fn a_name_is_lowercase_and_bounded() {
         let too_long = "x".repeat(65);
         for bad in [
-            "tandem.land/Laurynas/my-project".to_string(),
-            "tandem.land/a/my-project".to_string(),
-            "tandem.land/laurynas/-leading".to_string(),
-            "tandem.land/laurynas/trailing-".to_string(),
-            "tandem.land/laurynas/has space".to_string(),
-            "tandem.land/laurynas/exclaim!".to_string(),
-            format!("tandem.land/laurynas/{too_long}"),
+            "tandem.land/Laurynas".to_string(),
+            "tandem.land/-leading".to_string(),
+            "tandem.land/trailing-".to_string(),
+            "tandem.land/has space".to_string(),
+            "tandem.land/exclaim!".to_string(),
+            format!("tandem.land/{too_long}"),
         ] {
             assert!(
                 CloneTarget::parse(&bad).is_err(),
@@ -176,11 +206,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_segment_may_carry_digits_dots_and_hyphens() {
-        let target = CloneTarget::parse("tandem.land/ns-1/my.repo_2").expect("parse");
-        let name = target.name.as_ref().expect("a name");
-        assert_eq!(name.namespace(), "ns-1");
-        assert_eq!(name.repository(), "my.repo_2");
+    fn a_name_may_carry_digits_dots_and_hyphens() {
+        let target = CloneTarget::parse("tandem.land/my.repo_2").expect("parse");
+        let repo = target.repo.as_ref().expect("a repository");
+        assert_eq!(repo.as_str(), "my.repo_2");
     }
 
     #[test]

@@ -90,10 +90,10 @@ pub fn isolate_env(cmd: &mut Command, home: &Path) {
     }
 }
 
-pub fn wait_for_server(addr: &str, child: &mut Child, token: Option<&str>) {
+pub fn wait_for_server(addr: &str, child: &mut Child) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if server_is_answering(addr, token) {
+        if server_is_answering(addr) {
             return;
         }
         // A server that has already exited is never going to answer, and the
@@ -133,18 +133,6 @@ pub fn run_tandem_in_with_env(
         cmd.env(k, v);
     }
     cmd.output().expect("run tandem")
-}
-
-/// The admin token `tandem up` printed.
-///
-/// The daemon generates one when the operator names none, and prints it —
-/// which is the only way a test (or a person) can then run `tandem init`.
-pub fn admin_token_from_up(output: &Output) -> String {
-    let text = stdout_str(output);
-    text.lines()
-        .find_map(|line| line.strip_prefix("admin token: "))
-        .map(|token| token.trim().to_string())
-        .unwrap_or_else(|| panic!("`tandem up` printed no admin token\noutput:\n{text}"))
 }
 
 pub fn assert_ok(output: &Output, context: &str) {
@@ -196,6 +184,8 @@ pub fn spawn_server_with_args(repo: &Path, addr: &str, extra_args: &[&str], home
     spawn_server_with_args_and_env(repo, addr, extra_args, &[], home)
 }
 
+/// Spawn a single-repository server with `--auth none` unless the extra args
+/// say otherwise.
 pub fn spawn_server_with_args_and_env(
     repo: &Path,
     addr: &str,
@@ -204,6 +194,40 @@ pub fn spawn_server_with_args_and_env(
     home: &Path,
 ) -> Child {
     spawn_server_with_args_env_and_log(repo, addr, extra_args, env, home, None)
+}
+
+/// Spawn a multi-repository forge server with `--auth none` unless the extra
+/// args select another mode (such as `--auth tailscale --tailscale-socket …`).
+pub fn spawn_forge_server(
+    repo: &Path,
+    addr: &str,
+    extra_args: &[&str],
+    env: &[(&str, &str)],
+    home: &Path,
+) -> Child {
+    spawn_server_mode(repo, addr, extra_args, env, home, None, true)
+}
+
+pub fn spawn_forge_server_with_log(
+    repo: &Path,
+    addr: &str,
+    extra_args: &[&str],
+    env: &[(&str, &str)],
+    home: &Path,
+    log_path: Option<&Path>,
+) -> Child {
+    spawn_server_mode(repo, addr, extra_args, env, home, log_path, true)
+}
+
+/// Spawn a forge server with stderr available as a line stream.
+pub fn spawn_forge_server_with_lines(
+    repo: &Path,
+    addr: &str,
+    extra_args: &[&str],
+    env: &[(&str, &str)],
+    home: &Path,
+) -> (Child, lines::Lines) {
+    spawn_server_mode_with_lines(repo, addr, extra_args, env, home, true)
 }
 
 /// Spawn a server with stderr available as a line stream.
@@ -218,15 +242,20 @@ pub fn spawn_server_with_args_and_env_with_lines(
     env: &[(&str, &str)],
     home: &Path,
 ) -> (Child, lines::Lines) {
+    spawn_server_mode_with_lines(repo, addr, extra_args, env, home, false)
+}
+
+fn spawn_server_mode_with_lines(
+    repo: &Path,
+    addr: &str,
+    extra_args: &[&str],
+    env: &[(&str, &str)],
+    home: &Path,
+    forge: bool,
+) -> (Child, lines::Lines) {
     let mut cmd = Command::new(tandem_bin());
     cmd.args(["serve", "--listen", addr, "--repo", repo.to_str().unwrap()]);
-    let has_explicit_log_level = extra_args.iter().copied().any(|arg| arg == "--log-level");
-    if !has_explicit_log_level {
-        cmd.args(["--log-level", "warn"]);
-    }
-    for arg in extra_args {
-        cmd.arg(arg);
-    }
+    apply_server_mode_args(&mut cmd, extra_args, forge);
     isolate_env(&mut cmd, home);
     for (k, v) in env {
         cmd.env(k, v);
@@ -249,15 +278,21 @@ pub fn spawn_server_with_args_env_and_log(
     home: &Path,
     log_path: Option<&Path>,
 ) -> Child {
+    spawn_server_mode(repo, addr, extra_args, env, home, log_path, false)
+}
+
+fn spawn_server_mode(
+    repo: &Path,
+    addr: &str,
+    extra_args: &[&str],
+    env: &[(&str, &str)],
+    home: &Path,
+    log_path: Option<&Path>,
+    forge: bool,
+) -> Child {
     let mut cmd = Command::new(tandem_bin());
     cmd.args(["serve", "--listen", addr, "--repo", repo.to_str().unwrap()]);
-    let has_explicit_log_level = extra_args.iter().copied().any(|arg| arg == "--log-level");
-    if !has_explicit_log_level {
-        cmd.args(["--log-level", "warn"]);
-    }
-    for arg in extra_args {
-        cmd.arg(arg);
-    }
+    apply_server_mode_args(&mut cmd, extra_args, forge);
     isolate_env(&mut cmd, home);
     for (k, v) in env {
         cmd.env(k, v);
@@ -273,6 +308,26 @@ pub fn spawn_server_with_args_env_and_log(
         }
     }
     cmd.spawn().expect("spawn tandem serve")
+}
+
+fn apply_server_mode_args(cmd: &mut Command, extra_args: &[&str], forge: bool) {
+    let has_explicit_log_level = extra_args.iter().copied().any(|arg| arg == "--log-level");
+    if !has_explicit_log_level {
+        cmd.args(["--log-level", "warn"]);
+    }
+    let has_single_repo = extra_args.iter().copied().any(|arg| arg == "--single-repo");
+    if !forge && !has_single_repo {
+        cmd.arg("--single-repo");
+    }
+    let has_auth = extra_args.iter().any(|arg| {
+        *arg == "--auth" || arg.starts_with("--auth=")
+    });
+    if !has_auth {
+        cmd.args(["--auth", "none"]);
+    }
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
 }
 
 /// Generate a unique control socket path inside a temp directory.
@@ -305,14 +360,40 @@ pub fn wait_for_socket(path: &Path, timeout: Duration) {
 /// Wait for a tandem server to answer at an address (no child process to
 /// manage). Readiness is the same handshake `wait_for_server` uses, and for
 /// the same reason — see `answers_the_tandem_protocol`.
-pub fn wait_for_addr(addr: &str, timeout: Duration, token: Option<&str>) {
+pub fn wait_for_addr(addr: &str, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        if server_is_answering(addr, token) {
+        if server_is_answering(addr) {
             return;
         }
         if Instant::now() > deadline {
             panic!("address {addr} not connectable within {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Wait until a forge server answers `GET /healthz` with 200, failing early if
+/// the child process exits.
+pub fn wait_for_forge_server(addr: &str, child: &mut Child) {
+    let client = http_client();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = client
+            .get(format!("http://{addr}/healthz"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .is_ok_and(|response| response.status().is_success());
+        if ready {
+            return;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("the forge server for {addr} exited before it answered ({status})");
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("forge server at {addr} failed to start before deadline");
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -370,13 +451,9 @@ pub fn api_url(addr: &str, path: &str) -> String {
 }
 
 /// `GET` one of the server's endpoints and insist it answered.
-///
-/// Every endpoint wants a bearer, so the token is an argument rather than
-/// something a caller can forget.
-pub fn api_get(addr: &str, token: &str, path: &str) -> reqwest::blocking::Response {
+pub fn api_get(addr: &str, path: &str) -> reqwest::blocking::Response {
     let response = http_client()
         .get(api_url(addr, path))
-        .bearer_auth(token)
         .send()
         .unwrap_or_else(|err| panic!("GET {path} on {addr}: {err}"));
     assert!(
