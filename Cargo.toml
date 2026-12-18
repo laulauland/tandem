@@ -11,6 +11,9 @@ repository = "https://github.com/laulauland/tandem"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
+jiff = "1"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 proptest = "1"

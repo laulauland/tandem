@@ -1245,6 +1245,7 @@ impl Repository {
             // Fresh bucket. Seed it from local state so the first publish has
             // something to compare against.
             self.seed_bucket_from_local(&local)?;
+            self.recover_workspace_shards()?;
             self.record_boot_replay(BootReplay {
                 millis: started.elapsed().as_millis() as u64,
                 ..BootReplay::default()
@@ -1285,6 +1286,7 @@ impl Repository {
             }
         }
 
+        self.recover_workspace_shards()?;
         replay.millis = started.elapsed().as_millis() as u64;
         self.record_boot_replay(replay);
         Ok(())

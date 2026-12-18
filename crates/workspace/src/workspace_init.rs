@@ -13,12 +13,13 @@
 use pollster::FutureExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use jj_lib::backend::CommitId;
 use jj_lib::default_backend_factories::default_working_copy_factory;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::workspace::Workspace;
@@ -52,6 +53,12 @@ type OpHeadsInit<'a> = &'a dyn Fn(
     Box<dyn jj_lib::op_heads_store::OpHeadsStore>,
     jj_lib::backend::BackendInitError,
 >;
+
+/// Options that shape how a tandem workspace is put on disk.
+#[derive(Debug, Clone, Default)]
+pub struct CloneOptions {
+    pub sparse_paths: Vec<String>,
+}
 
 /// Whether a clone made the workspace or found it already published.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +222,83 @@ pub fn init_tandem_workspace(
     Ok(path)
 }
 
+/// Validate sparse paths before any local file or network work happens.
+pub(crate) fn parse_sparse_paths(sparse_paths: &[String]) -> Result<Vec<RepoPathBuf>> {
+    let mut parsed = Vec::with_capacity(sparse_paths.len());
+    for raw in sparse_paths {
+        if raw.is_empty() {
+            bail!("invalid sparse path: path must not be empty");
+        }
+        let path = RepoPathBuf::from_relative_path(Path::new(raw))
+            .map_err(|e| anyhow!("invalid sparse path `{raw}`: {e}"))?;
+        parsed.push(path);
+    }
+    Ok(parsed)
+}
+
+fn materialize_workspace_checkout(
+    workspace: &mut Workspace,
+    operation_id: jj_lib::op_store::OperationId,
+    target_commit: &jj_lib::commit::Commit,
+    sparse_repo_paths: &[RepoPathBuf],
+) -> Result<()> {
+    if sparse_repo_paths.is_empty() {
+        workspace
+            .check_out(operation_id, None, target_commit)
+            .block_on()
+            .context("cannot materialize the working copy")?;
+        return Ok(());
+    }
+
+    let mut locked_ws = workspace
+        .start_working_copy_mutation()
+        .block_on()
+        .context("lock working copy for sparse checkout")?;
+    locked_ws
+        .locked_wc()
+        .set_sparse_patterns(sparse_repo_paths.to_vec())
+        .block_on()
+        .context("set sparse patterns before checkout")?;
+    locked_ws
+        .locked_wc()
+        .check_out(target_commit)
+        .block_on()
+        .context("materialize sparse working copy")?;
+    locked_ws
+        .finish(operation_id)
+        .block_on()
+        .context("finish sparse working copy checkout")?;
+    Ok(())
+}
+
+fn prefetch_for_checkout(server_addr: &str, commit: &CommitId, sparse_paths: &[String]) {
+    if sparse_paths.is_empty() {
+        return;
+    }
+    if let Ok(client) = TandemClient::connect(server_addr) {
+        let _ = client.prefetch_tree(&commit.hex(), sparse_paths, &[]);
+    }
+}
+
+/// Put the workspace named `workspace_name` on disk at `workspace_path` and
+/// materialize its files with the default options.
+///
+/// See [`clone_tandem_workspace_with_options`].
+pub fn clone_tandem_workspace(
+    settings: &UserSettings,
+    server_addr: &str,
+    workspace_name: &str,
+    workspace_path: &Path,
+) -> Result<(PathBuf, WorkspaceOrigin)> {
+    clone_tandem_workspace_with_options(
+        settings,
+        server_addr,
+        workspace_name,
+        workspace_path,
+        CloneOptions::default(),
+    )
+}
+
 /// Put the workspace named `workspace_name` on disk at `workspace_path` and
 /// materialize its files.
 ///
@@ -225,13 +309,19 @@ pub fn init_tandem_workspace(
 /// already is — not at the root commit, or every agent would begin on its own
 /// island and the first publish would look like a fork.
 ///
+/// When `options.sparse_paths` is not empty, only those paths are materialized
+/// in the working copy. Sparse paths are validated before anything is written.
+///
 /// Returns the canonical path of the workspace and which of the two happened.
-pub fn clone_tandem_workspace(
+pub fn clone_tandem_workspace_with_options(
     settings: &UserSettings,
     server_addr: &str,
     workspace_name: &str,
     workspace_path: &Path,
+    options: CloneOptions,
 ) -> Result<(PathBuf, WorkspaceOrigin)> {
+    let sparse_repo_paths = parse_sparse_paths(&options.sparse_paths)?;
+
     std::fs::create_dir_all(workspace_path).context("cannot create workspace directory")?;
     let workspace_path = workspace_path
         .canonicalize()
@@ -344,10 +434,13 @@ pub fn clone_tandem_workspace(
             .block_on()
             .context("workspace attach failed: cannot publish the attach operation")?;
 
-        workspace
-            .check_out(updated_repo.op_id().clone(), None, &existing_commit)
-            .block_on()
-            .context("workspace attach failed: cannot materialize the working copy")?;
+        prefetch_for_checkout(server_addr, existing_commit.id(), &options.sparse_paths);
+        materialize_workspace_checkout(
+            &mut workspace,
+            updated_repo.op_id().clone(),
+            &existing_commit,
+            &sparse_repo_paths,
+        )?;
 
         return Ok((workspace_path, WorkspaceOrigin::Attached));
     }
@@ -424,10 +517,13 @@ pub fn clone_tandem_workspace(
         .block_on()
         .context("workspace init failed: cannot publish initial operation")?;
 
-    workspace
-        .check_out(updated_repo.op_id().clone(), None, &new_wc_commit)
-        .block_on()
-        .context("workspace init failed: cannot update working copy checkout")?;
+    prefetch_for_checkout(server_addr, new_wc_commit.id(), &options.sparse_paths);
+    materialize_workspace_checkout(
+        &mut workspace,
+        updated_repo.op_id().clone(),
+        &new_wc_commit,
+        &sparse_repo_paths,
+    )?;
 
     Ok((workspace_path, WorkspaceOrigin::Created))
 }
@@ -449,4 +545,54 @@ pub fn user_settings_from_environment() -> Result<UserSettings> {
         .map_err(|e| anyhow::anyhow!("cannot resolve jj config: {e}"))?;
     UserSettings::from_config_and_home_dir(resolved, config_env.home_dir().map(ToOwned::to_owned))
         .map_err(|e| anyhow::anyhow!("cannot create settings: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_settings() -> UserSettings {
+        UserSettings::from_config_and_home_dir(jj_lib::config::StackedConfig::with_defaults(), None)
+            .expect("default settings")
+    }
+
+    #[test]
+    fn sparse_path_validation_accepts_relative_paths_and_rejects_invalid_ones() {
+        let parsed =
+            parse_sparse_paths(&["src".to_string(), "src/lib".to_string(), ".".to_string()])
+                .expect("valid sparse paths");
+        assert_eq!(parsed.len(), 3);
+        for bad in ["", "..", "../escape", "/abs/path"] {
+            let error = parse_sparse_paths(&[bad.to_string()]).expect_err(bad);
+            let message = format!("{error:#}");
+            assert!(message.contains("invalid sparse path"), "{message}");
+        }
+    }
+
+    #[test]
+    fn invalid_clone_options_write_nothing_to_disk() {
+        let settings = test_settings();
+        let tmp = tempfile::tempdir().expect("temp dir");
+        for bad in ["", "..", "/abs/path"] {
+            let workspace_path = tmp.path().join("workspace");
+            let error = clone_tandem_workspace_with_options(
+                &settings,
+                "127.0.0.1:1",
+                "agent",
+                &workspace_path,
+                CloneOptions {
+                    sparse_paths: vec![bad.to_string()],
+                },
+            )
+            .expect_err("invalid sparse path");
+            assert!(
+                format!("{error:#}").contains("invalid sparse path"),
+                "{error:#}"
+            );
+            assert!(
+                !workspace_path.exists(),
+                "no workspace directory may be created for sparse path {bad:?}"
+            );
+        }
+    }
 }

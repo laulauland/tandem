@@ -8,13 +8,14 @@
 
 use jj_tandem_client::{
     forge_create_repo, forge_delete_repo, forge_import_local_git, forge_list_repos, forge_whoami,
+    LandRequest, TandemClient,
 };
 use jj_tandem_protocol::forge::ForgeRole;
 use jj_tandem_server::{self as server, control, resolve_control_socket};
 use jj_tandem_workspace::{
-    clone_tandem_workspace, init_tandem_workspace, is_running, read_status, resolve_debounce,
-    run_daemon, run_watch as watch_heads, user_settings_from_environment, DaemonOptions,
-    WorkspaceOrigin,
+    checkout_ephemeral, clone_tandem_workspace_with_options, init_tandem_workspace, is_running,
+    read_status, resolve_debounce, run_daemon, run_watch as watch_heads,
+    user_settings_from_environment, CloneOptions, DaemonOptions, WorkspaceOrigin,
 };
 
 use std::path::Path;
@@ -82,6 +83,19 @@ SETUP:
     # Clone a repository into a workspace (add --create to create it on demand)
     td clone forge.ts.net/monorepo ./work --workspace agent-a
 
+    # Clone sparsely: materialize only the paths this workspace needs
+    td clone forge.ts.net/monorepo ./api --workspace agent-api --sparse services/api
+
+    # Ephemeral read-only checkout for CI (no .jj, no workspace writes)
+    td checkout forge.ts.net/monorepo ./ci --rev main --sparse services/api
+
+    # Search the whole revision on the server, even outside the sparse checkout
+    td search 'needle' --rev main --path services/api
+
+    # List workspaces and land a workspace change onto main
+    td workspaces --server forge.ts.net
+    td land workspace:agent-api --into main --server forge.ts.net/monorepo
+
     # Let file changes publish themselves
     cd work
     td daemon &
@@ -110,13 +124,16 @@ const CLONE_AFTER_HELP: &str = "\
 EXAMPLES:
     td clone forge.ts.net/monorepo ./work --workspace agent-a
     td clone forge.ts.net/monorepo ./work --workspace agent-a --create
+    td clone forge.ts.net/monorepo ./api --workspace agent-api --sparse services/api
     td clone 127.0.0.1:13013 ./work --workspace agent-a
 
 A repository address names the forge repository to clone; `--create` creates
 it first when it does not exist. A clone of a workspace name the server already
 knows attaches to it: the files that come back are the last snapshot that name
 published, wherever the machine that published them has gone. It also fills the
-local cache, which is what makes it the thing to run when baking an image.";
+local cache, which is what makes it the thing to run when baking an image.
+`--sparse <path>` (repeatable) materializes only the named paths; `td search`
+still queries the whole revision on the server.";
 
 const DAEMON_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -243,6 +260,83 @@ enum Commands {
         /// Create the named repository when the server does not have it yet
         #[arg(long)]
         create: bool,
+        /// Only materialize this repository path (repeatable)
+        #[arg(long = "sparse")]
+        sparse: Vec<String>,
+    },
+
+    /// Materialize a revision without creating a jj workspace
+    Checkout {
+        /// Server address (host:port) or repository address (<host>/<repo>)
+        #[arg(env = "TANDEM_SERVER")]
+        server: String,
+        /// Directory to write the checkout into
+        #[arg(default_value = ".")]
+        dir: String,
+        /// Revision to check out
+        #[arg(long, default_value = "main")]
+        rev: String,
+        /// Only materialize this repository path (repeatable)
+        #[arg(long = "sparse")]
+        sparse: Vec<String>,
+        /// Materialize conflicted paths instead of refusing
+        #[arg(long)]
+        allow_conflicts: bool,
+    },
+
+    /// Search a revision on the server
+    Search {
+        /// Text or regular expression to find
+        query: String,
+        /// Server address (host:port) or repository address (<host>/<repo>)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: Option<String>,
+        /// Revision to search
+        #[arg(long, default_value = "main")]
+        rev: String,
+        /// Restrict search to this repository path
+        #[arg(long)]
+        path: Option<String>,
+        /// Treat the query as a regular expression
+        #[arg(long)]
+        regex: bool,
+        /// Maximum number of matches
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List workspaces on the server
+    Workspaces {
+        /// Server address (host:port) or repository address (<host>/<repo>)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Land a workspace or revision onto a bookmark
+    Land {
+        /// Source workspace (workspace:<name>) or revision
+        source: String,
+        /// Server address (host:port) or repository address (<host>/<repo>)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: Option<String>,
+        /// Target bookmark to land onto
+        #[arg(long, default_value = "main")]
+        into: String,
+        /// Allow landing conflicted merges
+        #[arg(long)]
+        allow_conflicts: bool,
+        /// Override the landed commit description
+        #[arg(long)]
+        message: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show the authenticated identity and forge grants
@@ -415,8 +509,9 @@ pub fn main() -> ExitCode {
     match args.get(1).map(|s| s.as_str()) {
         None
         | Some(
-            "serve" | "init" | "clone" | "whoami" | "repo" | "daemon" | "watch" | "up" | "down"
-            | "server" | "--help" | "-h" | "--version" | "-V",
+            "serve" | "init" | "clone" | "checkout" | "search" | "workspaces" | "land" | "whoami"
+            | "repo" | "daemon" | "watch" | "up" | "down" | "server" | "--help" | "-h"
+            | "--version" | "-V",
         ) => {}
         _ => return run_jj(),
     }
@@ -468,10 +563,51 @@ pub fn main() -> ExitCode {
             dir,
             workspace,
             create,
+            sparse,
         }) => {
             let workspace_name = resolve_init_workspace_name(workspace.as_deref());
-            run_clone(&server, create, &workspace_name, &dir)
+            run_clone(&server, create, &workspace_name, &dir, &sparse)
         }
+        Some(Commands::Checkout {
+            server,
+            dir,
+            rev,
+            sparse,
+            allow_conflicts,
+        }) => run_checkout(&server, &dir, &rev, &sparse, allow_conflicts),
+        Some(Commands::Search {
+            query,
+            server,
+            rev,
+            path,
+            regex,
+            limit,
+            json,
+        }) => run_search(
+            &query,
+            server.as_deref(),
+            &rev,
+            path.as_deref(),
+            regex,
+            limit,
+            json,
+        ),
+        Some(Commands::Workspaces { server, json }) => run_workspaces(server.as_deref(), json),
+        Some(Commands::Land {
+            source,
+            server,
+            into,
+            allow_conflicts,
+            message,
+            json,
+        }) => run_land(
+            &source,
+            server.as_deref(),
+            &into,
+            allow_conflicts,
+            message.as_deref(),
+            json,
+        ),
         Some(Commands::Whoami { server, json }) => run_whoami(&server, json),
         Some(Commands::Repo { command }) => match command {
             RepoCommands::List { server, json } => run_repo_list(&server, json),
@@ -909,6 +1045,41 @@ fn run_tandem_init(
     }
 }
 
+// ─── Repository target resolution ─────────────────────────────────────────────
+
+/// Resolve the repository API base URL from an explicit `--server`/positional
+/// address, or from the tandem workspace containing the current directory.
+fn resolve_repo_base_url(explicit_server: Option<&str>) -> Result<String, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("cannot resolve current directory: {error}"))?;
+    resolve_repo_base_url_from(explicit_server, &cwd)
+}
+
+fn resolve_repo_base_url_from(
+    explicit_server: Option<&str>,
+    start_dir: &Path,
+) -> Result<String, String> {
+    if let Some(server) = explicit_server {
+        return CloneTarget::parse(server).map(|target| target.base_url);
+    }
+
+    let mut dir = Some(start_dir);
+    while let Some(current) = dir {
+        let store_dir = current.join(".jj").join("repo").join("store");
+        if store_dir.is_dir() {
+            if let Ok(address) = jj_tandem_client::repo_link::read_server_address(&store_dir) {
+                return CloneTarget::parse(&address).map(|target| target.base_url);
+            }
+        }
+        dir = current.parent();
+    }
+
+    Err(format!(
+        "no tandem server address found from {}: pass --server <addr> or set TANDEM_SERVER",
+        start_dir.display()
+    ))
+}
+
 // ─── Clone ────────────────────────────────────────────────────────────────────
 
 fn run_clone(
@@ -916,6 +1087,7 @@ fn run_clone(
     create: bool,
     workspace_name: &str,
     workspace_path_str: &str,
+    sparse: &[String],
 ) -> ExitCode {
     let target = match CloneTarget::parse(server_addr) {
         Ok(target) => target,
@@ -983,11 +1155,14 @@ fn run_clone(
         }
     };
 
-    match clone_tandem_workspace(
+    match clone_tandem_workspace_with_options(
         &settings,
         &target.base_url,
         workspace_name,
         Path::new(workspace_path_str),
+        CloneOptions {
+            sparse_paths: sparse.to_vec(),
+        },
     ) {
         Ok((workspace_path, origin)) => {
             eprintln!(
@@ -1005,6 +1180,193 @@ fn run_clone(
         }
         Err(e) => {
             eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ─── Ephemeral checkout / server queries ─────────────────────────────────────
+
+fn run_checkout(
+    server: &str,
+    dir: &str,
+    rev: &str,
+    sparse: &[String],
+    allow_conflicts: bool,
+) -> ExitCode {
+    let base_url = match resolve_repo_base_url(Some(server)) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match checkout_ephemeral(
+        &base_url,
+        Path::new(dir),
+        rev,
+        sparse,
+        allow_conflicts,
+    ) {
+        Ok(summary) => {
+            println!(
+                "Checked out {} into {} ({} files, {} symlinks, {} objects fetched)",
+                summary.commit_id,
+                dir,
+                summary.files_written,
+                summary.symlinks_written,
+                summary.objects_fetched
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_search(
+    query: &str,
+    server: Option<&str>,
+    rev: &str,
+    path: Option<&str>,
+    regex: bool,
+    limit: usize,
+    json: bool,
+) -> ExitCode {
+    let base_url = match resolve_repo_base_url(server) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_search(rev, query, path, regex, limit) {
+        Ok(response) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response).unwrap());
+            } else {
+                for item in &response.matches {
+                    println!("{}:{}:{}", item.path, item.line_number, item.line);
+                }
+                if response.truncated {
+                    eprintln!(
+                        "note: results truncated at {limit} matches; increase --limit for more"
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..id.len().min(12)).unwrap_or(id)
+}
+
+fn run_workspaces(server: Option<&str>, json: bool) -> ExitCode {
+    let base_url = match resolve_repo_base_url(server) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_workspaces() {
+        Ok(listed) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&listed).unwrap());
+            } else if listed.workspaces.is_empty() {
+                println!("no workspaces");
+            } else {
+                for workspace in &listed.workspaces {
+                    println!(
+                        "{}\t{}\t{}\tsharded={}\tconflict={}\tsparse={}",
+                        workspace.name,
+                        short_id(&workspace.commit_id),
+                        short_id(&workspace.change_id),
+                        workspace.sharded,
+                        workspace.has_conflict,
+                        workspace.sparse_paths.len()
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_land(
+    source: &str,
+    server: Option<&str>,
+    into: &str,
+    allow_conflicts: bool,
+    message: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let base_url = match resolve_repo_base_url(server) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let request = LandRequest {
+        source: source.to_string(),
+        target_bookmark: Some(into.to_string()),
+        allow_conflicts: Some(allow_conflicts),
+        message: message.map(str::to_string),
+    };
+    match client.forge_land(&request) {
+        Ok(response) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response).unwrap());
+            } else {
+                println!(
+                    "landed {} onto {}",
+                    response.landed_commit_id, response.target_bookmark
+                );
+                if response.has_conflict {
+                    eprintln!(
+                        "warning: landed with conflicts: {}",
+                        response.conflicted_paths.join(", ")
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -1150,4 +1512,175 @@ fn run_jj() -> ExitCode {
         .add_store_factories(jj_tandem_client::tandem_factories())
         .run()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_sparse_clone_and_step_two_commands() {
+        let cli = Cli::try_parse_from([
+            "td",
+            "clone",
+            "http://127.0.0.1:13013/repos/monorepo",
+            "work",
+            "--workspace",
+            "agent-a",
+            "--sparse",
+            "services/api",
+            "--sparse",
+            "docs",
+        ])
+        .expect("parse clone");
+        match cli.command {
+            Some(Commands::Clone {
+                server,
+                dir,
+                workspace,
+                create,
+                sparse,
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013/repos/monorepo");
+                assert_eq!(dir, "work");
+                assert_eq!(workspace.as_deref(), Some("agent-a"));
+                assert!(!create);
+                assert_eq!(sparse, vec!["services/api".to_string(), "docs".to_string()]);
+            }
+            _ => panic!("expected clone"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "td",
+            "checkout",
+            "http://127.0.0.1:13013/repos/monorepo",
+            "ci-out",
+            "--rev",
+            "main",
+            "--sparse",
+            "services/api",
+            "--allow-conflicts",
+        ])
+        .expect("parse checkout");
+        match cli.command {
+            Some(Commands::Checkout {
+                server,
+                dir,
+                rev,
+                sparse,
+                allow_conflicts,
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013/repos/monorepo");
+                assert_eq!(dir, "ci-out");
+                assert_eq!(rev, "main");
+                assert_eq!(sparse, vec!["services/api".to_string()]);
+                assert!(allow_conflicts);
+            }
+            _ => panic!("expected checkout"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "td", "search", "needle", "--server", "http://127.0.0.1:13013", "--rev", "dev",
+            "--path", "services/api", "--regex", "--limit", "5", "--json",
+        ])
+        .expect("parse search");
+        match cli.command {
+            Some(Commands::Search {
+                query,
+                server,
+                rev,
+                path,
+                regex,
+                limit,
+                json,
+            }) => {
+                assert_eq!(query, "needle");
+                assert_eq!(server.as_deref(), Some("http://127.0.0.1:13013"));
+                assert_eq!(rev, "dev");
+                assert_eq!(path.as_deref(), Some("services/api"));
+                assert!(regex);
+                assert_eq!(limit, 5);
+                assert!(json);
+            }
+            _ => panic!("expected search"),
+        }
+
+        let cli = Cli::try_parse_from(["td", "workspaces", "--json"]).expect("parse workspaces");
+        match cli.command {
+            Some(Commands::Workspaces { server, json }) => {
+                assert!(server.is_none());
+                assert!(json);
+            }
+            _ => panic!("expected workspaces"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "td", "land", "workspace:agent-1", "--server", "http://127.0.0.1:13013/repos/monorepo",
+            "--into", "release", "--allow-conflicts", "--message", "land it", "--json",
+        ])
+        .expect("parse land");
+        match cli.command {
+            Some(Commands::Land {
+                source,
+                server,
+                into,
+                allow_conflicts,
+                message,
+                json,
+            }) => {
+                assert_eq!(source, "workspace:agent-1");
+                assert_eq!(
+                    server.as_deref(),
+                    Some("http://127.0.0.1:13013/repos/monorepo")
+                );
+                assert_eq!(into, "release");
+                assert!(allow_conflicts);
+                assert_eq!(message.as_deref(), Some("land it"));
+                assert!(json);
+            }
+            _ => panic!("expected land"),
+        }
+    }
+
+    #[test]
+    fn resolve_repo_base_url_parses_addresses_and_reports_missing_server() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        assert_eq!(
+            resolve_repo_base_url_from(
+                Some("http://127.0.0.1:13013/repos/monorepo"),
+                tmp.path()
+            )
+            .expect("explicit URL"),
+            "http://127.0.0.1:13013/repos/monorepo"
+        );
+        assert_eq!(
+            resolve_repo_base_url_from(Some("127.0.0.1:13013"), tmp.path()).expect("host:port"),
+            "http://127.0.0.1:13013"
+        );
+        assert_eq!(
+            resolve_repo_base_url_from(Some("forge.ts.net/monorepo"), tmp.path())
+                .expect("forge repository address"),
+            "https://forge.ts.net/repos/monorepo"
+        );
+
+        let error = resolve_repo_base_url_from(None, tmp.path()).expect_err("no server");
+        assert!(
+            error.contains("--server") && error.contains("TANDEM_SERVER"),
+            "missing-server error should name --server and TANDEM_SERVER: {error}"
+        );
+
+        let store = tmp.path().join(".jj/repo/store");
+        std::fs::create_dir_all(&store).expect("create store dir");
+        std::fs::write(
+            store.join("server_address"),
+            "http://127.0.0.1:4242/repos/monorepo",
+        )
+        .expect("write server address");
+        let nested = tmp.path().join("a/b");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        assert_eq!(
+            resolve_repo_base_url_from(None, &nested).expect("linked server"),
+            "http://127.0.0.1:4242/repos/monorepo"
+        );
+    }
 }

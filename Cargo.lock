@@ -2970,6 +2970,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "blake2 0.10.6",
  "futures",
  "gix-hash",
@@ -3014,9 +3015,11 @@ name = "jj-tandem-repository"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64",
  "dunce",
  "futures",
  "gix-hash",
+ "jiff 1.1.1",
  "jj-lib",
  "jj-tandem-jj",
  "jj-tandem-protocol",
@@ -3024,6 +3027,7 @@ dependencies = [
  "jj-tandem-wal",
  "pollster 0.4.0",
  "prost",
+ "regex",
  "serde",
  "serde_json",
  "tokio",
@@ -3080,6 +3084,7 @@ dependencies = [
  "async-trait",
  "blake2 0.10.6",
  "dunce",
+ "futures",
  "hyper-util",
  "libc",
  "object_store",

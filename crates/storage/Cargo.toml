@@ -8,7 +8,7 @@ description = "Object storage contract and filesystem/S3 backends for Tandem"
 
 [features]
 default = []
-s3 = ["dep:object_store", "dep:tokio", "dep:async-trait", "dep:hyper-util"]
+s3 = ["dep:object_store", "dep:tokio", "dep:async-trait", "dep:hyper-util", "dep:futures"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -16,6 +16,7 @@ hyper-util = { workspace = true, optional = true }
 anyhow.workspace = true
 blake2.workspace = true
 dunce.workspace = true
+futures = { workspace = true, optional = true }
 libc.workspace = true
 object_store = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

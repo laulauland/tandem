@@ -26,6 +26,20 @@ fn batch_outcome() -> impl Strategy<Value = BatchOutcome> {
     ]
 }
 
+fn fetch_key() -> impl Strategy<Value = FetchObjectKey> {
+    (any::<u16>(), proptest::collection::vec(any::<u8>(), 0..64))
+        .prop_map(|(kind, id)| FetchObjectKey { kind, id })
+}
+
+fn fetch_item() -> impl Strategy<Value = FetchObjectItem> {
+    (
+        any::<u16>(),
+        proptest::collection::vec(any::<u8>(), 0..64),
+        proptest::option::of(proptest::collection::vec(any::<u8>(), 0..256)),
+    )
+        .prop_map(|(kind, id, data)| FetchObjectItem { kind, id, data })
+}
+
 proptest! {
     #[test]
     fn prepared_publish_roundtrips_and_hostile_frames_do_not_panic(
@@ -68,6 +82,61 @@ proptest! {
     fn batch_request_round_trips(items in proptest::collection::vec(batch_item(), 0..24)) {
         let encoded = encode_batch_request(&items);
         prop_assert_eq!(decode_batch_request(&encoded).unwrap(), items);
+    }
+
+    #[test]
+    fn fetch_request_round_trips(keys in proptest::collection::vec(fetch_key(), 0..24)) {
+        let encoded = encode_fetch_request(&keys);
+        prop_assert_eq!(decode_fetch_request(&encoded).unwrap(), keys);
+    }
+
+    #[test]
+    fn fetch_response_round_trips(items in proptest::collection::vec(fetch_item(), 0..24)) {
+        let encoded = encode_fetch_response(&items);
+        prop_assert_eq!(decode_fetch_response(&encoded).unwrap(), items);
+    }
+
+    #[test]
+    fn fetch_decoders_survive_arbitrary_bytes(
+        bytes in proptest::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let _ = decode_fetch_request(&bytes);
+        let _ = decode_fetch_response(&bytes);
+    }
+
+    #[test]
+    fn fetch_decoders_survive_plausible_frames(
+        tail in proptest::collection::vec(any::<u8>(), 0..512),
+    ) {
+        let mut request = FETCH_REQUEST_MAGIC.to_vec();
+        request.extend_from_slice(&tail);
+        let _ = decode_fetch_request(&request);
+
+        let mut response = FETCH_RESPONSE_MAGIC.to_vec();
+        response.extend_from_slice(&tail);
+        let _ = decode_fetch_response(&response);
+    }
+
+    #[test]
+    fn a_truncated_fetch_request_is_rejected(
+        keys in proptest::collection::vec(fetch_key(), 1..8),
+        cut in 0.0f64..1.0,
+    ) {
+        let encoded = encode_fetch_request(&keys);
+        let keep = (encoded.len() as f64 * cut) as usize;
+        prop_assume!(keep < encoded.len());
+        prop_assert!(decode_fetch_request(&encoded[..keep]).is_err());
+    }
+
+    #[test]
+    fn a_truncated_fetch_response_is_rejected(
+        items in proptest::collection::vec(fetch_item(), 1..8),
+        cut in 0.0f64..1.0,
+    ) {
+        let encoded = encode_fetch_response(&items);
+        let keep = (encoded.len() as f64 * cut) as usize;
+        prop_assume!(keep < encoded.len());
+        prop_assert!(decode_fetch_response(&encoded[..keep]).is_err());
     }
 
     #[test]
@@ -243,6 +312,87 @@ fn capability_names_round_trip() {
         );
     }
     assert_eq!(RepoCapability::from_name("watchheads"), None);
+}
+
+#[test]
+fn fetch_frames_roundtrip_and_reject_truncation_and_unknown_status() {
+    let keys = vec![
+        FetchObjectKey {
+            kind: KIND_COMMIT,
+            id: vec![1; 20],
+        },
+        FetchObjectKey {
+            kind: KIND_FILE,
+            id: vec![2; 20],
+        },
+    ];
+    let bytes = encode_fetch_request(&keys);
+    assert_eq!(&bytes[..4], FETCH_REQUEST_MAGIC);
+    assert_eq!(decode_fetch_request(&bytes).unwrap(), keys);
+    for cut in 0..bytes.len() {
+        assert!(decode_fetch_request(&bytes[..cut]).is_err());
+    }
+    assert!(decode_fetch_request(&[255; 4]).is_err());
+
+    let items = vec![
+        FetchObjectItem {
+            kind: KIND_TREE,
+            id: vec![3; 20],
+            data: Some(b"tree".to_vec()),
+        },
+        FetchObjectItem {
+            kind: KIND_FILE,
+            id: vec![4; 20],
+            data: None,
+        },
+    ];
+    let bytes = encode_fetch_response(&items);
+    assert_eq!(&bytes[..4], FETCH_RESPONSE_MAGIC);
+    assert_eq!(decode_fetch_response(&bytes).unwrap(), items);
+    for cut in 0..bytes.len() {
+        assert!(decode_fetch_response(&bytes[..cut]).is_err());
+    }
+
+    let mut bad_status = FETCH_RESPONSE_MAGIC.to_vec();
+    bad_status.extend_from_slice(&1u32.to_le_bytes());
+    bad_status.push(2);
+    bad_status.extend_from_slice(&[0u8; 11]);
+    let error = decode_fetch_response(&bad_status).expect_err("must reject status");
+    assert!(
+        error.to_string().contains("unknown fetch record status"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn fetch_decoders_reject_lying_counts_and_blob_lengths() {
+    let mut request = FETCH_REQUEST_MAGIC.to_vec();
+    request.extend_from_slice(&u32::MAX.to_le_bytes());
+    request.extend_from_slice(&[0u8; 4]);
+    let error = decode_fetch_request(&request).expect_err("must reject");
+    assert!(
+        error.to_string().contains("too many"),
+        "unexpected error: {error}"
+    );
+
+    let mut request = FETCH_REQUEST_MAGIC.to_vec();
+    request.extend_from_slice(&1u32.to_le_bytes());
+    request.extend_from_slice(&0u16.to_le_bytes());
+    request.extend_from_slice(&u32::MAX.to_le_bytes());
+    let error = decode_fetch_request(&request).expect_err("must reject");
+    assert!(
+        error.to_string().contains("truncated"),
+        "unexpected error: {error}"
+    );
+
+    let mut response = FETCH_RESPONSE_MAGIC.to_vec();
+    response.extend_from_slice(&1000u32.to_le_bytes());
+    response.extend_from_slice(&[0u8; 8]);
+    let error = decode_fetch_response(&response).expect_err("must reject");
+    assert!(
+        error.to_string().contains("holds only"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]

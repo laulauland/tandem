@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -35,6 +35,12 @@ use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument as _;
 
 use super::Server;
+use jj_tandem_protocol::forge::{
+    DescribeRequest, ForgeEvent, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
+    ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
+    SearchResponse, SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
+    TreeListResponse, WorkspaceSummary,
+};
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
     http::{etag_for_version, version_from_etag},
@@ -79,7 +85,27 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/heads", get(get_heads).post(update_heads))
         .route("/api/publish", post(publish_prepared))
         .route("/api/events", get(events))
+        .route("/api/objects:fetch", post(fetch_objects_batch))
+        .route("/api/trees:prefetch", post(prefetch_tree))
+        .route("/api/log", get(get_log))
+        .route("/api/diff", get(get_diff))
+        .route("/api/tree", get(get_tree))
+        .route("/api/files/{*path}", get(get_file))
+        .route("/api/search", get(get_search))
+        .route("/api/workspaces", get(list_workspaces))
+        .route("/api/workspaces/{id}", get(get_workspace))
+        .route("/api/workspaces/{id}/snapshot", post(snapshot_workspace))
+        .route("/api/workspaces/{id}/new", post(new_workspace_commit))
+        .route("/api/workspaces/{id}/describe", post(describe_workspace))
+        .route("/api/workspaces/{id}/squash", post(squash_workspace))
+        .route("/api/workspaces/{id}/rebase", post(rebase_workspace))
         .route("/api/workspaces/{id}/writer", post(claim_writer_role))
+        .route("/api/bookmarks", get(list_bookmarks))
+        .route(
+            "/api/bookmarks/{*name}",
+            post(set_bookmark).delete(delete_bookmark),
+        )
+        .route("/api/land", post(land_change))
         // Every route above, the handshake included. A server that answered
         // one question to an unauthenticated caller would be telling a
         // stranger which repo it is holding.
@@ -139,8 +165,14 @@ async fn require_authority(
         context.authority
     };
 
+    let readonly_post_allowed = request.method() == axum::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/objects:fetch" | "/api/trees:prefetch"
+        );
     if request.method() != axum::http::Method::GET
         && request.method() != axum::http::Method::HEAD
+        && !readonly_post_allowed
         && authority.is_readonly()
     {
         return Err(ApiError::new(
@@ -150,8 +182,15 @@ async fn require_authority(
     }
 
     request.extensions_mut().insert(authority);
-    let is_publish = request.method() == axum::http::Method::POST
-        && matches!(request.uri().path(), "/api/heads" | "/api/publish");
+    let is_publish = (request.method() == axum::http::Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/heads" | "/api/publish" | "/api/land"
+        ))
+        || (matches!(
+            request.method(),
+            &axum::http::Method::POST | &axum::http::Method::DELETE
+        ) && request.uri().path().starts_with("/api/bookmarks/"));
     if is_publish {
         let permit = server
             .acquire_publish()
@@ -237,6 +276,7 @@ fn authority_of(extensions: &axum::http::Extensions) -> ApiResult<&crate::auth::
 struct ApiError {
     status: StatusCode,
     message: String,
+    conflicted_paths: Option<Vec<String>>,
 }
 
 impl ApiError {
@@ -244,11 +284,50 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            conflicted_paths: None,
         }
     }
 
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn from_forge(error: anyhow::Error) -> Self {
+        if let Some(conflict) = error.downcast_ref::<jj_tandem_repository::LandConflict>() {
+            return Self {
+                status: StatusCode::CONFLICT,
+                message: format!("{error:#}"),
+                conflicted_paths: Some(conflict.conflicted_paths.clone()),
+            };
+        }
+        if error
+            .downcast_ref::<jj_tandem_repository::ShardConflict>()
+            .is_some()
+        {
+            return Self::new(StatusCode::CONFLICT, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<jj_tandem_repository::ScopeDenied>()
+            .is_some()
+        {
+            return Self::new(StatusCode::FORBIDDEN, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+            .is_some()
+            || error
+                .downcast_ref::<jj_tandem_repository::MalformedId>()
+                .is_some()
+        {
+            return Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<jj_tandem_repository::NotFound>()
+            .is_some()
+        {
+            return Self::new(StatusCode::NOT_FOUND, format!("{error:#}"));
+        }
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
     }
 
     /// A read failure is only a 404 when the object really is absent.
@@ -291,6 +370,16 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(conflicted_paths) = self.conflicted_paths {
+            return (
+                self.status,
+                Json(LandConflictBody {
+                    error: self.message,
+                    conflicted_paths,
+                }),
+            )
+                .into_response();
+        }
         (
             self.status,
             Json(wire::ErrorBody {
@@ -855,6 +944,375 @@ async fn claim_writer_role(
     }
 }
 
+// ─── Handlers: forge objects, queries, and intents ───────────────────────────
+
+fn publish_authority_of(
+    extensions: &axum::http::Extensions,
+) -> ApiResult<super::PublishAuthority> {
+    authority_of(extensions)?
+        .to_publish_authority()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "read-only authority cannot publish",
+            )
+        })
+}
+
+fn publish_authority_for_workspace(
+    extensions: &axum::http::Extensions,
+    workspace_id: &str,
+) -> ApiResult<super::PublishAuthority> {
+    let authority = authority_of(extensions)?;
+    if !authority.may_act_for(workspace_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("this identity does not speak for workspace {workspace_id}"),
+        ));
+    }
+    authority.to_publish_authority().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "read-only authority cannot publish",
+        )
+    })
+}
+
+async fn fetch_objects_batch(
+    State(server): State<Arc<Server>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let keys = wire::decode_fetch_request(&body)
+        .map_err(|error| ApiError::bad_request(format!("bad fetch frame: {error}")))?;
+    drop(body);
+    let items = blocking(&server, move |server| server.fetch_objects_sync(&keys))
+        .await
+        .map_err(ApiError::from_forge)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(wire::CONTENT_TYPE_FETCH),
+    );
+    Ok((headers, wire::encode_fetch_response(&items)).into_response())
+}
+
+async fn prefetch_tree(
+    State(server): State<Arc<Server>>,
+    Json(request): Json<PrefetchTreeRequest>,
+) -> ApiResult<Response> {
+    let (commit_id, tree_id, items) = blocking(&server, move |server| {
+        server.prefetch_tree_sync(&request)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(wire::CONTENT_TYPE_FETCH),
+    );
+    if let Ok(value) = HeaderValue::from_str(&commit_id) {
+        headers.insert(wire::HEADER_COMMIT_ID, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&tree_id) {
+        headers.insert(wire::HEADER_TREE_ID, value);
+    }
+    Ok((headers, wire::encode_fetch_response(&items)).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct LogQuery {
+    revset: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_log(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<LogQuery>,
+) -> ApiResult<Json<LogResponse>> {
+    let limit = query.limit.unwrap_or(100);
+    let revset = query.revset.filter(|value| !value.trim().is_empty());
+    let response = blocking(&server, move |server| {
+        server.log_sync(revset.as_deref(), limit)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+#[derive(serde::Deserialize)]
+struct DiffQuery {
+    rev: Option<String>,
+    to: Option<String>,
+    from: Option<String>,
+    path: Option<String>,
+}
+
+async fn get_diff(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<DiffQuery>,
+) -> ApiResult<Json<jj_tandem_protocol::forge::DiffResponse>> {
+    let target = query.to.or(query.rev).unwrap_or_else(|| "@".to_string());
+    let from = query.from.filter(|value| !value.trim().is_empty());
+    let path = query.path.filter(|value| !value.trim().is_empty());
+    let response = blocking(&server, move |server| {
+        server.diff_sync(from.as_deref(), &target, path.as_deref())
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn get_tree(
+    State(server): State<Arc<Server>>,
+    RawQuery(raw_query): RawQuery,
+) -> ApiResult<Json<TreeListResponse>> {
+    let mut rev: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut sparse: Vec<String> = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(raw_query.as_deref().unwrap_or("").as_bytes()) {
+        match key.as_ref() {
+            "rev" => rev = Some(value.into_owned()),
+            "path" => path = Some(value.into_owned()),
+            "sparse" => {
+                for part in value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                {
+                    sparse.push(part.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let rev = rev
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "@".to_string());
+    let path = path.filter(|value| !value.trim().is_empty());
+    let response = blocking(&server, move |server| {
+        server.list_tree_sync(&rev, path.as_deref(), &sparse)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+#[derive(serde::Deserialize)]
+struct RevQuery {
+    rev: Option<String>,
+}
+
+async fn get_file(
+    State(server): State<Arc<Server>>,
+    Path(path): Path<String>,
+    Query(query): Query<RevQuery>,
+) -> ApiResult<Response> {
+    let rev = query
+        .rev
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "@".to_string());
+    let path = path.trim_start_matches('/').to_string();
+    let (commit_id, file_id, executable, data) = blocking(&server, move |server| {
+        server.read_file_sync(&rev, &path)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(wire::CONTENT_TYPE_OCTETS),
+    );
+    if let Ok(value) = HeaderValue::from_str(&commit_id) {
+        headers.insert(wire::HEADER_COMMIT_ID, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&file_id) {
+        headers.insert(wire::HEADER_FILE_ID, value);
+    }
+    headers.insert(
+        wire::HEADER_EXECUTABLE,
+        HeaderValue::from_static(if executable { "true" } else { "false" }),
+    );
+    Ok((headers, data).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct SearchQuery {
+    q: String,
+    rev: Option<String>,
+    path: Option<String>,
+    regex: Option<bool>,
+    limit: Option<usize>,
+}
+
+async fn get_search(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<SearchResponse>> {
+    let rev = query
+        .rev
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "@".to_string());
+    let path = query.path.filter(|value| !value.trim().is_empty());
+    let is_regex = query.regex.unwrap_or(false);
+    let limit = query.limit.unwrap_or(100);
+    let response = blocking(&server, move |server| {
+        server.search_sync(&rev, &query.q, path.as_deref(), is_regex, limit)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn list_workspaces(
+    State(server): State<Arc<Server>>,
+) -> ApiResult<Json<ListWorkspacesResponse>> {
+    let response = blocking(&server, |server| server.list_workspaces_sync())
+        .await
+        .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn get_workspace(
+    State(server): State<Arc<Server>>,
+    Path(workspace_id): Path<String>,
+) -> ApiResult<Json<WorkspaceSummary>> {
+    let response = blocking(&server, move |server| {
+        server.get_workspace_sync(&workspace_id)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn snapshot_workspace(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<SnapshotRequest>,
+) -> ApiResult<Json<SnapshotResponse>> {
+    let authority = publish_authority_for_workspace(&extensions, &workspace_id)?;
+    let response = blocking(&server, move |server| {
+        server.snapshot_workspace_sync(&workspace_id, &request, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn new_workspace_commit(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<NewCommitRequest>,
+) -> ApiResult<Json<SnapshotResponse>> {
+    let authority = publish_authority_for_workspace(&extensions, &workspace_id)?;
+    let response = blocking(&server, move |server| {
+        server.new_workspace_commit_sync(&workspace_id, &request, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn describe_workspace(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<DescribeRequest>,
+) -> ApiResult<Json<SnapshotResponse>> {
+    let authority = publish_authority_for_workspace(&extensions, &workspace_id)?;
+    let response = blocking(&server, move |server| {
+        server.describe_workspace_sync(&workspace_id, &request, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn squash_workspace(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<SquashRequest>,
+) -> ApiResult<Json<SnapshotResponse>> {
+    let authority = publish_authority_for_workspace(&extensions, &workspace_id)?;
+    let response = blocking(&server, move |server| {
+        server.squash_workspace_sync(&workspace_id, &request, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn rebase_workspace(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<RebaseRequest>,
+) -> ApiResult<Json<SnapshotResponse>> {
+    let authority = publish_authority_for_workspace(&extensions, &workspace_id)?;
+    let response = blocking(&server, move |server| {
+        server.rebase_workspace_sync(&workspace_id, &request, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn list_bookmarks(
+    State(server): State<Arc<Server>>,
+) -> ApiResult<Json<ListBookmarksResponse>> {
+    let response = blocking(&server, |server| server.list_bookmarks_sync())
+        .await
+        .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn set_bookmark(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(name): Path<String>,
+    Json(request): Json<SetBookmarkRequest>,
+) -> ApiResult<StatusCode> {
+    let name = name.trim_start_matches('/').to_string();
+    let authority = publish_authority_of(&extensions)?;
+    blocking(&server, move |server| {
+        server.set_bookmark_sync(&name, &request.rev, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(StatusCode::OK)
+}
+
+async fn delete_bookmark(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    let name = name.trim_start_matches('/').to_string();
+    let authority = publish_authority_of(&extensions)?;
+    blocking(&server, move |server| {
+        server.delete_bookmark_sync(&name, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(StatusCode::OK)
+}
+
+async fn land_change(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Json(request): Json<LandRequest>,
+) -> ApiResult<Json<LandResponse>> {
+    let authority = publish_authority_of(&extensions)?;
+    let response = blocking(&server, move |server| {
+        server.land_sync(request, &authority)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
 // ─── Handlers: events ─────────────────────────────────────────────────────────
 
 /// Best-effort wake-ups. A slow reader misses versions rather than holding
@@ -864,14 +1322,23 @@ async fn events(
     State(server): State<Arc<Server>>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     tracing::info!(rpc_method = "events", "watcher subscribed");
-    let stream = BroadcastStream::new(server.repository.subscribe_heads()).filter_map(
-        |version| async move {
-            let version = version.ok()?;
-            let body = wire::HeadsEventBody { version };
-            let data = serde_json::to_string(&body).ok()?;
-            Some(Ok(Event::default().event("heads").data(data)))
-        },
-    );
+    let stream =
+        BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(|event| async move {
+            let event = event.ok()?;
+            let (name, data) = match event {
+                ForgeEvent::HeadsUpdated { version } => {
+                    let body = wire::HeadsEventBody { version };
+                    ("heads", serde_json::to_string(&body).ok()?)
+                }
+                ForgeEvent::WorkspaceUpdated { .. } => {
+                    ("workspace_updated", serde_json::to_string(&event).ok()?)
+                }
+                ForgeEvent::RepoLanded { .. } => {
+                    ("repo_landed", serde_json::to_string(&event).ok()?)
+                }
+            };
+            Some(Ok(Event::default().event(name).data(data)))
+        });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
@@ -1482,5 +1949,327 @@ mod auth_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod forge_v2_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tower::ServiceExt as _;
+
+    fn test_app() -> (tempfile::TempDir, Router) {
+        let directory = tempfile::tempdir().unwrap();
+        let bucket = directory.path().join("bucket");
+        let repo = directory.path().join("repo");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let server = super::super::Server::new_with_faults_and_budget(
+            repo,
+            Some(bucket.to_string_lossy().as_ref()),
+            crate::auth::AuthMode::None,
+            jj_tandem_repository::FaultPoints::inert(),
+            Arc::new(jj_tandem_repository::StagingBudget::default()),
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(tokio::sync::Semaphore::new(4)),
+        )
+        .unwrap();
+        server.durably_initialize().unwrap();
+        (directory, router(Arc::new(server)))
+    }
+
+    fn json_body(value: serde_json::Value) -> Body {
+        Body::from(serde_json::to_vec(&value).unwrap())
+    }
+
+    fn request(method: Method, uri: &str, body: Body, actor: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(actor) = actor {
+            builder = builder.header("x-tandem-as", actor);
+        }
+        builder.body(body).unwrap()
+    }
+
+    async fn call(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Body,
+        actor: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        let response = app
+            .clone()
+            .oneshot(request(method, uri, body, actor))
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, bytes)
+    }
+
+    async fn seed_default_workspace(app: &Router) {
+        let body = serde_json::json!({
+            "description": "seed",
+            "changes": [{
+                "path": "hello.txt",
+                "action": "upsert",
+                "contentBase64": "aGVsbG8K"
+            }]
+        });
+        let (status, _, bytes) = call(
+            app,
+            Method::POST,
+            "/api/workspaces/default/snapshot",
+            json_body(body),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "seed snapshot failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
+    #[tokio::test]
+    async fn readonly_authority_can_read_forge_queries_and_batch_prefetch() {
+        let (_directory, app) = test_app();
+        seed_default_workspace(&app).await;
+
+        let fetch_body = wire::encode_fetch_request(&[]);
+        let (status, headers, body) = call(
+            &app,
+            Method::POST,
+            "/api/objects:fetch",
+            Body::from(fetch_body),
+            Some("readonly"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_FETCH);
+        assert!(wire::decode_fetch_response(&body).unwrap().is_empty());
+
+        let (status, headers, body) = call(
+            &app,
+            Method::POST,
+            "/api/trees:prefetch",
+            json_body(serde_json::json!({"rev": "@"})),
+            Some("readonly"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "prefetch failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_FETCH);
+        assert!(!wire::decode_fetch_response(&body).unwrap().is_empty());
+
+        for uri in [
+            "/api/search?q=hello",
+            "/api/tree?rev=@",
+            "/api/files/hello.txt?rev=@",
+            "/api/log?revset=@",
+            "/api/diff?rev=@",
+        ] {
+            let (status, _, body) =
+                call(&app, Method::GET, uri, Body::empty(), Some("readonly")).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "GET {uri} failed: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        for (uri, body) in [
+            ("/api/workspaces/agent-a/snapshot", serde_json::json!({})),
+            ("/api/land", serde_json::json!({"source": "workspace:default"})),
+            ("/api/bookmarks/main", serde_json::json!({"rev": "@"})),
+        ] {
+            let (status, _, _) = call(
+                &app,
+                Method::POST,
+                uri,
+                json_body(body),
+                Some("readonly"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "POST {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_authority_is_scoped_to_its_own_workspace_and_bookmarks() {
+        let (_directory, app) = test_app();
+        let snapshot = serde_json::json!({
+            "changes": [{
+                "path": "hello.txt",
+                "action": "upsert",
+                "contentBase64": "aGVsbG8K"
+            }]
+        });
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/workspaces/agent-a/snapshot",
+            json_body(snapshot),
+            Some("workspace:agent-a"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "own snapshot failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/bookmarks/agent-a/feat",
+            json_body(serde_json::json!({"rev": "workspace:agent-a"})),
+            Some("workspace:agent-a"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "own bookmark failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            "/api/workspaces/agent-b/snapshot",
+            json_body(serde_json::json!({})),
+            Some("workspace:agent-a"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            "/api/land",
+            json_body(serde_json::json!({"source": "workspace:agent-a"})),
+            Some("workspace:agent-a"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn snapshot_land_conflict_and_file_round_trip() {
+        let (_directory, app) = test_app();
+        let first = serde_json::json!({
+            "description": "first",
+            "changes": [{
+                "path": "hello.txt",
+                "action": "upsert",
+                "contentBase64": "aGVsbG8K"
+            }]
+        });
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/workspaces/agent-a/snapshot",
+            json_body(first),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "first snapshot failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let first_snapshot: SnapshotResponse = serde_json::from_slice(&bytes).unwrap();
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/land",
+            json_body(serde_json::json!({"source": "workspace:agent-a"})),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "first land failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let landed: LandResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(landed.target_bookmark, "main");
+        assert!(!landed.has_conflict);
+        assert!(landed.conflicted_paths.is_empty());
+
+        let second = serde_json::json!({
+            "description": "second",
+            "changes": [{
+                "path": "hello.txt",
+                "action": "upsert",
+                "contentBase64": "Y29uZmxpY3QK"
+            }]
+        });
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/workspaces/agent-a/snapshot",
+            json_body(second),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "second snapshot failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let second_snapshot: SnapshotResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(second_snapshot.commit_id, first_snapshot.commit_id);
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/land",
+            json_body(serde_json::json!({"source": "workspace:agent-a"})),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "conflicting land failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let conflict: LandConflictBody = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(conflict.conflicted_paths, vec!["hello.txt".to_string()]);
+
+        let (status, headers, bytes) = call(
+            &app,
+            Method::GET,
+            "/api/files/hello.txt?rev=main",
+            Body::empty(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"hello\n");
+        assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_OCTETS);
+        assert_eq!(headers[wire::HEADER_COMMIT_ID], landed.landed_commit_id.as_str());
+        assert!(headers.contains_key(wire::HEADER_FILE_ID));
+        assert_eq!(headers[wire::HEADER_EXECUTABLE], "false");
     }
 }

@@ -19,7 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use jj_tandem_protocol::wire;
+use jj_tandem_protocol::forge::{
+    DescribeRequest, DiffResponse, LandRequest, LandResponse, ListBookmarksResponse,
+    ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
+    SearchResponse, SnapshotRequest, SnapshotResponse, SquashRequest, TreeListResponse,
+    WorkspaceSummary,
+};
+use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
 use jj_tandem_repository::{MalformedId, NotFound, PublishAuthority, Repository, UpdateResult, ScopeDenied};
 use tokio::sync::broadcast;
 
@@ -291,6 +297,135 @@ impl Server {
             workspace_id,
             authority,
         )
+    }
+
+    pub fn fetch_objects_sync(&self, keys: &[FetchObjectKey]) -> Result<Vec<FetchObjectItem>> {
+        self.repository.fetch_objects_sync(keys)
+    }
+
+    pub fn prefetch_tree_sync(
+        &self,
+        req: &PrefetchTreeRequest,
+    ) -> Result<(String, String, Vec<FetchObjectItem>)> {
+        self.repository.prefetch_tree_sync(req)
+    }
+
+    pub fn list_tree_sync(
+        &self,
+        rev: &str,
+        path_prefix: Option<&str>,
+        sparse_paths: &[String],
+    ) -> Result<TreeListResponse> {
+        self.repository
+            .list_tree_sync(rev, path_prefix, sparse_paths)
+    }
+
+    pub fn read_file_sync(&self, rev: &str, path: &str) -> Result<(String, String, bool, Vec<u8>)> {
+        self.repository.read_file_sync(rev, path)
+    }
+
+    pub fn log_sync(&self, revset: Option<&str>, limit: usize) -> Result<LogResponse> {
+        self.repository.log_sync(revset, limit)
+    }
+
+    pub fn diff_sync(
+        &self,
+        from_rev: Option<&str>,
+        to_rev: &str,
+        path_prefix: Option<&str>,
+    ) -> Result<DiffResponse> {
+        self.repository.diff_sync(from_rev, to_rev, path_prefix)
+    }
+
+    pub fn search_sync(
+        &self,
+        rev: &str,
+        query: &str,
+        path_prefix: Option<&str>,
+        is_regex: bool,
+        limit: usize,
+    ) -> Result<SearchResponse> {
+        self.repository
+            .search_sync(rev, query, path_prefix, is_regex, limit)
+    }
+
+    pub fn list_workspaces_sync(&self) -> Result<ListWorkspacesResponse> {
+        self.repository.list_workspaces_sync()
+    }
+
+    pub fn get_workspace_sync(&self, name: &str) -> Result<WorkspaceSummary> {
+        self.repository.get_workspace_sync(name)
+    }
+
+    pub fn list_bookmarks_sync(&self) -> Result<ListBookmarksResponse> {
+        self.repository.list_bookmarks_sync()
+    }
+
+    pub fn snapshot_workspace_sync(
+        &self,
+        workspace: &str,
+        req: &SnapshotRequest,
+        authority: &PublishAuthority,
+    ) -> Result<SnapshotResponse> {
+        self.repository
+            .snapshot_workspace_sync(workspace, req, authority)
+    }
+
+    pub fn new_workspace_commit_sync(
+        &self,
+        workspace: &str,
+        req: &NewCommitRequest,
+        authority: &PublishAuthority,
+    ) -> Result<SnapshotResponse> {
+        self.repository
+            .new_workspace_commit_sync(workspace, req, authority)
+    }
+
+    pub fn describe_workspace_sync(
+        &self,
+        workspace: &str,
+        req: &DescribeRequest,
+        authority: &PublishAuthority,
+    ) -> Result<SnapshotResponse> {
+        self.repository
+            .describe_workspace_sync(workspace, req, authority)
+    }
+
+    pub fn squash_workspace_sync(
+        &self,
+        workspace: &str,
+        req: &SquashRequest,
+        authority: &PublishAuthority,
+    ) -> Result<SnapshotResponse> {
+        self.repository
+            .squash_workspace_sync(workspace, req, authority)
+    }
+
+    pub fn rebase_workspace_sync(
+        &self,
+        workspace: &str,
+        req: &RebaseRequest,
+        authority: &PublishAuthority,
+    ) -> Result<SnapshotResponse> {
+        self.repository
+            .rebase_workspace_sync(workspace, req, authority)
+    }
+
+    pub fn set_bookmark_sync(
+        &self,
+        name: &str,
+        rev: &str,
+        authority: &PublishAuthority,
+    ) -> Result<()> {
+        self.repository.set_bookmark_sync(name, rev, authority)
+    }
+
+    pub fn delete_bookmark_sync(&self, name: &str, authority: &PublishAuthority) -> Result<()> {
+        self.repository.delete_bookmark_sync(name, authority)
+    }
+
+    pub fn land_sync(&self, req: LandRequest, authority: &PublishAuthority) -> Result<LandResponse> {
+        self.repository.land_sync(req, authority)
     }
 }
 

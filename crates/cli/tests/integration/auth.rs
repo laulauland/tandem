@@ -1073,6 +1073,111 @@ fn help_and_argument_errors_work_without_a_server() {
 }
 
 #[test]
+fn tailscale_ci_peer_checkout_is_readonly_zero_write_and_exact() {
+    let fx = TailscaleFixture::start();
+
+    // Seed project main through the admin peer using a local Git import.
+    let source = fx.tmp.path().join("ci-source-git");
+    std::fs::create_dir_all(source.join("services/api")).unwrap();
+    std::fs::write(
+        source.join("services/api/main.rs"),
+        b"fn main() { println!(\"ci exact bytes\"); }\n",
+    )
+    .unwrap();
+    common::assert_ok(
+        &common::run_git_in(&source, &["init", "-q", "-b", "main"]),
+        "git init",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "user.name", "Forge Test"]),
+        "git config name",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "user.email", "forge@example.com"]),
+        "git config email",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "commit.gpgsign", "false"]),
+        "git config gpgsign",
+    );
+    common::assert_ok(&common::run_git_in(&source, &["add", "--all"]), "git add");
+    common::assert_ok(
+        &common::run_git_in(&source, &["commit", "-q", "-m", "initial ci project"]),
+        "git commit",
+    );
+    let import = fx.run(&[
+        "repo",
+        "import",
+        "--server",
+        &fx.admin.addr,
+        source.to_str().unwrap(),
+        "project",
+        "--branch",
+        "main",
+    ]);
+    common::assert_ok(&import, "admin import project");
+
+    let heads_before = raw_get(&fx.server.addr, "/repos/project/api/heads", CI_IP);
+    assert_eq!(heads_before.status().as_u16(), 200);
+    let heads_before: serde_json::Value = heads_before.json().expect("heads before");
+    let workspaces_before = raw_get(&fx.server.addr, "/repos/project/api/workspaces", CI_IP);
+    assert_eq!(workspaces_before.status().as_u16(), 200);
+    let workspaces_before: serde_json::Value =
+        workspaces_before.json().expect("workspaces before");
+
+    let ci_dir = fx.tmp.path().join("ci-checkout");
+    let repo_url = format!("http://{}/repos/project", fx.ci.addr);
+    let checkout = fx.run(&[
+        "checkout",
+        &repo_url,
+        ci_dir.to_str().unwrap(),
+        "--rev",
+        "main",
+        "--sparse",
+        "services/api",
+    ]);
+    common::assert_ok(&checkout, "tag:ci checkout");
+    assert_eq!(
+        std::fs::read(ci_dir.join("services/api/main.rs")).expect("ci main.rs"),
+        b"fn main() { println!(\"ci exact bytes\"); }\n",
+        "tag:ci checkout must write exact bytes"
+    );
+    assert!(!ci_dir.join(".jj").exists(), "checkout must not create .jj");
+
+    let heads_after = raw_get(&fx.server.addr, "/repos/project/api/heads", CI_IP);
+    assert_eq!(heads_after.status().as_u16(), 200);
+    let heads_after: serde_json::Value = heads_after.json().expect("heads after");
+    assert_eq!(
+        heads_after["version"], heads_before["version"],
+        "tag:ci checkout must not version heads"
+    );
+    let workspaces_after = raw_get(&fx.server.addr, "/repos/project/api/workspaces", CI_IP);
+    assert_eq!(workspaces_after.status().as_u16(), 200);
+    let workspaces_after: serde_json::Value =
+        workspaces_after.json().expect("workspaces after");
+    assert_eq!(
+        workspaces_after, workspaces_before,
+        "tag:ci checkout must not register a workspace"
+    );
+
+    // A read-only CI peer cannot land.
+    let denied = fx.run(&[
+        "land",
+        "workspace:agent-7",
+        "--into",
+        "main",
+        "--server",
+        &repo_url,
+    ]);
+    assert!(!denied.status.success(), "tag:ci peer landed onto main");
+    let denied_stderr = common::stderr_str(&denied);
+    assert!(
+        denied_stderr.contains("403"),
+        "text tag:ci land refusal should name 403:\n{denied_stderr}"
+    );
+}
+
+#[test]
 fn nothing_user_facing_says_lease() {
     let fx = TailscaleFixture::start();
     create_project_repo(&fx);

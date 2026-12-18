@@ -18,10 +18,12 @@ pub use prepared::PreparedPublishError;
 mod authority;
 mod bucket;
 mod faults;
+mod forge_api;
 mod repair;
 mod scope;
 
 pub use faults::{CrashWindow, FaultPoints};
+pub use forge_api::WorkspaceShard;
 pub use scope::ScopeDenied;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -34,7 +36,7 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -45,6 +47,7 @@ pub use self::bucket::StagingBudget;
 use self::bucket::{record_kind_for_object, DurableOps, PendingBlobs};
 use jj_tandem_jj::proto_convert;
 pub use jj_tandem_jj::protos;
+use jj_tandem_protocol::forge::ForgeEvent;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::{self as object_store, ObjectStore};
 use jj_tandem_wal as wal;
@@ -88,8 +91,16 @@ pub struct Repository {
     /// The faults this server is under. Inert unless a test says otherwise.
     faults: Arc<FaultPoints>,
     lock: Mutex<()>,
+    /// Per-workspace locks so sharded workspace mutations never serialize on
+    /// the global repository lock.
+    workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Durable per-workspace shard metadata, mirrored from
+    /// `workspaces/<name>.json` in the bucket.
+    workspace_shards: Mutex<BTreeMap<String, WorkspaceShard>>,
     /// Wake-ups for every `/api/events` subscriber.
     heads_events: broadcast::Sender<u64>,
+    /// Forge events for HTTP/SSE subscribers (heads, workspaces, landings).
+    forge_events: broadcast::Sender<ForgeEvent>,
 }
 
 struct RepositoryLockGuard<'a> {
@@ -194,6 +205,53 @@ impl std::fmt::Display for MalformedId {
 }
 
 impl std::error::Error for MalformedId {}
+
+/// A workspace shard update lost its optimistic version race.
+#[derive(Debug)]
+pub struct ShardConflict {
+    pub workspace: String,
+    pub expected: u64,
+    pub actual: u64,
+}
+
+impl std::fmt::Display for ShardConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "workspace {} shard version conflict: expected {}, actual {}",
+            self.workspace, self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for ShardConflict {}
+
+/// Landing a commit produced conflicts and the request did not allow them.
+#[derive(Debug)]
+pub struct LandConflict {
+    pub message: String,
+    pub conflicted_paths: Vec<String>,
+}
+
+impl std::fmt::Display for LandConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LandConflict {}
+
+/// A forge intent or query had malformed input.
+#[derive(Debug)]
+pub struct InvalidRequest(pub String);
+
+impl std::fmt::Display for InvalidRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidRequest {}
 
 /// Classify a backend read failure so the API can answer it honestly.
 fn backend_read_error(
@@ -498,7 +556,10 @@ impl Repository {
             boot_replay: Mutex::new(bucket::BootReplay::default()),
             faults,
             lock: Mutex::new(()),
+            workspace_locks: Mutex::new(HashMap::new()),
+            workspace_shards: Mutex::new(BTreeMap::new()),
             heads_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
+            forge_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
         };
         let bootstrap_heads_path = server.tandem_dir.join("bootstrap-heads.json");
         if bootstrapped {
@@ -1553,6 +1614,11 @@ impl Repository {
         self.heads_events.subscribe()
     }
 
+    /// A new subscriber on the forge event stream.
+    pub fn subscribe_forge_events(&self) -> broadcast::Receiver<ForgeEvent> {
+        self.forge_events.subscribe()
+    }
+
     /// Tell every watcher that the head set moved.
     ///
     /// The event carries the version and nothing else. A watcher answers it
@@ -1566,6 +1632,9 @@ impl Repository {
             // No subscribers is the normal case, not a failure.
             Err(_) => tracing::trace!(version, "no watchers to wake"),
         }
+        let _ = self
+            .forge_events
+            .send(ForgeEvent::HeadsUpdated { version });
     }
 
     /// Describe the materialized backend without imposing a transport protocol.

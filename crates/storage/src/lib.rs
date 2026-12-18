@@ -90,6 +90,15 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
         data: &[u8],
         expected: Option<&str>,
     ) -> std::result::Result<String, CasError>;
+
+    /// List all keys under `prefix` in lexicographic order.
+    ///
+    /// An empty prefix lists every key. A non-empty prefix is a raw key prefix,
+    /// not a directory name.
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
+
+    /// Remove the key. Missing keys are not an error.
+    fn delete(&self, key: &str) -> Result<()>;
 }
 
 #[derive(Debug)]
@@ -187,6 +196,18 @@ impl ObjectStore for MeasuredObjectStore {
         let started = std::time::Instant::now();
         let result = self.inner.compare_and_put(key, data, expected);
         self.emit("compare_and_put", 0, data.len(), key, started);
+        result
+    }
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        let started = std::time::Instant::now();
+        let result = self.inner.list_prefix(prefix);
+        self.emit("list_prefix", 0, 0, prefix, started);
+        result
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        let started = std::time::Instant::now();
+        let result = self.inner.delete(key);
+        self.emit("delete", 0, 0, key, started);
         result
     }
 }
@@ -396,6 +417,65 @@ impl ObjectStore for FsObjectStore {
         self.write_atomic(&path, data)?;
         Ok(content_etag(data))
     }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        validate_prefix(prefix)?;
+        let mut keys = Vec::new();
+        collect_fs_keys(&self.root, &self.root, &mut keys)?;
+        keys.retain(|key| key.starts_with(prefix));
+        keys.sort();
+        Ok(keys)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let path = self.object_path(key)?;
+        let _lock = FileLock::acquire(&self.lock_path())?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(anyhow!("delete {}: {err}", path.display())),
+        }
+    }
+}
+
+fn collect_fs_keys(dir: &Path, root: &Path, keys: &mut Vec<String>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(anyhow!("read directory {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(anyhow!("read directory {}: {err}", dir.display())),
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".tandem-bucket-lock" || name.contains(".tmp-") {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(anyhow!("inspect {}: {err}", path.display())),
+        };
+        if file_type.is_dir() {
+            collect_fs_keys(&path, root, keys)?;
+        } else {
+            let relative = path
+                .strip_prefix(root)
+                .with_context(|| format!("relative path for {}", path.display()))?;
+            let key = relative
+                .iter()
+                .map(|component| component.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            keys.push(key);
+        }
+    }
+    Ok(())
 }
 
 fn content_etag(data: &[u8]) -> String {
@@ -418,6 +498,15 @@ fn validate_key(key: &str) -> Result<()> {
     }
     if key.starts_with('/') || key.contains("..") || key.contains('\\') {
         bail!("unsafe bucket key: {key}");
+    }
+    Ok(())
+}
+
+fn validate_prefix(prefix: &str) -> Result<()> {
+    if !prefix.is_empty()
+        && (prefix.starts_with('/') || prefix.contains("..") || prefix.contains('\\'))
+    {
+        bail!("unsafe bucket prefix: {prefix}");
     }
     Ok(())
 }
@@ -777,6 +866,45 @@ impl ObjectStore for S3ObjectStore {
             Err(err) => Err(CasError::Other(anyhow!("conditional put {key}: {err}"))),
         }
     }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        validate_prefix(prefix)?;
+        let directory_prefix = match prefix.rfind('/') {
+            Some(index) => &prefix[..=index],
+            None => "",
+        };
+        let full_prefix = format!("{}{directory_prefix}", self.prefix);
+        let list_prefix = if full_prefix.is_empty() {
+            None
+        } else {
+            Some(object_store::path::Path::from(full_prefix))
+        };
+        let inner = self.inner.clone();
+        let metas = self
+            .block_on(async move {
+                futures::TryStreamExt::try_collect::<Vec<_>>(inner.list(list_prefix.as_ref())).await
+            })
+            .with_context(|| format!("list {prefix}"))?;
+        let mut keys: Vec<String> = metas
+            .into_iter()
+            .filter_map(|meta| {
+                let location = meta.location.as_ref();
+                let key = location.strip_prefix(&self.prefix)?;
+                key.starts_with(prefix).then(|| key.to_string())
+            })
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        let location = self.location(key)?;
+        let inner = self.inner.clone();
+        match self.block_on(async move { inner.delete(&location).await }) {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(err) => Err(anyhow!("delete {key}: {err}")),
+        }
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -956,6 +1084,60 @@ mod tests {
         assert!(store.get("../escape").is_err());
         assert!(store.get("/absolute").is_err());
         assert!(store.get("").is_err());
+    }
+
+    #[test]
+    fn fs_store_list_prefix_and_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsObjectStore::open(tmp.path()).unwrap();
+        for key in [
+            "wal/aa",
+            "wal/ab",
+            "wal/cc",
+            "index/heads.json",
+            "workspaces/a.json",
+        ] {
+            store.put_overwrite(key, key.as_bytes()).unwrap();
+        }
+        let leftover_tmp = tmp.path().join("wal/aa.tmp-123-0");
+        fs::write(&leftover_tmp, b"stale temp file").unwrap();
+        assert!(tmp.path().join(".tandem-bucket-lock").exists());
+        assert!(leftover_tmp.exists());
+
+        assert_eq!(
+            store.list_prefix("").unwrap(),
+            vec![
+                "index/heads.json",
+                "wal/aa",
+                "wal/ab",
+                "wal/cc",
+                "workspaces/a.json",
+            ]
+        );
+        assert_eq!(
+            store.list_prefix("wal/").unwrap(),
+            vec!["wal/aa", "wal/ab", "wal/cc"]
+        );
+        assert_eq!(
+            store.list_prefix("wal/a").unwrap(),
+            vec!["wal/aa", "wal/ab"]
+        );
+        assert!(store.list_prefix("nonexistent/").unwrap().is_empty());
+
+        let listed = store.list_prefix("").unwrap();
+        assert!(!listed.iter().any(|key| key == ".tandem-bucket-lock"));
+        assert!(!listed.iter().any(|key| key.contains(".tmp-")));
+
+        for prefix in ["..", "/foo", "a\\b"] {
+            assert!(
+                store.list_prefix(prefix).is_err(),
+                "prefix {prefix:?} must be rejected"
+            );
+        }
+
+        store.delete("wal/aa").unwrap();
+        store.delete("wal/aa").unwrap();
+        assert_eq!(store.list_prefix("wal/").unwrap(), vec!["wal/ab", "wal/cc"]);
     }
 
     #[cfg(feature = "s3")]

@@ -114,6 +114,12 @@ impl DiskCache {
         }
     }
 
+    /// Whether an intact entry exists under `(namespace, id)`. A corrupt entry
+    /// is dropped and reads as absent.
+    pub fn contains(&self, namespace: &str, id: &[u8]) -> bool {
+        self.get(namespace, id).is_some()
+    }
+
     /// Store bytes under `(namespace, id)`. Best effort: a cache that cannot
     /// be written is a slower machine, not a broken one.
     pub fn put(&self, namespace: &str, id: &[u8], data: &[u8]) {

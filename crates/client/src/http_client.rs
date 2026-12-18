@@ -18,8 +18,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
 use jj_tandem_protocol::{
     forge::{
-        CreateRepoRequest, ImportLocalGitRequest, ImportLocalGitResponse, ListReposResponse,
-        RepoSummary, WhoAmIResponse,
+        CreateRepoRequest, DescribeRequest, DiffResponse, ImportLocalGitRequest,
+        ImportLocalGitResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
+        ListReposResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest,
+        PrefetchTreeRequest, RebaseRequest, RepoSummary, SearchResponse, SetBookmarkRequest,
+        SnapshotRequest, SnapshotResponse, SquashRequest, TreeListResponse, WhoAmIResponse,
+        WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
     http::etag_for_version,
@@ -109,6 +113,13 @@ pub struct RepoInfoResponse {
     pub empty_tree_id: Vec<u8>,
     pub root_operation_id: Vec<u8>,
     pub capabilities: BTreeSet<RepoCapability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefetchResult {
+    pub commit_id: String,
+    pub tree_id: String,
+    pub items: Vec<wire::FetchObjectItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +357,26 @@ impl TandemClient {
         format!("{}{path}", self.target.base_url())
     }
 
+    fn forge_url(&self, segments: &[&str], query: &[(&str, String)]) -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(&self.target.base_url())
+            .with_context(|| format!("invalid tandem base URL {:?}", self.target.base_url()))?;
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| anyhow!("tandem base URL cannot take path segments"))?;
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in query {
+                pairs.append_pair(key, value);
+            }
+        }
+        Ok(url)
+    }
+
     /// The one place a request leaves. Benches inject a round-trip delay here
     /// so that a latency profile can be measured without a real network, and
     /// the counter is here for the same reason it is the only honest place for
@@ -548,6 +579,91 @@ impl TandemClient {
             &format!("/api/objects/{kind_name}/{}", to_hex(id)),
             "get object",
         )
+    }
+
+    pub fn has_cached_object(&self, kind: u16, id: &[u8]) -> bool {
+        wire::kind_name(kind).is_some_and(|namespace| {
+            self.cache
+                .as_ref()
+                .is_some_and(|c| c.contains(namespace, id))
+        })
+    }
+
+    pub fn get_cached_object(&self, kind: u16, id: &[u8]) -> Option<Vec<u8>> {
+        let namespace = wire::kind_name(kind)?;
+        if let Some(data) = self.preparation.lock().ok().and_then(|preparation| {
+            preparation
+                .active
+                .as_ref()
+                .and_then(|graph| graph.read(namespace, id))
+        }) {
+            return Some(data);
+        }
+        self.cache
+            .as_ref()
+            .and_then(|cache| cache.get(namespace, id))
+    }
+
+    fn cache_fetch_items(&self, items: &[wire::FetchObjectItem]) {
+        for item in items {
+            let Some(data) = &item.data else {
+                continue;
+            };
+            let Some(namespace) = wire::kind_name(item.kind) else {
+                continue;
+            };
+            self.store_in_cache(namespace, &item.id, data);
+        }
+    }
+
+    pub fn fetch_objects_batch(
+        &self,
+        keys: &[wire::FetchObjectKey],
+    ) -> Result<Vec<wire::FetchObjectItem>> {
+        let response = Self::check(
+            self.send(
+                self.http
+                    .post(self.url("/api/objects:fetch"))
+                    .header(reqwest::header::CONTENT_TYPE, wire::CONTENT_TYPE_FETCH)
+                    .body(wire::encode_fetch_request(keys)),
+            )?,
+            "fetch objects batch",
+        )?;
+        let items = wire::decode_fetch_response(&response.bytes()?)
+            .map_err(|e| anyhow!("decode fetch response: {e}"))?;
+        self.cache_fetch_items(&items);
+        Ok(items)
+    }
+
+    pub fn prefetch_tree(
+        &self,
+        rev: &str,
+        sparse_paths: &[String],
+        have_ids: &[String],
+    ) -> Result<PrefetchResult> {
+        let request = PrefetchTreeRequest {
+            rev: rev.to_string(),
+            sparse_paths: sparse_paths.to_vec(),
+            have_ids: have_ids.to_vec(),
+        };
+        let response = Self::check(
+            self.send(
+                self.http
+                    .post(self.url("/api/trees:prefetch"))
+                    .json(&request),
+            )?,
+            "prefetch tree",
+        )?;
+        let commit_id = header_text(&response, wire::HEADER_COMMIT_ID)?;
+        let tree_id = header_text(&response, wire::HEADER_TREE_ID)?;
+        let items = wire::decode_fetch_response(&response.bytes()?)
+            .map_err(|e| anyhow!("decode prefetch response: {e}"))?;
+        self.cache_fetch_items(&items);
+        Ok(PrefetchResult {
+            commit_id,
+            tree_id,
+            items,
+        })
     }
 
     /// Write an object and hand back its id and the bytes the server settled
@@ -872,6 +988,213 @@ impl TandemClient {
         };
         Ok((result, matched))
     }
+
+    // ─── Forge v2 queries and intents ─────────────────────────────────
+
+    pub fn forge_tree(
+        &self,
+        rev: &str,
+        path: Option<&str>,
+        sparse: &[String],
+    ) -> Result<TreeListResponse> {
+        let mut query = vec![("rev", rev.to_string())];
+        if let Some(path) = path {
+            query.push(("path", path.to_string()));
+        }
+        for sparse_path in sparse {
+            query.push(("sparse", sparse_path.clone()));
+        }
+        let url = self.forge_url(&["api", "tree"], &query)?;
+        let response = Self::check(self.send(self.http.get(url))?, "tree")?;
+        response.json().context("decode tree response")
+    }
+
+    pub fn forge_read_file(
+        &self,
+        rev: &str,
+        path: &str,
+    ) -> Result<(String, String, bool, Vec<u8>)> {
+        let mut segments = vec!["api", "files"];
+        segments.extend(path.split('/'));
+        let query = [("rev", rev.to_string())];
+        let url = self.forge_url(&segments, &query)?;
+        let response = Self::check(self.send(self.http.get(url))?, "read file")?;
+        let commit_id = header_text(&response, wire::HEADER_COMMIT_ID)?;
+        let file_id = header_text(&response, wire::HEADER_FILE_ID)?;
+        let executable = match response.headers().get(wire::HEADER_EXECUTABLE) {
+            Some(value) => {
+                let text = value
+                    .to_str()
+                    .map_err(|e| anyhow!("{} header is not text: {e}", wire::HEADER_EXECUTABLE))?;
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    other => bail!(
+                        "invalid {} header value: {other:?}",
+                        wire::HEADER_EXECUTABLE
+                    ),
+                }
+            }
+            None => false,
+        };
+        let bytes = response.bytes()?.to_vec();
+        Ok((commit_id, file_id, executable, bytes))
+    }
+
+    pub fn forge_log(&self, revset: Option<&str>, limit: usize) -> Result<LogResponse> {
+        let mut query = Vec::new();
+        if let Some(revset) = revset {
+            query.push(("revset", revset.to_string()));
+        }
+        query.push(("limit", limit.to_string()));
+        let url = self.forge_url(&["api", "log"], &query)?;
+        let response = Self::check(self.send(self.http.get(url))?, "log")?;
+        response.json().context("decode log response")
+    }
+
+    pub fn forge_diff(
+        &self,
+        from_rev: Option<&str>,
+        to_rev: &str,
+        path: Option<&str>,
+    ) -> Result<DiffResponse> {
+        let mut query = Vec::new();
+        if let Some(from_rev) = from_rev {
+            query.push(("from", from_rev.to_string()));
+        }
+        query.push(("to", to_rev.to_string()));
+        if let Some(path) = path {
+            query.push(("path", path.to_string()));
+        }
+        let url = self.forge_url(&["api", "diff"], &query)?;
+        let response = Self::check(self.send(self.http.get(url))?, "diff")?;
+        response.json().context("decode diff response")
+    }
+
+    pub fn forge_search(
+        &self,
+        rev: &str,
+        query_text: &str,
+        path: Option<&str>,
+        regex: bool,
+        limit: usize,
+    ) -> Result<SearchResponse> {
+        let mut query = vec![("rev", rev.to_string()), ("q", query_text.to_string())];
+        if let Some(path) = path {
+            query.push(("path", path.to_string()));
+        }
+        query.push(("regex", regex.to_string()));
+        query.push(("limit", limit.to_string()));
+        let url = self.forge_url(&["api", "search"], &query)?;
+        let response = Self::check(self.send(self.http.get(url))?, "search")?;
+        response.json().context("decode search response")
+    }
+
+    pub fn forge_workspaces(&self) -> Result<ListWorkspacesResponse> {
+        let url = self.forge_url(&["api", "workspaces"], &[])?;
+        let response = Self::check(self.send(self.http.get(url))?, "list workspaces")?;
+        response.json().context("decode workspaces response")
+    }
+
+    pub fn forge_workspace(&self, name: &str) -> Result<WorkspaceSummary> {
+        let url = self.forge_url(&["api", "workspaces", name], &[])?;
+        let response = Self::check(self.send(self.http.get(url))?, "get workspace")?;
+        response.json().context("decode workspace response")
+    }
+
+    pub fn forge_bookmarks(&self) -> Result<ListBookmarksResponse> {
+        let url = self.forge_url(&["api", "bookmarks"], &[])?;
+        let response = Self::check(self.send(self.http.get(url))?, "list bookmarks")?;
+        response.json().context("decode bookmarks response")
+    }
+
+    fn post_workspace_json<T: serde::Serialize>(
+        &self,
+        workspace: &str,
+        action: &str,
+        request: &T,
+        what: &str,
+    ) -> Result<SnapshotResponse> {
+        let url = self.forge_url(&["api", "workspaces", workspace, action], &[])?;
+        let response = Self::check(self.send(self.http.post(url).json(request))?, what)?;
+        response.json().context("decode snapshot response")
+    }
+
+    pub fn forge_snapshot(
+        &self,
+        workspace: &str,
+        req: &SnapshotRequest,
+    ) -> Result<SnapshotResponse> {
+        self.post_workspace_json(workspace, "snapshot", req, "snapshot workspace")
+    }
+
+    pub fn forge_new_commit(
+        &self,
+        workspace: &str,
+        req: &NewCommitRequest,
+    ) -> Result<SnapshotResponse> {
+        self.post_workspace_json(workspace, "new", req, "create workspace commit")
+    }
+
+    pub fn forge_describe(
+        &self,
+        workspace: &str,
+        req: &DescribeRequest,
+    ) -> Result<SnapshotResponse> {
+        self.post_workspace_json(workspace, "describe", req, "describe workspace")
+    }
+
+    pub fn forge_squash(&self, workspace: &str, req: &SquashRequest) -> Result<SnapshotResponse> {
+        self.post_workspace_json(workspace, "squash", req, "squash workspace")
+    }
+
+    pub fn forge_rebase(&self, workspace: &str, req: &RebaseRequest) -> Result<SnapshotResponse> {
+        self.post_workspace_json(workspace, "rebase", req, "rebase workspace")
+    }
+
+    pub fn forge_set_bookmark(&self, name: &str, rev: &str) -> Result<()> {
+        let mut segments = vec!["api", "bookmarks"];
+        segments.extend(name.split('/'));
+        let url = self.forge_url(&segments, &[])?;
+        let body = SetBookmarkRequest {
+            rev: rev.to_string(),
+        };
+        let _ = Self::check(self.send(self.http.post(url).json(&body))?, "set bookmark")?;
+        Ok(())
+    }
+
+    pub fn forge_delete_bookmark(&self, name: &str) -> Result<()> {
+        let mut segments = vec!["api", "bookmarks"];
+        segments.extend(name.split('/'));
+        let url = self.forge_url(&segments, &[])?;
+        let _ = Self::check(self.send(self.http.delete(url))?, "delete bookmark")?;
+        Ok(())
+    }
+
+    pub fn forge_land(&self, req: &LandRequest) -> Result<LandResponse> {
+        let url = self.forge_url(&["api", "land"], &[])?;
+        let response = self.send(self.http.post(url).json(req))?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            let body = response.text().unwrap_or_default();
+            if let Ok(conflict) = serde_json::from_str::<LandConflictBody>(&body) {
+                let paths = if conflict.conflicted_paths.is_empty() {
+                    "(none listed)".to_string()
+                } else {
+                    conflict.conflicted_paths.join(", ")
+                };
+                bail!(
+                    "land failed: HTTP 409 — {} (conflicted paths: {paths})",
+                    conflict.error
+                );
+            }
+            let detail = serde_json::from_str::<wire::ErrorBody>(&body)
+                .map(|parsed| parsed.error)
+                .unwrap_or(body);
+            bail!("land failed: HTTP 409 — {detail}");
+        }
+        let response = Self::check(response, "land")?;
+        response.json().context("decode land response")
+    }
 }
 
 // ─── Forge control plane ──────────────────────────────────────────────────────
@@ -1050,6 +1373,16 @@ fn header_id(response: &reqwest::blocking::Response, header: &str) -> Result<Vec
         .to_str()
         .map_err(|e| anyhow!("{header} header is not text: {e}"))?;
     from_hex(value).with_context(|| format!("{header} header is not hex"))
+}
+
+fn header_text(response: &reqwest::blocking::Response, header: &str) -> Result<String> {
+    let value = response
+        .headers()
+        .get(header)
+        .ok_or_else(|| anyhow!("server response is missing the {header} header"))?
+        .to_str()
+        .map_err(|e| anyhow!("{header} header is not text: {e}"))?;
+    Ok(value.to_string())
 }
 
 fn heads_state_from_body(body: wire::HeadsBody) -> Result<HeadsState> {
@@ -1956,63 +2289,76 @@ mod tests {
         let mut writer = stream.try_clone().expect("clone stream");
         let mut reader = BufReader::new(stream);
 
-        let mut request_line = String::new();
-        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-            return;
-        }
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or_default().to_string();
-        let path = parts.next().unwrap_or_default().to_string();
-
-        let mut identity = None;
-        let mut content_length = 0usize;
         loop {
-            let mut header = String::new();
-            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            let mut request_line = String::new();
+            match reader.read_line(&mut request_line) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_string();
+            let path = parts.next().unwrap_or_default().to_string();
+            if method.is_empty() {
                 return;
             }
-            let header = header.trim_end();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':') {
-                if name.eq_ignore_ascii_case("x-tandem-as") {
-                    identity = Some(value.trim().to_string());
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse().unwrap_or(0);
+
+            let mut identity = None;
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+                let header = header.trim_end();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("x-tandem-as") {
+                        identity = Some(value.trim().to_string());
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
                 }
             }
-        }
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 && reader.read_exact(&mut body).is_err() {
-            return;
-        }
-        requests.lock().unwrap().push(ForgeRequest {
-            method: method.clone(),
-            path: path.clone(),
-            identity,
-            body: String::from_utf8_lossy(&body).into_owned(),
-        });
+            let mut body = vec![0u8; content_length];
+            if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            requests.lock().unwrap().push(ForgeRequest {
+                method: method.clone(),
+                path: path.clone(),
+                identity,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
 
-        let (status, response_body) = responses
-            .get(&(method, path))
-            .cloned()
-            .unwrap_or_else(|| (404, br#"{"error":"not found"}"#.to_vec()));
-        let reason = match status {
-            200 => "OK",
-            201 => "Created",
-            204 => "No Content",
-            403 => "Forbidden",
-            404 => "Not Found",
-            _ => "Status",
-        };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            response_body.len()
-        );
-        let _ = writer.write_all(response.as_bytes());
-        let _ = writer.write_all(&response_body);
-        let _ = writer.flush();
+            let (status, response_body) = responses
+                .get(&(method, path))
+                .cloned()
+                .unwrap_or_else(|| (404, br#"{"error":"not found"}"#.to_vec()));
+            let reason = match status {
+                200 => "OK",
+                201 => "Created",
+                204 => "No Content",
+                403 => "Forbidden",
+                404 => "Not Found",
+                409 => "Conflict",
+                _ => "Status",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                response_body.len()
+            );
+            if writer.write_all(response.as_bytes()).is_err()
+                || writer.write_all(&response_body).is_err()
+                || writer.flush().is_err()
+            {
+                return;
+            }
+        }
     }
 
     #[test]
@@ -2129,5 +2475,237 @@ mod tests {
         let body: ImportLocalGitRequest = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(body.path, "/tmp/repo");
         assert_eq!(body.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn fetch_objects_batch_decodes_and_caches_found_items() {
+        let file_id = vec![0x11; 20];
+        let missing_id = vec![0x22; 20];
+        let items = vec![
+            wire::FetchObjectItem {
+                kind: KIND_FILE,
+                id: file_id.clone(),
+                data: Some(b"hello".to_vec()),
+            },
+            wire::FetchObjectItem {
+                kind: wire::KIND_TREE,
+                id: missing_id.clone(),
+                data: None,
+            },
+        ];
+        let body = wire::encode_fetch_response(&items);
+        let server = CountingServer::start(HashMap::from([("/api/objects:fetch".into(), body)]));
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let cache = Arc::new(DiskCache::open(tmp.path()));
+        let client = TandemClient::connect_with_cache(
+            &server.addr,
+            &[],
+            Some(cache.clone()),
+            Some("readonly"),
+        )
+        .expect("connect");
+        let keys = vec![
+            wire::FetchObjectKey {
+                kind: KIND_FILE,
+                id: file_id.clone(),
+            },
+            wire::FetchObjectKey {
+                kind: wire::KIND_TREE,
+                id: missing_id.clone(),
+            },
+        ];
+        let fetched = client.fetch_objects_batch(&keys).expect("fetch batch");
+        assert_eq!(fetched, items);
+        assert_eq!(cache.get("file", &file_id), Some(b"hello".to_vec()));
+        assert!(cache.get("tree", &missing_id).is_none());
+        assert!(client.has_cached_object(KIND_FILE, &file_id));
+        assert_eq!(
+            client.get_cached_object(KIND_FILE, &file_id),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(client.requests_sent(), 2, "handshake plus one fetch");
+        assert_eq!(server.requests(), 2);
+        assert_eq!(server.identities(), vec!["readonly", "readonly"]);
+    }
+
+    #[test]
+    fn prefetch_tree_populates_cache_and_returns_items() {
+        let commit_id = to_hex(&[0xaa; 20]);
+        let tree_id = to_hex(&[0xbb; 20]);
+        let file_id = vec![0x12; 20];
+        let symlink_id = vec![0x34; 20];
+        let items = vec![
+            wire::FetchObjectItem {
+                kind: KIND_FILE,
+                id: file_id.clone(),
+                data: Some(b"file bytes".to_vec()),
+            },
+            wire::FetchObjectItem {
+                kind: wire::KIND_SYMLINK,
+                id: symlink_id.clone(),
+                data: Some(b"target/path".to_vec()),
+            },
+        ];
+        let server = CountingServer::start_with_headers(
+            HashMap::from([(
+                "/api/trees:prefetch".into(),
+                wire::encode_fetch_response(&items),
+            )]),
+            format!(
+                "{}: {}\r\n{}: {}\r\n",
+                wire::HEADER_COMMIT_ID,
+                commit_id,
+                wire::HEADER_TREE_ID,
+                tree_id
+            ),
+        );
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let cache = Arc::new(DiskCache::open(tmp.path()));
+        let client = TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None)
+            .expect("connect");
+        let result = client
+            .prefetch_tree("main", &["src".to_string()], &["deadbeef".to_string()])
+            .expect("prefetch");
+        assert_eq!(result.commit_id, commit_id);
+        assert_eq!(result.tree_id, tree_id);
+        assert_eq!(result.items, items);
+        assert_eq!(cache.get("file", &file_id), Some(b"file bytes".to_vec()));
+        assert_eq!(
+            cache.get("symlink", &symlink_id),
+            Some(b"target/path".to_vec())
+        );
+        assert_eq!(client.requests_sent(), 2, "handshake plus prefetch");
+        assert_eq!(server.requests(), 2);
+    }
+
+    #[test]
+    fn forge_url_preserves_a_repository_path_prefix() {
+        let client = TandemClient {
+            http: build_http_client(Some(REQUEST_TIMEOUT)).unwrap(),
+            target: ConnectorTarget::parse("http://127.0.0.1:1234/repos/project").unwrap(),
+            as_identity: None,
+            repo_info: RepoInfoResponse::default(),
+            injected_rtt: Duration::ZERO,
+            cache: None,
+            requests_sent: AtomicU64::new(0),
+            preparation: Default::default(),
+        };
+        let url = client
+            .forge_url(&["api", "tree"], &[("rev", "main".to_string())])
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:1234/repos/project/api/tree?rev=main"
+        );
+    }
+
+    #[test]
+    fn forge_tree_and_search_use_encoded_query_parameters() {
+        use jj_tandem_protocol::forge::{
+            SearchMatch, SearchResponse, TreeEntry, TreeEntryKind, TreeListResponse,
+        };
+
+        let tree = TreeListResponse {
+            commit_id: "cc".repeat(20),
+            change_id: "dd".repeat(16),
+            tree_id: "ee".repeat(20),
+            entries: vec![TreeEntry {
+                path: "src/lib.rs".to_string(),
+                kind: TreeEntryKind::File,
+                id: Some("ff".repeat(20)),
+                executable: false,
+                conflict: false,
+            }],
+        };
+        let search = SearchResponse {
+            commit_id: "cc".repeat(20),
+            query: "needle".to_string(),
+            matches: vec![SearchMatch {
+                path: "src/lib.rs".to_string(),
+                line_number: 3,
+                line: "let needle = 1;".to_string(),
+            }],
+            truncated: false,
+        };
+        let server = ForgeServer::start(HashMap::from([
+            (
+                ("GET".to_string(), "/api/info".to_string()),
+                (200, serde_json::to_vec(&repo_info_body()).unwrap()),
+            ),
+            (
+                (
+                    "GET".to_string(),
+                    "/api/tree?rev=main&path=src&sparse=src&sparse=docs".to_string(),
+                ),
+                (200, serde_json::to_vec(&tree).unwrap()),
+            ),
+            (
+                (
+                    "GET".to_string(),
+                    "/api/search?rev=main&q=needle&path=src&regex=true&limit=10".to_string(),
+                ),
+                (200, serde_json::to_vec(&search).unwrap()),
+            ),
+        ]));
+        let client = TandemClient::connect_with_cache(&server.addr, &[], None, Some("readonly"))
+            .expect("connect");
+        let actual_tree = client
+            .forge_tree(
+                "main",
+                Some("src"),
+                &["src".to_string(), "docs".to_string()],
+            )
+            .expect("tree");
+        assert_eq!(actual_tree, tree);
+        let actual_search = client
+            .forge_search("main", "needle", Some("src"), true, 10)
+            .expect("search");
+        assert_eq!(actual_search, search);
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests
+            .iter()
+            .all(|req| req.identity.as_deref() == Some("readonly")));
+        assert_eq!(
+            requests[1].path,
+            "/api/tree?rev=main&path=src&sparse=src&sparse=docs"
+        );
+    }
+
+    #[test]
+    fn forge_land_409_surfaces_conflict_detail_and_paths() {
+        let body = LandConflictBody {
+            error: "landing would conflict".to_string(),
+            conflicted_paths: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+        };
+        let server = ForgeServer::start(HashMap::from([
+            (
+                ("GET".to_string(), "/api/info".to_string()),
+                (200, serde_json::to_vec(&repo_info_body()).unwrap()),
+            ),
+            (
+                ("POST".to_string(), "/api/land".to_string()),
+                (409, serde_json::to_vec(&body).unwrap()),
+            ),
+        ]));
+        let client =
+            TandemClient::connect_with_cache(&server.addr, &[], None, None).expect("connect");
+        let request = LandRequest {
+            source: "ws".to_string(),
+            target_bookmark: Some("main".to_string()),
+            allow_conflicts: Some(false),
+            message: None,
+        };
+        let error = client.forge_land(&request).expect_err("conflict");
+        let message = format!("{error:#}");
+        assert!(message.contains("409"), "{message}");
+        assert!(message.contains("landing would conflict"), "{message}");
+        assert!(message.contains("src/a.rs"), "{message}");
+        assert!(message.contains("src/b.rs"), "{message}");
+        let requests = server.take_requests();
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/api/land");
+        let sent: LandRequest = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(sent, request);
     }
 }
