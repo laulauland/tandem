@@ -5,6 +5,7 @@ pub mod control;
 pub mod forge;
 mod http;
 mod logging;
+pub mod openapi;
 mod process;
 pub mod tailscale;
 mod writer;
@@ -20,10 +21,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jj_tandem_protocol::forge::{
-    DescribeRequest, DiffResponse, LandRequest, LandResponse, ListBookmarksResponse,
-    ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
-    SearchResponse, SnapshotRequest, SnapshotResponse, SquashRequest, TreeListResponse,
-    WorkspaceSummary,
+    CheckRun, DescribeRequest, DiffResponse, LandRequest, LandResponse, ListBookmarksResponse,
+    ListChecksResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest,
+    RebaseRequest, ReportCheckRequest, SearchResponse, SnapshotRequest, SnapshotResponse,
+    SquashRequest, TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
 use jj_tandem_repository::{MalformedId, NotFound, PublishAuthority, Repository, UpdateResult, ScopeDenied};
@@ -426,6 +427,19 @@ impl Server {
 
     pub fn land_sync(&self, req: LandRequest, authority: &PublishAuthority) -> Result<LandResponse> {
         self.repository.land_sync(req, authority)
+    }
+
+    pub fn report_check_sync(&self, req: ReportCheckRequest, reporter: String) -> Result<CheckRun> {
+        self.repository.report_check_sync(req, reporter)
+    }
+
+    pub fn list_checks_sync(
+        &self,
+        change_id: Option<&str>,
+        commit_id: Option<&str>,
+        rev: Option<&str>,
+    ) -> Result<ListChecksResponse> {
+        self.repository.list_checks_sync(change_id, commit_id, rev)
     }
 }
 

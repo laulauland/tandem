@@ -719,3 +719,136 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
         "refused conflicting land must not add agent-2's file to main"
     );
 }
+
+#[test]
+fn ci_checks_report_list_permissions_and_openapi() {
+    let harness = ForgeHarness::start_with_monorepo();
+    let admin_base_url = format!("http://{}/repos/monorepo", harness.addr());
+    let client = TandemClient::connect_with_cache(&admin_base_url, &[], None, None)
+        .expect("connect admin client");
+    let snapshot = client
+        .forge_snapshot(
+            "agent-ci",
+            &SnapshotRequest {
+                expected_version: Some(0),
+                base_rev: Some("main".to_string()),
+                description: Some("agent-ci check fixture".to_string()),
+                sparse_paths: None,
+                changes: vec![upsert_change(
+                    &client,
+                    "services/api/main.rs",
+                    &agent_main_bytes(9),
+                )],
+            },
+        )
+        .expect("snapshot agent-ci");
+    let landed = parse_json(
+        &harness.run(&[
+            "land",
+            "workspace:agent-ci",
+            "--into",
+            "main",
+            "--server",
+            &harness.repo_url,
+            "--json",
+        ]),
+        "land agent-ci onto main",
+    );
+    assert_eq!(landed["changeId"], snapshot.change_id);
+    let landed_commit = landed["landedCommitId"]
+        .as_str()
+        .expect("landed commit id")
+        .to_string();
+
+    let report = parse_json(
+        &harness.run_with_env(
+            &[
+                "checks",
+                "report",
+                "--server",
+                &harness.repo_url,
+                "--name",
+                "unit",
+                "--status",
+                "passed",
+                "--rev",
+                "main",
+                "--summary",
+                "all green",
+                "--json",
+            ],
+            &[("TANDEM_AS", "ci")],
+        ),
+        "td checks report as ci",
+    );
+    assert_eq!(report["name"], "unit");
+    assert_eq!(report["status"], "passed");
+    assert_eq!(report["reporter"], "local:ci");
+    assert_eq!(report["summary"], "all green");
+    assert_eq!(report["changeId"], snapshot.change_id);
+    assert_eq!(report["commitId"], landed_commit);
+
+    for identity in ["readonly", "workspace:agent-1"] {
+        let denied = harness.run_with_env(
+            &[
+                "checks",
+                "report",
+                "--server",
+                &harness.repo_url,
+                "--name",
+                "unit",
+                "--status",
+                "passed",
+                "--rev",
+                "main",
+                "--summary",
+                "should not land",
+            ],
+            &[("TANDEM_AS", identity)],
+        );
+        assert!(
+            !denied.status.success(),
+            "checks report as {identity} unexpectedly succeeded"
+        );
+        let stderr = common::stderr_str(&denied);
+        assert!(
+            stderr.contains("403") && stderr.contains("cannot report CI checks"),
+            "checks report refusal as {identity} should name 403:\n{stderr}"
+        );
+    }
+
+    let listed = parse_json(
+        &harness.run(&[
+            "checks",
+            "list",
+            "--server",
+            &harness.repo_url,
+            "--rev",
+            "main",
+            "--json",
+        ]),
+        "td checks list --json",
+    );
+    let checks = listed["checks"].as_array().expect("checks array");
+    assert_eq!(checks.len(), 1, "listed checks: {listed}");
+    assert_eq!(checks[0]["name"], "unit");
+    assert_eq!(checks[0]["status"], "passed");
+    assert_eq!(checks[0]["reporter"], "local:ci");
+    assert_eq!(checks[0]["summary"], "all green");
+    assert_eq!(checks[0]["changeId"], snapshot.change_id);
+    assert_eq!(checks[0]["commitId"], landed_commit);
+
+    let openapi = get_json(harness.addr(), "/api/openapi.json");
+    assert_eq!(openapi["openapi"], "3.1.0");
+    for path in [
+        "/api/checks",
+        "/api/land",
+        "/api/trees:prefetch",
+        "/api/workspaces/{id}/snapshot",
+    ] {
+        assert!(
+            openapi["paths"].get(path).is_some(),
+            "OpenAPI document is missing path {path}"
+        );
+    }
+}

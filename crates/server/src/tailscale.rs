@@ -149,6 +149,7 @@ pub fn resolve_peer_authority(
                 role: ForgeRole::ReadOnly,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: true,
             }],
         ));
     }
@@ -166,6 +167,7 @@ pub fn resolve_peer_authority(
                 role: ForgeRole::Workspace,
                 repos: vec!["*".to_string()],
                 workspace: Some(node),
+                status_write: false,
             }],
         ));
     }
@@ -177,6 +179,7 @@ pub fn resolve_peer_authority(
                 role: ForgeRole::Admin,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: true,
             }],
         ));
     }
@@ -500,6 +503,7 @@ mod tests {
                 role: ForgeRole::Admin,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: false,
             }]
         );
         let (authority, matched) = resolve_peer_authority(&admin, Some("monorepo")).unwrap();
@@ -614,6 +618,7 @@ mod tests {
                 role: ForgeRole::ReadOnly,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: true,
             }]
         );
 
@@ -626,6 +631,7 @@ mod tests {
                 role: ForgeRole::Workspace,
                 repos: vec!["*".to_string()],
                 workspace: Some("agent-box".to_string()),
+                status_write: false,
             }]
         );
 
@@ -642,6 +648,7 @@ mod tests {
                 role: ForgeRole::Admin,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: true,
             }]
         );
 
@@ -663,16 +670,19 @@ mod tests {
                     role: ForgeRole::ReadOnly,
                     repos: vec!["*".to_string()],
                     workspace: None,
+                    status_write: false,
                 },
                 ForgeGrant {
                     role: ForgeRole::Workspace,
                     repos: vec!["project".to_string()],
                     workspace: Some("custom".to_string()),
+                    status_write: false,
                 },
                 ForgeGrant {
                     role: ForgeRole::Admin,
                     repos: vec!["admin-only".to_string()],
                     workspace: None,
+                    status_write: false,
                 },
             ],
         };
@@ -698,8 +708,62 @@ mod tests {
                 role: ForgeRole::Workspace,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: false,
             }],
         };
         assert_eq!(resolve_peer_authority(&peer, Some("project")), None);
+    }
+
+    #[test]
+    fn explicit_grants_preserve_status_write_true_and_false() {
+        let peer = TailscalePeer {
+            login_name: None,
+            node_name: "ci-node".to_string(),
+            tags: vec!["tag:ci".to_string()],
+            grants: vec![
+                ForgeGrant {
+                    role: ForgeRole::ReadOnly,
+                    repos: vec!["can-report".to_string()],
+                    workspace: None,
+                    status_write: true,
+                },
+                ForgeGrant {
+                    role: ForgeRole::ReadOnly,
+                    repos: vec!["no-report".to_string()],
+                    workspace: None,
+                    status_write: false,
+                },
+            ],
+        };
+
+        let (authority, matched) =
+            resolve_peer_authority(&peer, Some("can-report")).unwrap();
+        assert_eq!(authority, Authority::ReadOnly);
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].status_write);
+        let context = crate::auth::PeerContext {
+            identity: "ci-node".to_string(),
+            node_name: Some("ci-node".to_string()),
+            auth_mode: "tailscale",
+            authority,
+            grants: matched,
+        };
+        assert!(context.can_write_checks());
+        assert!(context.to_whoami().can_write_checks);
+
+        let (authority, matched) =
+            resolve_peer_authority(&peer, Some("no-report")).unwrap();
+        assert_eq!(authority, Authority::ReadOnly);
+        assert_eq!(matched.len(), 1);
+        assert!(!matched[0].status_write);
+        let context = crate::auth::PeerContext {
+            identity: "ci-node".to_string(),
+            node_name: Some("ci-node".to_string()),
+            auth_mode: "tailscale",
+            authority,
+            grants: matched,
+        };
+        assert!(!context.can_write_checks());
+        assert!(!context.to_whoami().can_write_checks);
     }
 }

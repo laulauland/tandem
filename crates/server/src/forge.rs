@@ -573,6 +573,7 @@ pub fn router(server: Arc<ForgeServer>) -> Router {
         .route("/architecture", get(architecture))
         .route("/site.css", get(site_css))
         .route("/api/whoami", get(whoami))
+        .route("/api/openapi.json", get(openapi_json))
         .route("/api/repos", get(list_repos).post(create_repo))
         .route("/api/repos/{name}", delete(delete_repo))
         .route("/api/repos/{name}/import-local", post(import_local_repo))
@@ -762,6 +763,15 @@ async fn whoami(State(server): State<Arc<ForgeServer>>, request: Request) -> For
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
     Ok(Json(context.to_whoami()).into_response())
+}
+
+async fn openapi_json(
+    State(server): State<Arc<ForgeServer>>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let _context = authenticate(&server, connect_info, &headers, None).await?;
+    Ok(Json(crate::openapi::openapi_document()).into_response())
 }
 
 async fn list_repos(
@@ -1101,7 +1111,9 @@ async fn forward_repository(
         ForgeError::bad_request(format!("invalid forwarded repository URI: {error}"))
     })?;
     *request.uri_mut() = uri;
-    request.extensions_mut().insert(context.authority);
+    let authority = context.authority.clone();
+    request.extensions_mut().insert(authority);
+    request.extensions_mut().insert(context);
     use tower::ServiceExt as _;
     let response = crate::http::router(engine)
         .oneshot(request)
@@ -1122,7 +1134,10 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{HeaderMap, Method, Request as HttpRequest, StatusCode};
-    use jj_tandem_protocol::forge::{ForgeGrant, ForgeRole, WhoAmIResponse};
+    use jj_tandem_protocol::forge::{
+        CheckRun, CheckStatus, ForgeGrant, ForgeRole, ListChecksResponse, SnapshotResponse,
+        WhoAmIResponse,
+    };
     use jj_tandem_protocol::hex::to_hex;
     use jj_tandem_repository::protos::simple_op_store::{Operation, View};
     use jj_tandem_repository::protos::simple_store::{tree_value, Commit, Tree};
@@ -1175,6 +1190,7 @@ mod tests {
             role,
             repos: repos.iter().map(|repo| (*repo).to_string()).collect(),
             workspace: workspace.map(str::to_string),
+            status_write: false,
         }
     }
 
@@ -1901,6 +1917,278 @@ mod tests {
         drop(reused);
         assert_eq!(slots.evict_idle(), 2);
         assert_eq!(slots.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn openapi_document_is_served_and_covers_control_and_repository_routes() {
+        let harness = harness();
+        let (status, body) = call_simple(
+            &harness.router,
+            Method::GET,
+            "/api/openapi.json",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(doc["openapi"], "3.1.0");
+        assert!(doc["info"]["title"].is_string());
+        assert!(doc["info"]["version"].is_string());
+        for path in [
+            "/healthz",
+            "/api/whoami",
+            "/api/repos",
+            "/api/repos/{name}",
+            "/api/repos/{name}/import-local",
+            "/api/openapi.json",
+            "/api/land",
+            "/api/checks",
+            "/api/workspaces/{id}/snapshot",
+            "/api/trees:prefetch",
+            "/api/search",
+        ] {
+            assert!(
+                doc["paths"].get(path).is_some(),
+                "OpenAPI document is missing path {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_none_ci_identity_reports_checks_through_forge_router() {
+        let harness = harness();
+        let router = &harness.router;
+
+        let (status, body) = call_simple(
+            router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "project"})),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create repo: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (status, body) = call_simple(
+            router,
+            Method::POST,
+            "/repos/project/api/workspaces/ws/snapshot",
+            Some(serde_json::json!({
+                "description": "seed",
+                "changes": [{
+                    "path": "hello.txt",
+                    "action": "upsert",
+                    "contentBase64": "aGVsbG8K"
+                }]
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "snapshot: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let snapshot: SnapshotResponse = serde_json::from_slice(&body).unwrap();
+
+        let (status, body) = call_simple(
+            router,
+            Method::GET,
+            "/api/whoami",
+            None,
+            &[("x-tandem-as", "ci")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let who: WhoAmIResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(who.identity, "local:ci");
+        assert_eq!(who.role, ForgeRole::ReadOnly);
+        assert!(who.can_write_checks);
+        assert_eq!(who.grants.len(), 1);
+        assert!(who.grants[0].status_write);
+
+        let (status, body) = call_simple(
+            router,
+            Method::POST,
+            "/repos/project/api/checks",
+            Some(serde_json::json!({
+                "name": "lint",
+                "changeId": snapshot.change_id,
+                "commitId": snapshot.commit_id,
+                "status": "passed"
+            })),
+            &[("x-tandem-as", "ci")],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "report check: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let run: CheckRun = serde_json::from_slice(&body).unwrap();
+        assert_eq!(run.name, "lint");
+        assert_eq!(run.reporter, "local:ci");
+        assert_eq!(run.status, CheckStatus::Passed);
+
+        let (status, body) = call_simple(
+            router,
+            Method::GET,
+            "/repos/project/api/checks?rev=workspace:ws",
+            None,
+            &[("x-tandem-as", "readonly")],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "list checks: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let listed: ListChecksResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listed.checks.len(), 1);
+        assert_eq!(listed.checks[0].name, "lint");
+        assert_eq!(listed.checks[0].reporter, "local:ci");
+    }
+
+    #[tokio::test]
+    async fn tailscale_tag_ci_reports_checks_as_peer_identity() {
+        let mut peers = HashMap::new();
+        let admin = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 21)), 4000);
+        let ci = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 22)), 4000);
+        peers.insert(
+            admin.ip(),
+            tailscale_peer(
+                Some("admin@example.com"),
+                "admin-node",
+                vec![grant(ForgeRole::Admin, &["*"], None)],
+            ),
+        );
+        peers.insert(
+            ci.ip(),
+            TailscalePeer {
+                login_name: None,
+                node_name: "ci-node".to_string(),
+                tags: vec!["tag:ci".to_string()],
+                grants: Vec::new(),
+            },
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let bucket = dir.path().join("bucket");
+        let forge = ForgeServer::new(
+            cache_root.clone(),
+            bucket.to_string_lossy().to_string(),
+            AuthMode::Tailscale {
+                resolver: Arc::new(MapResolver { peers }),
+                cap_key: DEFAULT_CAP_KEY.to_string(),
+            },
+        )
+        .unwrap();
+        let harness = harness_with_forge(forge, dir, cache_root);
+        let router = &harness.router;
+
+        let (status, body) = call_with_peer(
+            router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "project"})),
+            admin,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create repo: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (status, body) = call_with_peer(
+            router,
+            Method::POST,
+            "/repos/project/api/workspaces/ws/snapshot",
+            Some(serde_json::json!({
+                "description": "seed",
+                "changes": [{
+                    "path": "hello.txt",
+                    "action": "upsert",
+                    "contentBase64": "aGVsbG8K"
+                }]
+            })),
+            admin,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "snapshot: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let snapshot: SnapshotResponse = serde_json::from_slice(&body).unwrap();
+
+        let (status, body) =
+            call_with_peer(router, Method::GET, "/api/whoami", None, ci).await;
+        assert_eq!(status, StatusCode::OK);
+        let who: WhoAmIResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(who.identity, "ci-node");
+        assert_eq!(who.role, ForgeRole::ReadOnly);
+        assert!(who.can_write_checks);
+        assert_eq!(who.grants.len(), 1);
+        assert!(who.grants[0].status_write);
+
+        let (status, body) = call_with_peer(
+            router,
+            Method::POST,
+            "/repos/project/api/checks",
+            Some(serde_json::json!({
+                "name": "lint",
+                "changeId": snapshot.change_id,
+                "commitId": snapshot.commit_id,
+                "status": "passed",
+                "summary": "all good"
+            })),
+            ci,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "report check: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let run: CheckRun = serde_json::from_slice(&body).unwrap();
+        assert_eq!(run.name, "lint");
+        assert_eq!(run.reporter, "ci-node");
+        assert_eq!(run.status, CheckStatus::Passed);
+        assert_eq!(run.change_id, snapshot.change_id);
+        assert_eq!(run.commit_id, snapshot.commit_id);
+
+        let (status, body) = call_with_peer(
+            router,
+            Method::GET,
+            "/repos/project/api/checks?rev=workspace:ws",
+            None,
+            ci,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "list checks: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let listed: ListChecksResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listed.checks.len(), 1);
+        assert_eq!(listed.checks[0].name, "lint");
+        assert_eq!(listed.checks[0].reporter, "ci-node");
     }
 
     #[tokio::test]

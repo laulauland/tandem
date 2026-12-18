@@ -17,6 +17,7 @@ mod prepared;
 pub use prepared::PreparedPublishError;
 mod authority;
 mod bucket;
+mod checks;
 mod faults;
 mod forge_api;
 mod repair;
@@ -97,6 +98,8 @@ pub struct Repository {
     /// Durable per-workspace shard metadata, mirrored from
     /// `workspaces/<name>.json` in the bucket.
     workspace_shards: Mutex<BTreeMap<String, WorkspaceShard>>,
+    /// Serializes check metadata read-modify-write when the bucket has no CAS.
+    checks_lock: Mutex<()>,
     /// Wake-ups for every `/api/events` subscriber.
     heads_events: broadcast::Sender<u64>,
     /// Forge events for HTTP/SSE subscribers (heads, workspaces, landings).
@@ -558,6 +561,7 @@ impl Repository {
             lock: Mutex::new(()),
             workspace_locks: Mutex::new(HashMap::new()),
             workspace_shards: Mutex::new(BTreeMap::new()),
+            checks_lock: Mutex::new(()),
             heads_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
             forge_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
         };

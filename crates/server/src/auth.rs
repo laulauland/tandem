@@ -119,6 +119,10 @@ pub struct PeerContext {
 }
 
 impl PeerContext {
+    pub fn can_write_checks(&self) -> bool {
+        self.authority.is_admin() || self.grants.iter().any(|grant| grant.status_write)
+    }
+
     pub fn to_whoami(&self) -> WhoAmIResponse {
         let mut repos: Vec<String> = Vec::new();
         for grant in &self.grants {
@@ -139,6 +143,7 @@ impl PeerContext {
             workspace: self.authority.workspace_name().map(str::to_string),
             repos,
             grants: self.grants.clone(),
+            can_write_checks: self.can_write_checks(),
         }
     }
 }
@@ -148,7 +153,23 @@ fn wildcard_grant(role: ForgeRole, workspace: Option<String>) -> Vec<ForgeGrant>
         role,
         repos: vec!["*".to_string()],
         workspace,
+        status_write: false,
     }]
+}
+
+fn local_ci_context() -> PeerContext {
+    PeerContext {
+        identity: "local:ci".to_string(),
+        node_name: None,
+        auth_mode: "none",
+        authority: Authority::ReadOnly,
+        grants: vec![ForgeGrant {
+            role: ForgeRole::ReadOnly,
+            repos: vec!["*".to_string()],
+            workspace: None,
+            status_write: true,
+        }],
+    }
 }
 
 fn local_context(identity: String, node_name: Option<String>, authority: Authority) -> PeerContext {
@@ -204,6 +225,7 @@ pub async fn authenticate_request(
                     None,
                     Authority::ReadOnly,
                 )),
+                "ci" => Ok(local_ci_context()),
                 other => {
                     if let Some(workspace) = other.strip_prefix("workspace:") {
                         let workspace = workspace.trim();
@@ -398,6 +420,7 @@ mod tests {
             role: ForgeRole::Workspace,
             repos: vec!["project".into(), "monorepo".into()],
             workspace: Some("ws".into()),
+            status_write: false,
         };
         let ctx = PeerContext {
             identity: "local:ws".into(),
@@ -416,6 +439,7 @@ mod tests {
         assert_eq!(who.repos, vec!["project".to_string(), "monorepo".to_string()]);
         assert_eq!(who.role, ForgeRole::Workspace);
         assert_eq!(who.workspace.as_deref(), Some("ws"));
+        assert!(!who.can_write_checks);
 
         let empty = PeerContext {
             identity: "empty".into(),
@@ -425,6 +449,59 @@ mod tests {
             grants: Vec::new(),
         };
         assert_eq!(empty.to_whoami().repos, vec!["*".to_string()]);
+        assert!(empty.to_whoami().can_write_checks);
+    }
+
+    #[test]
+    fn can_write_checks_honors_admin_and_explicit_status_write_grants() {
+        let admin = local_context("local".to_string(), None, Authority::Admin);
+        assert!(admin.can_write_checks());
+        assert!(admin.to_whoami().can_write_checks);
+
+        let readonly_without = PeerContext {
+            identity: "ci-runner".to_string(),
+            node_name: None,
+            auth_mode: "tailscale",
+            authority: Authority::ReadOnly,
+            grants: vec![ForgeGrant {
+                role: ForgeRole::ReadOnly,
+                repos: vec!["*".to_string()],
+                workspace: None,
+                status_write: false,
+            }],
+        };
+        assert!(!readonly_without.can_write_checks());
+        assert!(!readonly_without.to_whoami().can_write_checks);
+
+        let readonly_with = PeerContext {
+            grants: vec![ForgeGrant {
+                role: ForgeRole::ReadOnly,
+                repos: vec!["*".to_string()],
+                workspace: None,
+                status_write: true,
+            }],
+            ..readonly_without.clone()
+        };
+        assert!(readonly_with.can_write_checks());
+        assert!(readonly_with.to_whoami().can_write_checks);
+
+        let workspace_without = local_context(
+            "local:ws".to_string(),
+            Some("ws".to_string()),
+            Authority::Workspace("ws".to_string()),
+        );
+        assert!(!workspace_without.can_write_checks());
+
+        let workspace_with = PeerContext {
+            grants: vec![ForgeGrant {
+                role: ForgeRole::Workspace,
+                repos: vec!["project".to_string()],
+                workspace: Some("ws".to_string()),
+                status_write: true,
+            }],
+            ..workspace_without
+        };
+        assert!(workspace_with.can_write_checks());
     }
 
     #[tokio::test]
@@ -437,6 +514,8 @@ mod tests {
         assert_eq!(admin.auth_mode, "none");
         assert_eq!(admin.grants.len(), 1);
         assert_eq!(admin.grants[0].repos, vec!["*".to_string()]);
+        assert!(!admin.grants[0].status_write);
+        assert!(admin.can_write_checks());
 
         let mut readonly_headers = HeaderMap::new();
         readonly_headers.insert("x-tandem-as", "readonly".parse().unwrap());
@@ -445,6 +524,26 @@ mod tests {
             .unwrap();
         assert_eq!(readonly.identity, "local:readonly");
         assert_eq!(readonly.authority, Authority::ReadOnly);
+        assert!(!readonly.can_write_checks());
+
+        let mut ci_headers = HeaderMap::new();
+        ci_headers.insert("x-tandem-as", "ci".parse().unwrap());
+        let ci = authenticate_request(&mode, None, &ci_headers, None)
+            .await
+            .unwrap();
+        assert_eq!(ci.identity, "local:ci");
+        assert_eq!(ci.authority, Authority::ReadOnly);
+        assert_eq!(
+            ci.grants,
+            vec![ForgeGrant {
+                role: ForgeRole::ReadOnly,
+                repos: vec!["*".to_string()],
+                workspace: None,
+                status_write: true,
+            }]
+        );
+        assert!(ci.can_write_checks());
+        assert!(ci.to_whoami().can_write_checks);
 
         let mut workspace_headers = HeaderMap::new();
         workspace_headers.insert("x-tandem-as", "workspace:agent-a".parse().unwrap());
@@ -463,8 +562,10 @@ mod tests {
                 role: ForgeRole::Workspace,
                 repos: vec!["*".to_string()],
                 workspace: Some("agent-a".to_string()),
+                status_write: false,
             }]
         );
+        assert!(!workspace.can_write_checks());
 
         for invalid in ["", "root", "workspace:", "workspace:   "] {
             let mut bad = HeaderMap::new();
@@ -507,6 +608,7 @@ mod tests {
             role: ForgeRole::ReadOnly,
             repos: vec!["project".to_string()],
             workspace: None,
+            status_write: false,
         }]))));
         let mode = tailscale_mode(resolver.clone());
         let mut headers = HeaderMap::new();
@@ -536,6 +638,7 @@ mod tests {
             role: ForgeRole::Workspace,
             repos: vec!["project".to_string()],
             workspace: Some("agent-a".to_string()),
+            status_write: false,
         }]))));
         let mode = tailscale_mode(resolver.clone());
         let peer = SocketAddr::new("100.64.0.8".parse().unwrap(), 41000);

@@ -14,6 +14,10 @@ fn default_all_repos() -> Vec<String> {
     vec!["*".to_string()]
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeGrant {
@@ -22,6 +26,8 @@ pub struct ForgeGrant {
     pub repos: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub status_write: bool,
 }
 
 impl ForgeGrant {
@@ -45,6 +51,8 @@ pub struct WhoAmIResponse {
     pub workspace: Option<String>,
     pub repos: Vec<String>,
     pub grants: Vec<ForgeGrant>,
+    #[serde(default)]
+    pub can_write_checks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +393,56 @@ pub struct LandConflictBody {
     pub conflicted_paths: Vec<String>,
 }
 
+// ─── CI Checks ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Queued,
+    Running,
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckRun {
+    pub name: String,
+    pub change_id: String,
+    pub commit_id: String,
+    pub status: CheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub reporter: String,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportCheckRequest {
+    pub name: String,
+    pub change_id: String,
+    pub commit_id: String,
+    pub status: CheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListChecksResponse {
+    pub checks: Vec<CheckRun>,
+}
+
 // ─── Events ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +467,9 @@ pub enum ForgeEvent {
         change_id: String,
         head_version: u64,
     },
+    CheckUpdated {
+        check: CheckRun,
+    },
 }
 
 #[cfg(test)]
@@ -420,6 +481,7 @@ mod tests {
             role: ForgeRole::Workspace,
             repos: repos.iter().map(|repo| (*repo).to_string()).collect(),
             workspace: None,
+            status_write: false,
         }
     }
 
@@ -440,11 +502,13 @@ mod tests {
             role: ForgeRole::Admin,
             repos: vec!["*".to_string(), "team-*".to_string()],
             workspace: Some("ws".to_string()),
+            status_write: true,
         };
         let json = serde_json::to_value(&full).unwrap();
         assert_eq!(json["role"], "admin");
         assert_eq!(json["repos"], serde_json::json!(["*", "team-*"]));
         assert_eq!(json["workspace"], "ws");
+        assert_eq!(json["statusWrite"], true);
         assert_eq!(serde_json::from_value::<ForgeGrant>(json).unwrap(), full);
 
         let minimal: ForgeGrant = serde_json::from_str(r#"{"role":"readonly"}"#).unwrap();
@@ -454,10 +518,33 @@ mod tests {
                 role: ForgeRole::ReadOnly,
                 repos: vec!["*".to_string()],
                 workspace: None,
+                status_write: false,
             }
         );
         let serialized = serde_json::to_value(&minimal).unwrap();
         assert!(serialized.get("workspace").is_none());
+        assert!(serialized.get("statusWrite").is_none());
+    }
+
+    #[test]
+    fn grant_status_write_false_is_omitted_and_true_roundtrips() {
+        let disabled = ForgeGrant {
+            role: ForgeRole::Workspace,
+            repos: vec!["project".to_string()],
+            workspace: None,
+            status_write: false,
+        };
+        let json = serde_json::to_value(&disabled).unwrap();
+        assert!(json.get("statusWrite").is_none());
+        assert_eq!(serde_json::from_value::<ForgeGrant>(json).unwrap(), disabled);
+
+        let enabled: ForgeGrant =
+            serde_json::from_str(r#"{"role":"workspace","statusWrite":true}"#).unwrap();
+        assert!(enabled.status_write);
+        assert_eq!(
+            serde_json::to_value(&enabled).unwrap()["statusWrite"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]
@@ -470,10 +557,18 @@ mod tests {
             workspace: Some("ws".to_string()),
             repos: vec!["project".to_string()],
             grants: vec![grant(&["project"])],
+            can_write_checks: true,
         };
         let json = serde_json::to_string(&who).unwrap();
         assert!(json.contains("\"nodeName\":\"node\""));
+        assert!(json.contains("\"canWriteChecks\":true"));
         assert_eq!(serde_json::from_str::<WhoAmIResponse>(&json).unwrap(), who);
+
+        let who_minimal: WhoAmIResponse = serde_json::from_str(
+            r#"{"identity":"i","nodeName":null,"authMode":"none","role":"readonly","workspace":null,"repos":[],"grants":[]}"#,
+        )
+        .unwrap();
+        assert!(!who_minimal.can_write_checks);
 
         let repos = ListReposResponse {
             repos: vec![RepoSummary {
@@ -897,5 +992,104 @@ mod tests {
         assert_eq!(json["headVersion"], 8);
         assert!(json.get("version").is_none());
         assert_eq!(serde_json::from_value::<ForgeEvent>(json).unwrap(), landed);
+    }
+
+    #[test]
+    fn check_status_serializes_lowercase() {
+        for (status, text) in [
+            (CheckStatus::Queued, "\"queued\""),
+            (CheckStatus::Running, "\"running\""),
+            (CheckStatus::Passed, "\"passed\""),
+            (CheckStatus::Failed, "\"failed\""),
+            (CheckStatus::Cancelled, "\"cancelled\""),
+        ] {
+            assert_eq!(serde_json::to_string(&status).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<CheckStatus>(text).unwrap(),
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn check_dtos_roundtrip_through_json() {
+        let run = CheckRun {
+            name: "ci".to_string(),
+            change_id: "ch".to_string(),
+            commit_id: "c".to_string(),
+            status: CheckStatus::Passed,
+            summary: Some("ok".to_string()),
+            url: Some("https://example.test/run".to_string()),
+            reporter: "runner".to_string(),
+            updated_at: 123,
+            duration_ms: Some(456),
+        };
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json["changeId"], "ch");
+        assert_eq!(json["commitId"], "c");
+        assert_eq!(json["status"], "passed");
+        assert_eq!(json["updatedAt"], 123);
+        assert_eq!(json["durationMs"], 456);
+        assert_eq!(serde_json::from_value::<CheckRun>(json).unwrap(), run);
+
+        let minimal_run: CheckRun = serde_json::from_str(
+            r#"{"name":"ci","changeId":"ch","commitId":"c","status":"queued","reporter":"runner","updatedAt":1}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&minimal_run).unwrap();
+        assert!(json.get("summary").is_none());
+        assert!(json.get("url").is_none());
+        assert!(json.get("durationMs").is_none());
+
+        let report = ReportCheckRequest {
+            name: "ci".to_string(),
+            change_id: "ch".to_string(),
+            commit_id: "c".to_string(),
+            status: CheckStatus::Failed,
+            summary: Some("boom".to_string()),
+            url: None,
+            duration_ms: Some(10),
+        };
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("url").is_none());
+        assert_eq!(json["durationMs"], 10);
+        assert_eq!(
+            serde_json::from_value::<ReportCheckRequest>(json).unwrap(),
+            report
+        );
+
+        let list = ListChecksResponse {
+            checks: vec![run.clone()],
+        };
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(json.contains("\"checks\":["));
+        assert_eq!(
+            serde_json::from_str::<ListChecksResponse>(&json).unwrap(),
+            list
+        );
+    }
+
+    #[test]
+    fn forge_event_check_updated_serializes() {
+        let event = ForgeEvent::CheckUpdated {
+            check: CheckRun {
+                name: "ci".to_string(),
+                change_id: "ch".to_string(),
+                commit_id: "c".to_string(),
+                status: CheckStatus::Running,
+                summary: None,
+                url: None,
+                reporter: "runner".to_string(),
+                updated_at: 9,
+                duration_ms: None,
+            },
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["kind"], "checkUpdated");
+        assert!(json.get("version").is_none());
+        assert_eq!(json["check"]["name"], "ci");
+        assert_eq!(json["check"]["changeId"], "ch");
+        assert_eq!(json["check"]["status"], "running");
+        assert_eq!(serde_json::from_value::<ForgeEvent>(json).unwrap(), event);
     }
 }

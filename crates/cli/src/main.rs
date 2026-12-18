@@ -10,7 +10,9 @@ use jj_tandem_client::{
     forge_create_repo, forge_delete_repo, forge_import_local_git, forge_list_repos, forge_whoami,
     LandRequest, TandemClient,
 };
-use jj_tandem_protocol::forge::ForgeRole;
+use jj_tandem_protocol::forge::{
+    CheckRun, CheckStatus, ForgeRole, ReportCheckRequest,
+};
 use jj_tandem_server::{self as server, control, resolve_control_socket};
 use jj_tandem_workspace::{
     checkout_ephemeral, clone_tandem_workspace_with_options, init_tandem_workspace, is_running,
@@ -96,6 +98,10 @@ SETUP:
     td workspaces --server forge.ts.net
     td land workspace:agent-api --into main --server forge.ts.net/monorepo
 
+    # Report a CI check and list checks for a revision
+    td checks report --server forge.ts.net/monorepo --name unit --status passed --rev main
+    td checks list --server forge.ts.net/monorepo --rev main
+
     # Let file changes publish themselves
     cd work
     td daemon &
@@ -174,6 +180,27 @@ struct Cli {
 enum AuthChoice {
     Tailscale,
     None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CheckStatusChoice {
+    Queued,
+    Running,
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+impl From<CheckStatusChoice> for CheckStatus {
+    fn from(status: CheckStatusChoice) -> Self {
+        match status {
+            CheckStatusChoice::Queued => CheckStatus::Queued,
+            CheckStatusChoice::Running => CheckStatus::Running,
+            CheckStatusChoice::Passed => CheckStatus::Passed,
+            CheckStatusChoice::Failed => CheckStatus::Failed,
+            CheckStatusChoice::Cancelled => CheckStatus::Cancelled,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -316,6 +343,12 @@ enum Commands {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Report and list CI checks
+    Checks {
+        #[command(subcommand)]
+        command: ChecksCommands,
     },
 
     /// Land a workspace or revision onto a bookmark
@@ -472,6 +505,61 @@ enum RepoCommands {
 }
 
 #[derive(Subcommand)]
+enum ChecksCommands {
+    /// List CI checks for a revision, change, or commit
+    List {
+        /// Server address (host:port) or repository address (<host>/<repo>)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: Option<String>,
+        /// Revision to list checks for
+        #[arg(long)]
+        rev: Option<String>,
+        /// Change id to filter checks by
+        #[arg(long)]
+        change_id: Option<String>,
+        /// Commit id to filter checks by
+        #[arg(long)]
+        commit_id: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report or update a CI check
+    Report {
+        /// Check name
+        #[arg(long)]
+        name: String,
+        /// Check status
+        #[arg(long, value_enum)]
+        status: CheckStatusChoice,
+        /// Revision whose change and commit ids are resolved when ids are omitted
+        #[arg(long)]
+        rev: Option<String>,
+        /// Change id the check belongs to
+        #[arg(long)]
+        change_id: Option<String>,
+        /// Commit id the check belongs to
+        #[arg(long)]
+        commit_id: Option<String>,
+        /// Short human-readable result summary
+        #[arg(long)]
+        summary: Option<String>,
+        /// Link to check run details
+        #[arg(long)]
+        url: Option<String>,
+        /// Check duration in milliseconds
+        #[arg(long)]
+        duration_ms: Option<u64>,
+        /// Server address (host:port) or repository address (<host>/<repo>)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ServerCommands {
     /// Show tandem daemon status
     Status {
@@ -509,8 +597,8 @@ pub fn main() -> ExitCode {
     match args.get(1).map(|s| s.as_str()) {
         None
         | Some(
-            "serve" | "init" | "clone" | "checkout" | "search" | "workspaces" | "land" | "whoami"
-            | "repo" | "daemon" | "watch" | "up" | "down" | "server" | "--help" | "-h"
+            "serve" | "init" | "clone" | "checkout" | "search" | "workspaces" | "checks" | "land"
+            | "whoami" | "repo" | "daemon" | "watch" | "up" | "down" | "server" | "--help" | "-h"
             | "--version" | "-V",
         ) => {}
         _ => return run_jj(),
@@ -593,6 +681,44 @@ pub fn main() -> ExitCode {
             json,
         ),
         Some(Commands::Workspaces { server, json }) => run_workspaces(server.as_deref(), json),
+        Some(Commands::Checks { command }) => match command {
+            ChecksCommands::List {
+                server,
+                rev,
+                change_id,
+                commit_id,
+                json,
+            } => run_checks_list(
+                server.as_deref(),
+                rev.as_deref(),
+                change_id.as_deref(),
+                commit_id.as_deref(),
+                json,
+            ),
+            ChecksCommands::Report {
+                name,
+                status,
+                rev,
+                change_id,
+                commit_id,
+                summary,
+                url,
+                duration_ms,
+                server,
+                json,
+            } => run_checks_report(
+                &name,
+                status,
+                rev.as_deref(),
+                change_id.as_deref(),
+                commit_id.as_deref(),
+                summary.as_deref(),
+                url.as_deref(),
+                duration_ms,
+                server.as_deref(),
+                json,
+            ),
+        },
         Some(Commands::Land {
             source,
             server,
@@ -692,6 +818,14 @@ fn run_whoami(server_addr: &str, json: bool) -> ExitCode {
                 println!("role: {}", role_name(who.role));
                 println!("workspace: {}", who.workspace.as_deref().unwrap_or("-"));
                 println!("repos: {}", who.repos.join(", "));
+                println!(
+                    "checks: {}",
+                    if who.can_write_checks {
+                        "read-write"
+                    } else {
+                        "read-only"
+                    }
+                );
             }
             ExitCode::SUCCESS
         }
@@ -1319,6 +1453,154 @@ fn run_workspaces(server: Option<&str>, json: bool) -> ExitCode {
     }
 }
 
+fn check_status_name(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Queued => "queued",
+        CheckStatus::Running => "running",
+        CheckStatus::Passed => "passed",
+        CheckStatus::Failed => "failed",
+        CheckStatus::Cancelled => "cancelled",
+    }
+}
+
+fn print_check_run(check: &CheckRun) {
+    println!(
+        "{}\t{}\treporter={}\tchange={}\tcommit={}",
+        check.name,
+        check_status_name(check.status),
+        check.reporter,
+        short_id(&check.change_id),
+        short_id(&check.commit_id)
+    );
+}
+
+fn validate_check_report_target(
+    rev: Option<&str>,
+    change_id: Option<&str>,
+    commit_id: Option<&str>,
+) -> Result<(), String> {
+    if rev.is_none() && (change_id.is_none() || commit_id.is_none()) {
+        return Err(
+            "td checks report needs --rev, or both --change-id and --commit-id".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn run_checks_list(
+    server: Option<&str>,
+    rev: Option<&str>,
+    change_id: Option<&str>,
+    commit_id: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let base_url = match resolve_repo_base_url(server) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_list_checks(change_id, commit_id, rev) {
+        Ok(listed) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&listed).unwrap());
+            } else if listed.checks.is_empty() {
+                println!("no checks");
+            } else {
+                for check in &listed.checks {
+                    print_check_run(check);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_checks_report(
+    name: &str,
+    status: CheckStatusChoice,
+    rev: Option<&str>,
+    change_id: Option<&str>,
+    commit_id: Option<&str>,
+    summary: Option<&str>,
+    url: Option<&str>,
+    duration_ms: Option<u64>,
+    server: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    if let Err(error) = validate_check_report_target(rev, change_id, commit_id) {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
+    let base_url = match resolve_repo_base_url(server) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (change_id, commit_id) = match (change_id, commit_id) {
+        (Some(change_id), Some(commit_id)) => (change_id.to_string(), commit_id.to_string()),
+        _ => {
+            let Some(rev) = rev else {
+                eprintln!(
+                    "error: td checks report needs --rev, or both --change-id and --commit-id"
+                );
+                return ExitCode::FAILURE;
+            };
+            match client.forge_tree(rev, None, &[]) {
+                Ok(tree) => (tree.change_id, tree.commit_id),
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let request = ReportCheckRequest {
+        name: name.to_string(),
+        change_id,
+        commit_id,
+        status: status.into(),
+        summary: summary.map(str::to_string),
+        url: url.map(str::to_string),
+        duration_ms,
+    };
+    match client.forge_report_check(&request) {
+        Ok(run) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&run).unwrap());
+            } else {
+                print_check_run(&run);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run_land(
     source: &str,
     server: Option<&str>,
@@ -1681,6 +1963,140 @@ mod tests {
         assert_eq!(
             resolve_repo_base_url_from(None, &nested).expect("linked server"),
             "http://127.0.0.1:4242/repos/monorepo"
+        );
+    }
+
+    #[test]
+    fn cli_parses_checks_list_and_report_commands() {
+        let cli = Cli::try_parse_from([
+            "td",
+            "checks",
+            "list",
+            "--server",
+            "http://127.0.0.1:13013/repos/monorepo",
+            "--rev",
+            "main",
+            "--change-id",
+            "cc",
+            "--commit-id",
+            "dd",
+            "--json",
+        ])
+        .expect("parse checks list");
+        match cli.command {
+            Some(Commands::Checks {
+                command:
+                    ChecksCommands::List {
+                        server,
+                        rev,
+                        change_id,
+                        commit_id,
+                        json,
+                    },
+            }) => {
+                assert_eq!(
+                    server.as_deref(),
+                    Some("http://127.0.0.1:13013/repos/monorepo")
+                );
+                assert_eq!(rev.as_deref(), Some("main"));
+                assert_eq!(change_id.as_deref(), Some("cc"));
+                assert_eq!(commit_id.as_deref(), Some("dd"));
+                assert!(json);
+            }
+            _ => panic!("expected checks list"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "td",
+            "checks",
+            "report",
+            "--server",
+            "http://127.0.0.1:13013/repos/monorepo",
+            "--name",
+            "unit",
+            "--status",
+            "passed",
+            "--rev",
+            "main",
+            "--change-id",
+            "cc",
+            "--commit-id",
+            "dd",
+            "--summary",
+            "all green",
+            "--url",
+            "https://ci.example.test/run/1",
+            "--duration-ms",
+            "123",
+            "--json",
+        ])
+        .expect("parse checks report");
+        match cli.command {
+            Some(Commands::Checks {
+                command:
+                    ChecksCommands::Report {
+                        name,
+                        status,
+                        rev,
+                        change_id,
+                        commit_id,
+                        summary,
+                        url,
+                        duration_ms,
+                        server,
+                        json,
+                    },
+            }) => {
+                assert_eq!(name, "unit");
+                assert_eq!(status, CheckStatusChoice::Passed);
+                assert_eq!(CheckStatus::from(status), CheckStatus::Passed);
+                assert_eq!(rev.as_deref(), Some("main"));
+                assert_eq!(change_id.as_deref(), Some("cc"));
+                assert_eq!(commit_id.as_deref(), Some("dd"));
+                assert_eq!(summary.as_deref(), Some("all green"));
+                assert_eq!(url.as_deref(), Some("https://ci.example.test/run/1"));
+                assert_eq!(duration_ms, Some(123));
+                assert_eq!(
+                    server.as_deref(),
+                    Some("http://127.0.0.1:13013/repos/monorepo")
+                );
+                assert!(json);
+            }
+            _ => panic!("expected checks report"),
+        }
+
+        for (choice, expected) in [
+            (CheckStatusChoice::Queued, CheckStatus::Queued),
+            (CheckStatusChoice::Running, CheckStatus::Running),
+            (CheckStatusChoice::Passed, CheckStatus::Passed),
+            (CheckStatusChoice::Failed, CheckStatus::Failed),
+            (CheckStatusChoice::Cancelled, CheckStatus::Cancelled),
+        ] {
+            assert_eq!(CheckStatus::from(choice), expected);
+        }
+    }
+
+    #[test]
+    fn checks_report_missing_ids_and_server_errors_do_not_need_a_server() {
+        for (rev, change_id, commit_id) in [
+            (None, None, None),
+            (None, Some("cc"), None),
+            (None, None, Some("dd")),
+        ] {
+            let error = validate_check_report_target(rev, change_id, commit_id).unwrap_err();
+            assert!(error.contains("--rev"), "{error}");
+            assert!(error.contains("--change-id"), "{error}");
+            assert!(error.contains("--commit-id"), "{error}");
+        }
+        assert!(validate_check_report_target(Some("main"), None, None).is_ok());
+        assert!(validate_check_report_target(None, Some("cc"), Some("dd")).is_ok());
+        assert!(validate_check_report_target(Some("main"), Some("cc"), Some("dd")).is_ok());
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let error = resolve_repo_base_url_from(None, tmp.path()).expect_err("missing server");
+        assert!(
+            error.contains("--server") && error.contains("TANDEM_SERVER"),
+            "missing-server error should name --server and TANDEM_SERVER: {error}"
         );
     }
 }

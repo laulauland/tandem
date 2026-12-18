@@ -36,10 +36,11 @@ use tracing::Instrument as _;
 
 use super::Server;
 use jj_tandem_protocol::forge::{
-    DescribeRequest, ForgeEvent, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
-    ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
-    SearchResponse, SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
-    TreeListResponse, WorkspaceSummary,
+    CheckRun, DescribeRequest, ForgeEvent, LandConflictBody, LandRequest, LandResponse,
+    ListBookmarksResponse, ListChecksResponse, ListWorkspacesResponse, LogResponse,
+    NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, SearchResponse,
+    SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest, TreeListResponse,
+    WorkspaceSummary,
 };
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
@@ -106,6 +107,8 @@ pub fn router(server: Arc<Server>) -> Router {
             post(set_bookmark).delete(delete_bookmark),
         )
         .route("/api/land", post(land_change))
+        .route("/api/checks", get(list_checks).post(report_check))
+        .route("/api/openapi.json", get(openapi_json))
         // Every route above, the handshake included. A server that answered
         // one question to an unauthenticated caller would be telling a
         // stranger which repo it is holding.
@@ -130,12 +133,12 @@ async fn require_authority(
     next: axum::middleware::Next,
 ) -> ApiResult<Response> {
     const CONTROL_BODY_MAX_BYTES: usize = 16 * 1024;
-    let authority = if let Some(authority) = request
+    let context = if let Some(context) = request
         .extensions()
-        .get::<crate::auth::Authority>()
+        .get::<crate::auth::PeerContext>()
         .cloned()
     {
-        authority
+        context
     } else {
         let peer_addr = request
             .extensions()
@@ -147,7 +150,7 @@ async fn require_authority(
                     .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
                     .map(|info| info.0)
             });
-        let context = crate::auth::authenticate_request(
+        crate::auth::authenticate_request(
             &server.auth_mode,
             peer_addr,
             request.headers(),
@@ -161,18 +164,30 @@ async fn require_authority(
                 "refused an unauthenticated request"
             );
             ApiError::new(status, message)
-        })?;
-        context.authority
+        })?
     };
+    let authority = context.authority.clone();
 
-    let readonly_post_allowed = request.method() == axum::http::Method::POST
-        && matches!(
-            request.uri().path(),
-            "/api/objects:fetch" | "/api/trees:prefetch"
-        );
-    if request.method() != axum::http::Method::GET
-        && request.method() != axum::http::Method::HEAD
+    let path = request.uri().path();
+    let method = request.method();
+    if method == axum::http::Method::POST
+        && path == "/api/checks"
+        && !context.can_write_checks()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this identity cannot report CI checks",
+        ));
+    }
+    let readonly_post_allowed = method == axum::http::Method::POST
+        && matches!(path, "/api/objects:fetch" | "/api/trees:prefetch");
+    let readonly_check_allowed = method == axum::http::Method::POST
+        && path == "/api/checks"
+        && context.can_write_checks();
+    if method != axum::http::Method::GET
+        && method != axum::http::Method::HEAD
         && !readonly_post_allowed
+        && !readonly_check_allowed
         && authority.is_readonly()
     {
         return Err(ApiError::new(
@@ -181,6 +196,7 @@ async fn require_authority(
         ));
     }
 
+    request.extensions_mut().insert(context);
     request.extensions_mut().insert(authority);
     let is_publish = (request.method() == axum::http::Method::POST
         && matches!(
@@ -1313,6 +1329,63 @@ async fn land_change(
     Ok(Json(response))
 }
 
+// ─── Handlers: checks and API description ────────────────────────────────────
+
+#[derive(serde::Deserialize)]
+struct ChecksQuery {
+    change_id: Option<String>,
+    commit_id: Option<String>,
+    rev: Option<String>,
+}
+
+async fn list_checks(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<ChecksQuery>,
+) -> ApiResult<Json<ListChecksResponse>> {
+    let change_id = query.change_id.filter(|value| !value.trim().is_empty());
+    let commit_id = query.commit_id.filter(|value| !value.trim().is_empty());
+    let rev = query.rev.filter(|value| !value.trim().is_empty());
+    let response = blocking(&server, move |server| {
+        server.list_checks_sync(change_id.as_deref(), commit_id.as_deref(), rev.as_deref())
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn report_check(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Json(request): Json<ReportCheckRequest>,
+) -> ApiResult<(StatusCode, Json<CheckRun>)> {
+    let context = extensions
+        .get::<crate::auth::PeerContext>()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "this request carries no resolved peer context",
+            )
+        })?
+        .clone();
+    if !context.can_write_checks() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this identity cannot report CI checks",
+        ));
+    }
+    let reporter = context.identity;
+    let run = blocking(&server, move |server| {
+        server.report_check_sync(request, reporter)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
+    Ok((StatusCode::OK, Json(run)))
+}
+
+async fn openapi_json() -> Json<serde_json::Value> {
+    Json(crate::openapi::openapi_document())
+}
+
 // ─── Handlers: events ─────────────────────────────────────────────────────────
 
 /// Best-effort wake-ups. A slow reader misses versions rather than holding
@@ -1335,6 +1408,9 @@ async fn events(
                 }
                 ForgeEvent::RepoLanded { .. } => {
                     ("repo_landed", serde_json::to_string(&event).ok()?)
+                }
+                ForgeEvent::CheckUpdated { .. } => {
+                    ("check_updated", serde_json::to_string(&event).ok()?)
                 }
             };
             Some(Ok(Event::default().event(name).data(data)))
@@ -1957,6 +2033,7 @@ mod forge_v2_tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request};
+    use jj_tandem_protocol::forge::CheckStatus;
     use tower::ServiceExt as _;
 
     fn test_app() -> (tempfile::TempDir, Router) {
@@ -2037,6 +2114,119 @@ mod forge_v2_tests {
             "seed snapshot failed: {}",
             String::from_utf8_lossy(&bytes)
         );
+    }
+
+    #[tokio::test]
+    async fn ci_identity_reports_and_lists_checks_while_readonly_and_workspace_are_denied() {
+        let (_directory, app) = test_app();
+        let snapshot_body = serde_json::json!({
+            "description": "seed",
+            "changes": [{
+                "path": "hello.txt",
+                "action": "upsert",
+                "contentBase64": "aGVsbG8K"
+            }]
+        });
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/workspaces/ws/snapshot",
+            json_body(snapshot_body),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "snapshot failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let snapshot: SnapshotResponse = serde_json::from_slice(&bytes).unwrap();
+
+        let report = serde_json::json!({
+            "name": "lint",
+            "changeId": snapshot.change_id,
+            "commitId": snapshot.commit_id,
+            "status": "passed"
+        });
+        let (status, _, bytes) = call(
+            &app,
+            Method::POST,
+            "/api/checks",
+            json_body(report.clone()),
+            Some("ci"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "report check failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let run: CheckRun = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(run.name, "lint");
+        assert_eq!(run.reporter, "local:ci");
+        assert_eq!(run.status, CheckStatus::Passed);
+        assert_eq!(run.change_id, snapshot.change_id);
+        assert_eq!(run.commit_id, snapshot.commit_id);
+
+        let (status, _, bytes) = call(
+            &app,
+            Method::GET,
+            "/api/checks?rev=workspace:ws",
+            Body::empty(),
+            Some("readonly"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "list checks failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let listed: ListChecksResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(listed.checks.len(), 1);
+        assert_eq!(listed.checks[0].name, "lint");
+        assert_eq!(listed.checks[0].reporter, "local:ci");
+
+        for actor in ["readonly", "workspace:agent-a"] {
+            let (status, _, bytes) = call(
+                &app,
+                Method::POST,
+                "/api/checks",
+                json_body(report.clone()),
+                Some(actor),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "report as {actor}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openapi_json_is_available_from_repository_router() {
+        let (_directory, app) = test_app();
+        let (status, _, bytes) =
+            call(&app, Method::GET, "/api/openapi.json", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["openapi"], "3.1.0");
+        for path in [
+            "/api/land",
+            "/api/checks",
+            "/api/workspaces/{id}/snapshot",
+            "/api/trees:prefetch",
+            "/api/search",
+        ] {
+            assert!(
+                doc["paths"].get(path).is_some(),
+                "OpenAPI document is missing path {path}"
+            );
+        }
     }
 
     #[tokio::test]

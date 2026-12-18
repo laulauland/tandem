@@ -1,0 +1,1602 @@
+//! OpenAPI 3.1 document for the Forge control plane and repository API.
+
+use serde_json::Value;
+
+const OPENAPI_JSON: &str = r##"{
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Tandem Forge API",
+            "version": "",
+            "description": "Self-hosted Forge control plane and jj repository API."
+        },
+        "paths": {
+            "/healthz": {
+                "get": {
+                    "operationId": "healthz",
+                    "summary": "Liveness probe",
+                    "responses": {
+                        "200": {
+                            "description": "Server is healthy",
+                            "content": {
+                                "text/plain": {
+                                    "schema": {"type": "string", "example": "ok\n"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/whoami": {
+                "get": {
+                    "operationId": "whoami",
+                    "summary": "Resolve the caller identity and authority",
+                    "responses": {
+                        "200": {
+                            "description": "Authenticated peer context",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/WhoAmIResponse"}
+                                }
+                            }
+                        },
+                        "401": {
+                            "description": "Authentication failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Identity has no forge authority",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/openapi.json": {
+                "get": {
+                    "operationId": "openapi",
+                    "summary": "Fetch this OpenAPI document",
+                    "responses": {
+                        "200": {
+                            "description": "OpenAPI 3.1.0 document",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/repos": {
+                "get": {
+                    "operationId": "listRepos",
+                    "summary": "List repositories visible to the caller",
+                    "responses": {
+                        "200": {
+                            "description": "Visible repositories",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ListReposResponse"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Forbidden",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "operationId": "createRepo",
+                    "summary": "Create a repository",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/CreateRepoRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Repository created",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/RepoSummary"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid repository name",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Repository already exists",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/repos/{name}": {
+                "parameters": [
+                    {
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "delete": {
+                    "operationId": "deleteRepo",
+                    "summary": "Delete a repository",
+                    "responses": {
+                        "204": {"description": "Repository deleted"},
+                        "400": {
+                            "description": "Invalid repository name",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "404": {
+                            "description": "Repository not found",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/repos/{name}/import-local": {
+                "parameters": [
+                    {
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "importLocalRepo",
+                    "summary": "Import a local Git repository",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ImportLocalGitRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Repository imported",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ImportLocalGitResponse"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid request",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Repository already exists",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/info": {
+                "get": {
+                    "operationId": "getInfo",
+                    "summary": "Read repository protocol info",
+                    "responses": {
+                        "200": {
+                            "description": "Repository info",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/objects/{kind}/{id}": {
+                "parameters": [
+                    {
+                        "name": "kind",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    },
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "get": {
+                    "operationId": "getObject",
+                    "summary": "Read an object by kind and ID",
+                    "responses": {
+                        "200": {
+                            "description": "Object bytes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        },
+                        "404": {
+                            "description": "Object not found",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/objects/{kind}": {
+                "parameters": [
+                    {
+                        "name": "kind",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "putObject",
+                    "summary": "Store an object of a kind",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Stored object ID and normalized bytes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/objects:batch": {
+                "post": {
+                    "operationId": "putObjectsBatch",
+                    "summary": "Store a batch of objects",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Batch outcomes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/objects:fetch": {
+                "post": {
+                    "operationId": "fetchObjectsBatch",
+                    "summary": "Fetch a batch of objects",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Fetched object frames",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/trees:prefetch": {
+                "post": {
+                    "operationId": "prefetchTree",
+                    "summary": "Prefetch a tree and its missing objects",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/PrefetchTreeRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Prefetched object frames",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/log": {
+                "get": {
+                    "operationId": "getLog",
+                    "summary": "List commits",
+                    "parameters": [
+                        {
+                            "name": "revset",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "integer", "minimum": 0}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Commit log",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/LogResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/diff": {
+                "get": {
+                    "operationId": "getDiff",
+                    "summary": "Diff two revisions",
+                    "parameters": [
+                        {
+                            "name": "rev",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "to",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "from",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "path",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Diff",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/DiffResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/tree": {
+                "get": {
+                    "operationId": "getTree",
+                    "summary": "List tree entries for a revision",
+                    "parameters": [
+                        {
+                            "name": "rev",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "path",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "sparse",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Tree listing",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/TreeListResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/files/{path}": {
+                "parameters": [
+                    {
+                        "name": "path",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "get": {
+                    "operationId": "getFile",
+                    "summary": "Read a file at a revision",
+                    "parameters": [
+                        {
+                            "name": "rev",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "File bytes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/search": {
+                "get": {
+                    "operationId": "getSearch",
+                    "summary": "Search file contents",
+                    "parameters": [
+                        {
+                            "name": "q",
+                            "in": "query",
+                            "required": true,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "rev",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "path",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "regex",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "boolean"}
+                        },
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "integer", "minimum": 0}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Search matches",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SearchResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces": {
+                "get": {
+                    "operationId": "listWorkspaces",
+                    "summary": "List workspaces",
+                    "responses": {
+                        "200": {
+                            "description": "Workspaces",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ListWorkspacesResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "get": {
+                    "operationId": "getWorkspace",
+                    "summary": "Read one workspace",
+                    "responses": {
+                        "200": {
+                            "description": "Workspace summary",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/WorkspaceSummary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/snapshot": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "snapshotWorkspace",
+                    "summary": "Snapshot files into a workspace",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/SnapshotRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Snapshot result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SnapshotResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/new": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "newWorkspaceCommit",
+                    "summary": "Create a new commit in a workspace",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/NewCommitRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "New commit result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SnapshotResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/describe": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "describeWorkspace",
+                    "summary": "Rewrite the description of a workspace commit",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/DescribeRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Describe result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SnapshotResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/squash": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "squashWorkspace",
+                    "summary": "Squash a workspace commit",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/SquashRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Squash result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SnapshotResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/rebase": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "rebaseWorkspace",
+                    "summary": "Rebase a workspace onto a destination",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/RebaseRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Rebase result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/SnapshotResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/workspaces/{id}/writer": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "claimWriterRole",
+                    "summary": "Claim or renew the workspace writer role",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["holder"],
+                                    "properties": {
+                                        "holder": {"type": "string"},
+                                        "ttlSeconds": {"type": "integer", "minimum": 0}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Writer role claimed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Workspace scope denied",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Another writer currently holds the role",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/bookmarks": {
+                "get": {
+                    "operationId": "listBookmarks",
+                    "summary": "List bookmarks",
+                    "responses": {
+                        "200": {
+                            "description": "Bookmarks",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ListBookmarksResponse"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/bookmarks/{name}": {
+                "parameters": [
+                    {
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "setBookmark",
+                    "summary": "Create or move a bookmark",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/SetBookmarkRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {"description": "Bookmark updated"}
+                    }
+                },
+                "delete": {
+                    "operationId": "deleteBookmark",
+                    "summary": "Delete a bookmark",
+                    "responses": {
+                        "200": {"description": "Bookmark deleted"}
+                    }
+                }
+            },
+            "/api/land": {
+                "post": {
+                    "operationId": "landChange",
+                    "summary": "Land a workspace change onto a bookmark",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/LandRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Land result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/LandResponse"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Land conflict",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/LandConflictBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/checks": {
+                "get": {
+                    "operationId": "listChecks",
+                    "summary": "List CI checks, optionally filtered by change, commit, or revision",
+                    "parameters": [
+                        {
+                            "name": "change_id",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "commit_id",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "rev",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Stored checks",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ListChecksResponse"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "operationId": "reportCheck",
+                    "summary": "Report or update a CI check",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ReportCheckRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Recorded check",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/CheckRun"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Identity cannot report checks",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/events": {
+                "get": {
+                    "operationId": "events",
+                    "summary": "Server-sent events for repository and check updates",
+                    "responses": {
+                        "200": {
+                            "description": "Event stream",
+                            "content": {
+                                "text/event-stream": {
+                                    "schema": {"type": "string"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/heads": {
+                "get": {
+                    "operationId": "getHeads",
+                    "summary": "Read operation heads and their CAS version",
+                    "responses": {
+                        "200": {
+                            "description": "Operation heads",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "operationId": "updateHeads",
+                    "summary": "Publish an operation and update heads",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"type": "object"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Heads updated",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        },
+                        "412": {
+                            "description": "Head version precondition failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/publish": {
+                "post": {
+                    "operationId": "publishPrepared",
+                    "summary": "Publish a prepared operation and heads",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Prepared publish acknowledged",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/ops": {
+                "get": {
+                    "operationId": "resolveOpPrefix",
+                    "summary": "Resolve an operation ID prefix",
+                    "parameters": [
+                        {
+                            "name": "prefix",
+                            "in": "query",
+                            "required": true,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Prefix resolution",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"type": "object"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "post": {
+                    "operationId": "putOperation",
+                    "summary": "Store an operation",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Stored operation ID",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/ops/{id}": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "get": {
+                    "operationId": "getOperation",
+                    "summary": "Read an operation",
+                    "responses": {
+                        "200": {
+                            "description": "Operation bytes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/ops:upload": {
+                "post": {
+                    "operationId": "putOperationWithView",
+                    "summary": "Store an operation together with its view",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Stored operation and view IDs",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/views": {
+                "post": {
+                    "operationId": "putView",
+                    "summary": "Store a view",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/octet-stream": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Stored view ID",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/views/{id}": {
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "get": {
+                    "operationId": "getView",
+                    "summary": "Read a view",
+                    "responses": {
+                        "200": {
+                            "description": "View bytes",
+                            "content": {
+                                "application/octet-stream": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "ErrorBody": {
+                    "type": "object",
+                    "required": ["error"],
+                    "properties": {
+                        "error": {"type": "string"}
+                    }
+                },
+                "ForgeRole": {
+                    "type": "string",
+                    "enum": ["readonly", "workspace", "admin"]
+                },
+                "ForgeGrant": {
+                    "type": "object",
+                    "required": ["role"],
+                    "properties": {
+                        "role": {"$ref": "#/components/schemas/ForgeRole"},
+                        "repos": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "default": ["*"]
+                        },
+                        "workspace": {"type": ["string", "null"]},
+                        "statusWrite": {"type": "boolean", "default": false}
+                    }
+                },
+                "WhoAmIResponse": {
+                    "type": "object",
+                    "required": [
+                        "identity",
+                        "nodeName",
+                        "authMode",
+                        "role",
+                        "workspace",
+                        "repos",
+                        "grants",
+                        "canWriteChecks"
+                    ],
+                    "properties": {
+                        "identity": {"type": "string"},
+                        "nodeName": {"type": ["string", "null"]},
+                        "authMode": {"type": "string"},
+                        "role": {"$ref": "#/components/schemas/ForgeRole"},
+                        "workspace": {"type": ["string", "null"]},
+                        "repos": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        "grants": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/ForgeGrant"}
+                        },
+                        "canWriteChecks": {"type": "boolean"}
+                    }
+                },
+                "RepoSummary": {
+                    "type": "object",
+                    "required": ["name", "description", "createdAt"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "description": {"type": ["string", "null"]},
+                        "createdAt": {"type": "integer", "minimum": 0}
+                    }
+                },
+                "ListReposResponse": {
+                    "type": "object",
+                    "required": ["repos"],
+                    "properties": {
+                        "repos": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/RepoSummary"}
+                        }
+                    }
+                },
+                "CreateRepoRequest": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "description": {"type": ["string", "null"]}
+                    }
+                },
+                "ImportLocalGitRequest": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "branch": {"type": ["string", "null"]}
+                    }
+                },
+                "ImportLocalGitResponse": {
+                    "type": "object",
+                    "required": ["repo", "importedBookmarks", "headCommitId"],
+                    "properties": {
+                        "repo": {"$ref": "#/components/schemas/RepoSummary"},
+                        "importedBookmarks": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        "headCommitId": {"type": ["string", "null"]}
+                    }
+                },
+                "PrefetchTreeRequest": {
+                    "type": "object",
+                    "required": ["rev"],
+                    "properties": {
+                        "rev": {"type": "string"},
+                        "sparsePaths": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        "haveIds": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        }
+                    }
+                },
+                "LogResponse": {
+                    "type": "object",
+                    "required": ["commits"],
+                    "properties": {
+                        "commits": {
+                            "type": "array",
+                            "items": {"type": "object"}
+                        }
+                    }
+                },
+                "DiffResponse": {
+                    "type": "object",
+                    "required": ["fromCommitId", "toCommitId", "files"],
+                    "properties": {
+                        "fromCommitId": {"type": "string"},
+                        "toCommitId": {"type": "string"},
+                        "files": {
+                            "type": "array",
+                            "items": {"type": "object"}
+                        }
+                    }
+                },
+                "TreeListResponse": {
+                    "type": "object",
+                    "required": ["commitId", "changeId", "treeId", "entries"],
+                    "properties": {
+                        "commitId": {"type": "string"},
+                        "changeId": {"type": "string"},
+                        "treeId": {"type": "string"},
+                        "entries": {
+                            "type": "array",
+                            "items": {"type": "object"}
+                        }
+                    }
+                },
+                "SearchResponse": {
+                    "type": "object",
+                    "required": ["commitId", "query", "matches", "truncated"],
+                    "properties": {
+                        "commitId": {"type": "string"},
+                        "query": {"type": "string"},
+                        "matches": {
+                            "type": "array",
+                            "items": {"type": "object"}
+                        },
+                        "truncated": {"type": "boolean"}
+                    }
+                },
+                "WorkspaceSummary": {
+                    "type": "object",
+                    "required": [
+                        "name",
+                        "commitId",
+                        "changeId",
+                        "description",
+                        "sparsePaths",
+                        "hasConflict",
+                        "sharded"
+                    ],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "commitId": {"type": "string"},
+                        "changeId": {"type": "string"},
+                        "baseCommitId": {"type": ["string", "null"]},
+                        "shardVersion": {"type": ["integer", "null"]},
+                        "description": {"type": "string"},
+                        "sparsePaths": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        "hasConflict": {"type": "boolean"},
+                        "sharded": {"type": "boolean"},
+                        "updatedAt": {"type": ["integer", "null"]}
+                    }
+                },
+                "ListWorkspacesResponse": {
+                    "type": "object",
+                    "required": ["workspaces"],
+                    "properties": {
+                        "workspaces": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/WorkspaceSummary"}
+                        }
+                    }
+                },
+                "SnapshotRequest": {
+                    "type": "object",
+                    "properties": {
+                        "expectedVersion": {"type": ["integer", "null"]},
+                        "baseRev": {"type": ["string", "null"]},
+                        "description": {"type": ["string", "null"]},
+                        "sparsePaths": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"}
+                        },
+                        "changes": {
+                            "type": "array",
+                            "items": {"type": "object"}
+                        }
+                    }
+                },
+                "SnapshotResponse": {
+                    "type": "object",
+                    "required": [
+                        "workspace",
+                        "commitId",
+                        "changeId",
+                        "baseCommitId",
+                        "shardVersion",
+                        "hasConflict"
+                    ],
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "commitId": {"type": "string"},
+                        "changeId": {"type": "string"},
+                        "baseCommitId": {"type": "string"},
+                        "shardVersion": {"type": "integer", "minimum": 0},
+                        "hasConflict": {"type": "boolean"}
+                    }
+                },
+                "NewCommitRequest": {
+                    "type": "object",
+                    "properties": {
+                        "expectedVersion": {"type": ["integer", "null"]},
+                        "parents": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"}
+                        },
+                        "description": {"type": ["string", "null"]}
+                    }
+                },
+                "DescribeRequest": {
+                    "type": "object",
+                    "required": ["description"],
+                    "properties": {
+                        "expectedVersion": {"type": ["integer", "null"]},
+                        "description": {"type": "string"}
+                    }
+                },
+                "SquashRequest": {
+                    "type": "object",
+                    "properties": {
+                        "expectedVersion": {"type": ["integer", "null"]},
+                        "description": {"type": ["string", "null"]}
+                    }
+                },
+                "RebaseRequest": {
+                    "type": "object",
+                    "required": ["destination"],
+                    "properties": {
+                        "expectedVersion": {"type": ["integer", "null"]},
+                        "destination": {"type": "string"}
+                    }
+                },
+                "SetBookmarkRequest": {
+                    "type": "object",
+                    "required": ["rev"],
+                    "properties": {
+                        "rev": {"type": "string"}
+                    }
+                },
+                "LandRequest": {
+                    "type": "object",
+                    "required": ["source"],
+                    "properties": {
+                        "source": {"type": "string"},
+                        "targetBookmark": {"type": ["string", "null"]},
+                        "allowConflicts": {"type": ["boolean", "null"]},
+                        "message": {"type": ["string", "null"]}
+                    }
+                },
+                "LandResponse": {
+                    "type": "object",
+                    "required": [
+                        "landedCommitId",
+                        "changeId",
+                        "targetBookmark",
+                        "headVersion",
+                        "hasConflict",
+                        "conflictedPaths"
+                    ],
+                    "properties": {
+                        "landedCommitId": {"type": "string"},
+                        "changeId": {"type": "string"},
+                        "targetBookmark": {"type": "string"},
+                        "previousCommitId": {"type": ["string", "null"]},
+                        "headVersion": {"type": "integer", "minimum": 0},
+                        "hasConflict": {"type": "boolean"},
+                        "conflictedPaths": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        }
+                    }
+                },
+                "LandConflictBody": {
+                    "type": "object",
+                    "required": ["error", "conflictedPaths"],
+                    "properties": {
+                        "error": {"type": "string"},
+                        "conflictedPaths": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        }
+                    }
+                },
+                "CheckStatus": {
+                    "type": "string",
+                    "enum": ["queued", "running", "passed", "failed", "cancelled"]
+                },
+                "CheckRun": {
+                    "type": "object",
+                    "required": [
+                        "name",
+                        "changeId",
+                        "commitId",
+                        "status",
+                        "reporter",
+                        "updatedAt"
+                    ],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "changeId": {"type": "string"},
+                        "commitId": {"type": "string"},
+                        "status": {"$ref": "#/components/schemas/CheckStatus"},
+                        "summary": {"type": ["string", "null"]},
+                        "url": {"type": ["string", "null"]},
+                        "reporter": {"type": "string"},
+                        "updatedAt": {"type": "integer", "minimum": 0},
+                        "durationMs": {"type": ["integer", "null"]}
+                    }
+                },
+                "ReportCheckRequest": {
+                    "type": "object",
+                    "required": ["name", "changeId", "commitId", "status"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "changeId": {"type": "string"},
+                        "commitId": {"type": "string"},
+                        "status": {"$ref": "#/components/schemas/CheckStatus"},
+                        "summary": {"type": ["string", "null"]},
+                        "url": {"type": ["string", "null"]},
+                        "durationMs": {"type": ["integer", "null"]}
+                    }
+                },
+                "ListChecksResponse": {
+                    "type": "object",
+                    "required": ["checks"],
+                    "properties": {
+                        "checks": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/CheckRun"}
+                        }
+                    }
+                }
+            }
+        }
+}"##;
+
+/// Return the complete OpenAPI 3.1.0 description of the HTTP API.
+pub fn openapi_document() -> Value {
+    let mut document: Value =
+        serde_json::from_str(OPENAPI_JSON).expect("embedded OpenAPI document is valid JSON");
+    document["info"]["version"] = Value::String(env!("CARGO_PKG_VERSION").to_string());
+    document
+}

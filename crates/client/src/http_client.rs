@@ -18,12 +18,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
 use jj_tandem_protocol::{
     forge::{
-        CreateRepoRequest, DescribeRequest, DiffResponse, ImportLocalGitRequest,
+        CheckRun, CreateRepoRequest, DescribeRequest, DiffResponse, ImportLocalGitRequest,
         ImportLocalGitResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
-        ListReposResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest,
-        PrefetchTreeRequest, RebaseRequest, RepoSummary, SearchResponse, SetBookmarkRequest,
-        SnapshotRequest, SnapshotResponse, SquashRequest, TreeListResponse, WhoAmIResponse,
-        WorkspaceSummary,
+        ListChecksResponse, ListReposResponse, ListWorkspacesResponse, LogResponse,
+        NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, RepoSummary,
+        SearchResponse, SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
+        TreeListResponse, WhoAmIResponse, WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
     http::etag_for_version,
@@ -1169,6 +1169,34 @@ impl TandemClient {
         let url = self.forge_url(&segments, &[])?;
         let _ = Self::check(self.send(self.http.delete(url))?, "delete bookmark")?;
         Ok(())
+    }
+
+    pub fn forge_list_checks(
+        &self,
+        change_id: Option<&str>,
+        commit_id: Option<&str>,
+        rev: Option<&str>,
+    ) -> Result<ListChecksResponse> {
+        let mut query = Vec::new();
+        if let Some(change_id) = change_id {
+            query.push(("change_id", change_id.to_string()));
+        }
+        if let Some(commit_id) = commit_id {
+            query.push(("commit_id", commit_id.to_string()));
+        }
+        if let Some(rev) = rev {
+            query.push(("rev", rev.to_string()));
+        }
+        let url = self.forge_url(&["api", "checks"], &query)?;
+        let response = Self::check(self.send(self.http.get(url))?, "list checks")?;
+        response.json().context("decode checks response")
+    }
+
+    pub fn forge_report_check(&self, req: &ReportCheckRequest) -> Result<CheckRun> {
+        let url = self.forge_url(&["api", "checks"], &[])?;
+        let response =
+            Self::check(self.send(self.http.post(url).json(req))?, "report check")?;
+        response.json().context("decode check response")
     }
 
     pub fn forge_land(&self, req: &LandRequest) -> Result<LandResponse> {
@@ -2371,6 +2399,7 @@ mod tests {
             workspace: Some("agent-a".to_string()),
             repos: vec!["*".to_string()],
             grants: Vec::new(),
+            can_write_checks: false,
         };
         let server = ForgeServer::start(HashMap::from([(
             ("GET".to_string(), "/api/whoami".to_string()),
@@ -2707,5 +2736,146 @@ mod tests {
         assert_eq!(requests[1].path, "/api/land");
         let sent: LandRequest = serde_json::from_str(&requests[1].body).unwrap();
         assert_eq!(sent, request);
+    }
+
+    #[test]
+    fn forge_list_checks_roundtrips_and_encodes_filters() {
+        use jj_tandem_protocol::forge::{CheckStatus, ListChecksResponse};
+
+        let run = CheckRun {
+            name: "unit".to_string(),
+            change_id: "cc".repeat(16),
+            commit_id: "dd".repeat(20),
+            status: CheckStatus::Passed,
+            summary: Some("all green".to_string()),
+            url: None,
+            reporter: "local:ci".to_string(),
+            updated_at: 42,
+            duration_ms: Some(120),
+        };
+        let list = ListChecksResponse {
+            checks: vec![run],
+        };
+        let server = ForgeServer::start(HashMap::from([
+            (
+                ("GET".to_string(), "/api/info".to_string()),
+                (200, serde_json::to_vec(&repo_info_body()).unwrap()),
+            ),
+            (
+                (
+                    "GET".to_string(),
+                    "/api/checks?change_id=cc&commit_id=dd&rev=main".to_string(),
+                ),
+                (200, serde_json::to_vec(&list).unwrap()),
+            ),
+        ]));
+        let client = TandemClient::connect_with_cache(&server.addr, &[], None, Some("readonly"))
+            .expect("connect");
+
+        let actual = client
+            .forge_list_checks(Some("cc"), Some("dd"), Some("main"))
+            .expect("list checks");
+        assert_eq!(actual, list);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].path,
+            "/api/checks?change_id=cc&commit_id=dd&rev=main"
+        );
+        assert_eq!(requests[1].identity.as_deref(), Some("readonly"));
+    }
+
+    #[test]
+    fn forge_report_check_roundtrips_a_passed_check() {
+        use jj_tandem_protocol::forge::CheckStatus;
+
+        let request = ReportCheckRequest {
+            name: "unit".to_string(),
+            change_id: "cc".repeat(16),
+            commit_id: "dd".repeat(20),
+            status: CheckStatus::Passed,
+            summary: Some("all green".to_string()),
+            url: Some("https://ci.example.test/run/1".to_string()),
+            duration_ms: Some(456),
+        };
+        let run = CheckRun {
+            name: request.name.clone(),
+            change_id: request.change_id.clone(),
+            commit_id: request.commit_id.clone(),
+            status: request.status,
+            summary: request.summary.clone(),
+            url: request.url.clone(),
+            reporter: "local:ci".to_string(),
+            updated_at: 7,
+            duration_ms: request.duration_ms,
+        };
+        let server = ForgeServer::start(HashMap::from([
+            (
+                ("GET".to_string(), "/api/info".to_string()),
+                (200, serde_json::to_vec(&repo_info_body()).unwrap()),
+            ),
+            (
+                ("POST".to_string(), "/api/checks".to_string()),
+                (200, serde_json::to_vec(&run).unwrap()),
+            ),
+        ]));
+        let client =
+            TandemClient::connect_with_cache(&server.addr, &[], None, Some("ci")).expect("connect");
+
+        let actual = client.forge_report_check(&request).expect("report check");
+        assert_eq!(actual, run);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/api/checks");
+        assert_eq!(requests[1].identity.as_deref(), Some("ci"));
+        let sent: ReportCheckRequest = serde_json::from_str(&requests[1].body).unwrap();
+        assert_eq!(sent, request);
+    }
+
+    #[test]
+    fn forge_report_check_surfaces_403_refusal() {
+        use jj_tandem_protocol::forge::CheckStatus;
+
+        let server = ForgeServer::start(HashMap::from([
+            (
+                ("GET".to_string(), "/api/info".to_string()),
+                (200, serde_json::to_vec(&repo_info_body()).unwrap()),
+            ),
+            (
+                ("POST".to_string(), "/api/checks".to_string()),
+                (
+                    403,
+                    br#"{"error":"this identity cannot report CI checks"}"#.to_vec(),
+                ),
+            ),
+        ]));
+        let client = TandemClient::connect_with_cache(&server.addr, &[], None, Some("readonly"))
+            .expect("connect");
+        let request = ReportCheckRequest {
+            name: "unit".to_string(),
+            change_id: "cc".repeat(16),
+            commit_id: "dd".repeat(20),
+            status: CheckStatus::Failed,
+            summary: None,
+            url: None,
+            duration_ms: None,
+        };
+
+        let error = client
+            .forge_report_check(&request)
+            .expect_err("403 refusal");
+        let message = format!("{error:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("cannot report CI checks"), "{message}");
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/api/checks");
+        assert_eq!(requests[1].identity.as_deref(), Some("readonly"));
     }
 }

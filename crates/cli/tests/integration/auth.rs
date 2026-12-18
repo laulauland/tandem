@@ -96,12 +96,10 @@ fn whois_body(peer_ip: &str) -> String {
                 "CapMap": {{"{CAP_KEY}": [{{"role": "workspace", "repos": ["*"], "workspace": "$node"}}]}}
             }}"#
         ),
-        CI_IP => format!(
-            r#"{{
-                "Node": {{"ComputedName": "ci-runner", "Name": "ci-runner.tailnet.ts.net.", "Tags": ["tag:ci"]}},
-                "CapMap": {{"{CAP_KEY}": [{{"role": "readonly", "repos": ["*"]}}]}}
-            }}"#
-        ),
+        CI_IP => r#"{
+                "Node": {"ComputedName": "ci-runner", "Name": "ci-runner.tailnet.ts.net.", "Tags": ["tag:ci"]}
+            }"#
+        .to_string(),
         _ => format!(
             r#"{{
                 "Node": {{"ComputedName": "database-node", "Name": "database-node.tailnet.ts.net.", "Tags": ["tag:database"]}},
@@ -757,6 +755,7 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
     assert_eq!(ci_who["role"], "readonly");
     assert_eq!(ci_who["workspace"], serde_json::Value::Null);
     assert_eq!(ci_who["repos"], serde_json::json!(["*"]));
+    assert_eq!(ci_who["canWriteChecks"], true);
 
     let ci_repos = parse_json(
         &fx.run(&["repo", "list", "--server", &fx.ci.addr, "--json"]),
@@ -1016,6 +1015,9 @@ fn help_and_argument_errors_work_without_a_server() {
         vec!["whoami", "--help"],
         vec!["repo", "--help"],
         vec!["repo", "import", "--help"],
+        vec!["checks", "--help"],
+        vec!["checks", "list", "--help"],
+        vec!["checks", "report", "--help"],
         vec!["init", "--help"],
         vec!["watch", "--help"],
         vec!["up", "--help"],
@@ -1040,6 +1042,29 @@ fn help_and_argument_errors_work_without_a_server() {
     assert!(
         missing_err.contains("--server") && missing_err.to_lowercase().contains("required"),
         "missing server diagnostic:\n{missing_err}"
+    );
+
+    let missing_check_ids = common::run_tandem_in(
+        tmp.path(),
+        &["checks", "report", "--name", "unit", "--status", "passed"],
+        &home,
+    );
+    assert!(!missing_check_ids.status.success());
+    let missing_check_err = common::stderr_str(&missing_check_ids);
+    assert!(
+        missing_check_err.contains("--rev")
+            && missing_check_err.contains("--change-id")
+            && missing_check_err.contains("--commit-id"),
+        "missing check ids diagnostic:\n{missing_check_err}"
+    );
+
+    let missing_check_server = common::run_tandem_in(tmp.path(), &["checks", "list"], &home);
+    assert!(!missing_check_server.status.success());
+    let missing_check_server_err = common::stderr_str(&missing_check_server);
+    assert!(
+        missing_check_server_err.contains("--server")
+            && missing_check_server_err.contains("TANDEM_SERVER"),
+        "missing check server diagnostic:\n{missing_check_server_err}"
     );
 
     // Invalid addresses name the input they refused.
@@ -1175,6 +1200,116 @@ fn tailscale_ci_peer_checkout_is_readonly_zero_write_and_exact() {
         denied_stderr.contains("403"),
         "text tag:ci land refusal should name 403:\n{denied_stderr}"
     );
+}
+
+#[test]
+fn tailscale_tag_ci_reports_and_lists_checks_as_peer_identity() {
+    let fx = TailscaleFixture::start();
+    let who = parse_json(
+        &fx.run(&["whoami", "--server", &fx.ci.addr, "--json"]),
+        "tag:ci whoami",
+    );
+    assert_eq!(who["identity"], "ci-runner");
+    assert_eq!(who["role"], "readonly");
+    assert_eq!(who["canWriteChecks"], true);
+
+    let source = fx.tmp.path().join("checks-source-git");
+    std::fs::create_dir_all(source.join("services/api")).unwrap();
+    std::fs::write(
+        source.join("services/api/main.rs"),
+        b"fn main() { println!(\"checks fixture\"); }\n",
+    )
+    .unwrap();
+    common::assert_ok(
+        &common::run_git_in(&source, &["init", "-q", "-b", "main"]),
+        "git init",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "user.name", "Forge Test"]),
+        "git config name",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "user.email", "forge@example.com"]),
+        "git config email",
+    );
+    common::assert_ok(
+        &common::run_git_in(&source, &["config", "commit.gpgsign", "false"]),
+        "git config gpgsign",
+    );
+    common::assert_ok(&common::run_git_in(&source, &["add", "--all"]), "git add");
+    common::assert_ok(
+        &common::run_git_in(&source, &["commit", "-q", "-m", "initial checks monorepo"]),
+        "git commit",
+    );
+    let import = fx.run(&[
+        "repo",
+        "import",
+        "--server",
+        &fx.admin.addr,
+        source.to_str().unwrap(),
+        "monorepo",
+        "--branch",
+        "main",
+    ]);
+    common::assert_ok(&import, "admin import monorepo");
+
+    let tree_response = raw_get(
+        &fx.server.addr,
+        "/repos/monorepo/api/tree?rev=main",
+        CI_IP,
+    );
+    assert_eq!(tree_response.status().as_u16(), 200, "tag:ci tree read");
+    let tree: serde_json::Value = tree_response.json().expect("decode tree");
+    let change_id = tree["changeId"]
+        .as_str()
+        .expect("main change id")
+        .to_string();
+    let commit_id = tree["commitId"]
+        .as_str()
+        .expect("main commit id")
+        .to_string();
+
+    let (status, run) = post_json_with_headers(
+        &fx.server.addr,
+        "/repos/monorepo/api/checks",
+        &[("X-Forwarded-For", CI_IP)],
+        serde_json::json!({
+            "name": "unit",
+            "changeId": change_id,
+            "commitId": commit_id,
+            "status": "passed",
+            "summary": "all green"
+        }),
+    );
+    assert_eq!(status, 200, "tag:ci report check: {run}");
+    assert_eq!(run["name"], "unit");
+    assert_eq!(run["status"], "passed");
+    assert_eq!(run["reporter"], "ci-runner");
+    assert_eq!(run["changeId"], change_id);
+    assert_eq!(run["commitId"], commit_id);
+    assert_eq!(run["summary"], "all green");
+
+    let repo_url = format!("http://{}/repos/monorepo", fx.ci.addr);
+    let listed = parse_json(
+        &fx.run(&[
+            "checks",
+            "list",
+            "--server",
+            &repo_url,
+            "--rev",
+            "main",
+            "--json",
+        ]),
+        "tag:ci checks list",
+    );
+    let checks = listed["checks"].as_array().expect("checks array");
+    assert_eq!(checks.len(), 1, "listed checks: {listed}");
+    assert_eq!(checks[0]["name"], "unit");
+    assert_eq!(checks[0]["status"], "passed");
+    assert_eq!(checks[0]["reporter"], "ci-runner");
+    assert_eq!(checks[0]["summary"], "all green");
+    assert_eq!(checks[0]["changeId"], change_id);
+    assert_eq!(checks[0]["commitId"], commit_id);
 }
 
 #[test]
