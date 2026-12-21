@@ -5,14 +5,11 @@ Tandem is jj workspaces over the network. Read only as far as the task needs:
 - [README.md](README.md) — product and user entry point.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — canonical current boundaries and state
   ownership.
-- [docs/reliability.md](docs/reliability.md) — publish ordering, WAL, crash
-  recovery, and storage risks.
-- [docs/testing.md](docs/testing.md) — unit, property, deterministic simulation,
-  and integration test placement.
 - [docs/operations.md](docs/operations.md) — deployment, monitoring, backup,
   restore, and incident recovery.
 - [docs/self-hosting.md](docs/self-hosting.md) — host setup and workspace access.
 - [docs/images/README.md](docs/images/README.md) — prepared agent containers.
+- [packages/sdk-ts/README.md](packages/sdk-ts/README.md) — TypeScript SDK usage.
 
 Use code and generated help for implementation-derived detail. Run
 `tandem --help` or inspect the relevant module; do not copy
@@ -27,7 +24,7 @@ CLI flags, routes, traits, source trees, or test lists into prose.
    custom equivalents of jj commands.
 3. The bucket WAL and index are the durable authority. A publish is not
    acknowledged until its reachable data and head set are durable. Never move
-   a local write ahead of the bucket commit; see the reliability contract.
+   a local write ahead of the bucket commit.
 4. jj's server-side op-heads store is the live head authority. The Tandem
    metadata sidecar is not a second authority, and head reads never reconcile
    or publish.
@@ -48,20 +45,24 @@ CLI flags, routes, traits, source trees, or test lists into prose.
 
 ## Change workflow
 
-- Start with a failing test in the home selected by
-  [docs/testing.md](docs/testing.md). Keep networked tests opt-in.
+- Start with a failing test at the narrowest owning seam: unit tests beside
+  crate sources, property tests for wire/WAL/segment codecs, DST under
+  `testing/simulation` for concurrency/crash/recovery invariants,
+  CLI/HTTP/S3/Git integration tests under `crates/cli/tests/`, and TypeScript
+  SDK tests under `packages/sdk-ts`. Keep networked/S3 tests opt-in
+  (`TANDEM_TEST_S3_BUCKET=... cargo test -p jj-tandem-storage --features s3`).
 - Prefer the smallest change that makes the invariant true. Remove superseded
   paths and prose instead of maintaining compatibility scaffolding nobody
   requested.
 - Keep each durable fact under one documentation owner. Historical documents
   do not become current references.
-- Run `python3 scripts/check_docs.py` after documentation changes. It checks
-  local links, repo-path references, and retired terminology in active docs.
-- Run focused package tests while iterating and `cargo test --workspace` before handoff. For storage
-  or concurrency changes, include the relevant property and DST targets.
-
-Run `python3 scripts/check_workspace.py` after manifest changes; production
-dependencies must remain acyclic and respect the client/server split.
+- Run `python3 scripts/check_docs.py` after documentation changes and
+  `python3 scripts/check_workspace.py` after manifest changes (production
+  dependencies must remain acyclic and respect the client/server split).
+- Run focused package tests while iterating, `cargo test --workspace` (including
+  relevant property and DST targets for storage or concurrency changes) before
+  handoff, and `(cd packages/sdk-ts && bun test && bun run typecheck)` for
+  SDK changes.
 
 User-facing crate: `jj-tandem`; binary: `tandem`. All production crates use the
 root's lockstep pre-1.0 version. Release and distributed

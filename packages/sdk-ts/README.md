@@ -1,6 +1,6 @@
 # @tandem/sdk
 
-A zero-dependency TypeScript client for the Tandem forge HTTP API. It uses standard `fetch`, Web Streams, and UTF-8 `TextDecoder`/`TextEncoder` APIs and has no runtime dependencies.
+A zero-dependency TypeScript client for the Tandem forge HTTP API, built on standard `fetch`, Web Streams, and UTF-8 `TextDecoder`/`TextEncoder` APIs.
 
 ## Usage
 
@@ -63,8 +63,14 @@ for await (const event of adminRepo.events(controller.signal)) {
 }
 ```
 
-`TandemClient` serves the forge control plane (`whoami`, repository catalog, `importLocalGit`, `importGitBundle`, `deleteRepo(name, { purge })`, and the OpenAPI document). `client.repo(name)` returns a `RepoClient` for `/repos/<name>`; pass `singleRepo: true` or omit the name to use the root repository API.
+`TandemClient` covers the forge control plane (`whoami`, repository catalog, `importLocalGit`, `importGitBundle`, `deleteRepo(name, { purge })`, and the OpenAPI 3.1 document served at `/api/openapi.json`). `client.repo(name)` returns a `RepoClient` for `/repos/<name>`; pass `singleRepo: true` or omit the name to target a single-repository endpoint.
 
-`TandemApiError` carries the HTTP `status` and any `conflictedPaths` returned by a conflicting `land` operation.
+`TandemApiError` carries the HTTP `status` and any `conflictedPaths` returned by a conflicting `land` call.
 
-`repo.storageStats()` returns checkpoint and segment statistics, `repo.compact({ gc: true })` compacts storage with garbage collection, and `repo.exportGitBundle({ rev, branch })` downloads a portable Git bundle.
+`repo.storageStats()` returns checkpoint and segment statistics, `repo.compact({ gc: true })` compacts storage with mark-before-sweep garbage collection, and `repo.exportGitBundle({ rev, branch })` downloads a portable Git bundle.
+
+## Checks
+
+```bash
+bun test
+```

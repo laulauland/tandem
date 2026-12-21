@@ -1,24 +1,22 @@
 # Prepare an agent container
 
-Use the [Dockerfile](Dockerfile) to build a Linux agent image with a local jj
-workspace and its read cache. This is a client container, not a Tandem server.
-For the server, use the [self-hosting guide](../self-hosting.md).
+Use the [Dockerfile](Dockerfile) to build a Linux agent image containing a local
+jj workspace and read cache. This is a client container, not a Tandem server;
+see the [self-hosting guide](../self-hosting.md) for server setup.
 
 The image runs `tandem clone` and `tandem workspace update-stale` during the
-build. The first command fetches working files; the second prepares the
-operation history and index. At startup, the container explicitly updates the
-workspace and starts its daemon. The daemon itself never moves working files
-in response to another agent's edits.
+build to fetch working files and prepare operation history. At startup, the
+container explicitly updates the workspace and starts its daemon. The daemon
+never moves working files in response to another agent's edits.
 
-Authentication relies on Tailscale peer identity on your tailnet (or `--auth none`
+Authentication uses Tailscale peer identity on your tailnet (or `--auth none`
 on an isolated local development network). No credentials are baked into the
 image.
 
 ## Build
 
-Run these commands from the repository root, using a build machine that can
-reach the Tandem forge over your tailnet (or `--network=host` for local
-`--auth none` testing):
+Run from the repository root on a build machine that can reach the Tandem forge
+over your tailnet (or pass `--network=host` for local `--auth none` testing):
 
 ```bash
 docker build -f docs/images/Dockerfile \
@@ -28,13 +26,13 @@ docker build -f docs/images/Dockerfile \
   -t tandem-agent-a .
 ```
 
-The build compiles Tandem for the image's Linux runtime. A macOS executable
-cannot be copied into that image. The image still contains repository files and
-history: keep it private to peers authorized to read that repository.
+The build compiles Tandem for the image's Linux runtime; a macOS executable
+cannot be copied into it. Because the image includes repository files and
+history, keep it private to peers authorized to read that repository.
 
-Pass a new `BAKE_STAMP` when refreshing repository contents. BuildKit does not
-invalidate a cached layer when a remote repository changes. Inspect the recorded
-stamp with:
+Pass a new `BAKE_STAMP` when refreshing repository contents, since BuildKit
+does not invalidate a cached layer when a remote repository changes. Inspect
+the recorded stamp with:
 
 ```bash
 docker run --rm --entrypoint /bin/cat tandem-agent-a /etc/tandem-bake
@@ -42,20 +40,19 @@ docker run --rm --entrypoint /bin/cat tandem-agent-a /etc/tandem-bake
 
 ## Run
 
-Run the container on your tailnet with its own Tailscale node identity matching
-its `TANDEM_WORKSPACE` capability grant:
+Run the container on your tailnet with a Tailscale node identity matching its
+`TANDEM_WORKSPACE` capability grant:
 
 ```bash
 docker run --rm --name tandem-agent-a tandem-agent-a
 ```
 
 The daemon runs in the foreground and watches `/work`. Start the agent or
-editor in that container after workspace setup has completed. Do not run two
-containers from this image against the same workspace at the same time. Give
-each concurrent agent its own container/sandbox node identity and distinct
-workspace name.
+editor after workspace setup completes. Never run two containers against the
+same workspace concurrently; give each concurrent agent its own node identity
+and distinct workspace name.
 
-Keep `TANDEM_CACHE_DIR` consistent between build and startup; the template sets
-it to `/var/cache/tandem`. Rebuild periodically to reduce the history a new
-container must fetch. Container replacement discards edits that were never
-acknowledged, so stop editing and confirm publication before disposal.
+Keep `TANDEM_CACHE_DIR` consistent between build and startup (the template sets
+`/var/cache/tandem`). Rebuild periodically to reduce the history a new
+container must fetch. Replacing a container discards unacknowledged edits, so
+stop editing and confirm publication before disposal.

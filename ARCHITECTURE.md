@@ -1,9 +1,8 @@
 # Architecture
 
-This is the canonical description of Tandem's current architecture. Detailed
-storage guarantees belong in [docs/reliability.md](docs/reliability.md), test
-placement in [docs/testing.md](docs/testing.md), and deployment behavior in
-[docs/operations.md](docs/operations.md).
+Canonical overview of Tandem's architecture. See the
+[self-hosting guide](docs/self-hosting.md) for setup and
+[docs/operations.md](docs/operations.md) for deployment and recovery.
 
 ## Deployment shape
 
@@ -11,297 +10,109 @@ placement in [docs/testing.md](docs/testing.md), and deployment behavior in
 flowchart LR
     A["Agent A · Tailscale peer<br/>Local jj workspace"] --> T["Tailscale / HTTPS"]
     B["Agent B · Tailscale peer<br/>Local jj workspace"] --> T
-    T --> H["Self-hosted Rust forge<br/>Tailscale WhoIs · capability auth · catalog · queries · checks · repo API"]
+    T --> H["Self-hosted Rust forge<br/>Tailscale identity · capability auth · catalog · queries · checks · repo API"]
     H --- C["Host disk<br/>Disposable per-repository jj caches · bounded NVMe object cache"]
     H --> S["S3-compatible bucket<br/>Catalog · objects · WAL · head index · segments · checkpoints"]
     K["Protected configuration<br/>Bucket credentials · systemd unit"] -.-> H
 ```
 
-Tandem runs as a self-hosted Rust forge on your own tailnet host (for example an
-`exe.dev` VM) backed by an S3-compatible bucket; see the
-[self-hosting guide](docs/self-hosting.md). One active host serves a catalog.
-Replacement requires fencing the previous host and recovering from the bucket.
-
-## Product boundary
-
-Tandem applies a server-client model to jj's store layer. A client is stock jj
-with remote implementations of the backend, operation store, and operation-head
-store. It keeps a real working copy on local disk. A workspace daemon observes
-filesystem changes and publishes snapshots; editors, agents, and build tools do
-not need a Tandem integration.
-
-The native forge host supports multiple named repositories under a flat catalog.
-It authenticates connecting Tailscale peers, resolves their capability grants,
-provisions or imports repositories, and manages per-repository engines; each
-engine coordinates operation heads, persists publishes, emits wake-ups, and owns
-Git interop. Clients retain control of their working files. Cold recovery from
-the bucket is implemented, and repository engines open independently within one
-host. Forge v2 adds sparse clones, zero-write CI checkouts, server-evaluated
-queries and sharded workspace intents, Change-ID CI checks, an OpenAPI 3.1
-document with a TypeScript SDK, and Storage v2 zstd segments and checkpoints.
+Tandem runs as a self-hosted Rust forge on a tailnet host backed by an
+S3-compatible bucket. One active host serves a catalog; host disk is disposable,
+and replacement fences the previous host before recovering from the bucket.
 
 ## State and authority
 
 | State | Authority | Other copies |
 | --- | --- | --- |
 | Repository catalog | Bucket `_forge/catalog.json` | Host memory is disposable |
-| Published history | Bucket WAL, Storage v2 CAS segments, and checkpoint manifest (`manifest/v2.json`, `checkpoints/*`), committed by the head index | Server repo is a rebuildable materialization; NVMe cache is disposable |
+| Published history & checkpoints | Bucket WAL, compacted zstd segments, and checkpoint manifest/checkpoints committed by the head index | Server repo and NVMe cache are disposable |
 | Live operation heads | Server's jj op-heads store | Bucket `index/heads.json` is the durable commit point |
-| Workspace files | That workspace's local disk and active writer | Published snapshots are recoverable history |
-| Workspace-to-operation pointers | Bucket `workspaces/<name>.json` plus immutable `shards/<commit_hex>` entries | Private workspace saves do not touch global `index/heads.json`; local metadata sidecar is a cache |
-| CI check runs | Bucket `checks/<change_id_hex>.json` updated by CAS | Check events are wake-ups only |
-| Upstream Git state | Server-side colocated Git repo and configured remote | External Git remote is optional |
+| Workspace files | Workspace local disk and active writer | Published snapshots are recoverable history |
+| Sharded workspace state | Bucket `workspaces/<name>.json` and immutable `shards/<commit_hex>` entries | Private saves avoid global `index/heads.json`; local metadata sidecar is a cache |
+| CI checks | Bucket `checks/<change_id_hex>.json` updated by CAS | Check events are wake-ups only |
+| Git interop | Server-side colocated Git repo and configured remote | External Git remote is optional |
 
-This split prevents two common category errors: treating the server disk as the
-backup, and treating Tandem metadata as an alternative implementation of jj's
-head authority.
+This split keeps the server disk disposable and prevents Tandem metadata from
+becoming a second jj head authority.
 
-## Runtime components
+## Core components
 
-### Client process
+### Local jj client and workspace daemon
 
-Tandem-owned commands create workspaces, run the filesystem daemon, watch head
-events, and manage a local server process. Every other command is passed to the
-embedded jj CLI with Tandem's store factories registered.
+Tandem registers remote backend, operation, and operation-head stores in stock
+jj with a real local working copy and content-addressed read cache. Tandem-owned
+commands handle `td clone --sparse`, zero-write `td checkout`, remote
+`td search`, workspace daemons, event streams, and local server lifecycle; all
+other commands run through embedded jj (`tandem --help` lists current commands).
 
-Immutable reads pass through a content-addressed disk cache. Repository link
-metadata records the server address used by a cloned workspace. `td clone
---sparse` limits the materialized paths without limiting history; `td checkout`
-materializes a revision without creating `.jj` or registering a workspace; and
-`td search` asks the server to search the whole revision. Current commands and
-configuration are generated by `tandem --help`, not maintained in this
-document.
+Snapshots submit graph, view, operation, and head proposal together; only
+acknowledged graphs enter the client cache. On CAS contention, the op-heads
+adapter refreshes the version and retries the same operation, preserving
+concurrent heads for jj to converge instead of last-writer-wins. The workspace
+daemon debounces filesystem events into snapshots, holds a cooperating writer
+lease (coordination, not authorization), coalesces head wake-ups, and may mark a
+workspace stale without moving files under an active writer.
 
-File writes compute their Git IDs through the upstream Git implementation and
-wait in a bounded client buffer. Reads can use those pending bytes. Before a
-tree or commit write, the backend uploads the pending files in one batch and
-validates the returned IDs and bytes. Trees and commits still use the server's
-normalization; there is no background uploader. The three store traits loaded
-for one repository share an HTTP session keyed by canonical repository path,
-remote address, and optional local dev identity, while head versions and
-workspace state remain owned by each op-heads adapter.
+### Multi-repo forge server
 
-The operation store retains at most one view, capped at one MiB, until its
-operation is written. A matching bounded view and operation upload together.
-Both semantic IDs are
-validated before cache insertion, and failed or uncertain uploads retain the
-pending view for an identical retry. Head publication still owns the bucket WAL
-and index commit and the durability acknowledgement.
+The forge tracks repositories in `_forge/catalog.json` via CAS and opens
+per-repository engines on demand up to a configurable resident cap, with idle
+eviction and bounded concurrency so slow repositories leave capacity for others.
+Each engine embeds jj-lib over a colocated jj/Git repo and exposes HTTP APIs
+(`/api/whoami`, `/api/repos`, `/repos/{name}/api/...`), writer leases, SSE
+wake-ups, and `/api/openapi.json` (mirrored in `packages/sdk-ts`).
 
-Daemon snapshots scope those same jj stores to one locally prepared graph.
-A disposable native jj backend computes new object identities; reads reuse the
-ordinary verified history cache and can read pending graph objects. Stock jj
-still scans files, rewrites the working-copy commit and rebases descendants.
-The client sends the graph, view, operation and head proposal together. The
-server rejects identity or normalized-byte mismatches before publishing heads;
-only an acknowledged graph enters the immutable client cache. Failed scans do
-not advance working-copy state. The temporary preparation store is removed at
-the end of each snapshot, including failure. Ordinary embedded jj commands
-continue using the individual store writes described above.
+Server-evaluated queries (tree listing, log, diff, search, batched prefetches)
+serve sparse, ephemeral, and read-only clients; searches cover the full
+revision. Workspace intents (`snapshot`, `new`, `describe`, `squash`, `rebase`)
+write immutable `shards/<commit_hex>` bundles before CAS-updating
+`workspaces/<name>.json`, avoiding global `index/heads.json` contention.
+Repository-level operations (`td land`, bookmark updates) merge onto a target
+bookmark, check conflicts and scope, and publish through the durable index path.
 
-### Workspace daemon
+CI checks persist at `checks/<change_id_hex>.json` keyed by jj Change ID so
+check history survives commit-ID rewrites (`td checks`). Head reads never
+reconcile or publish; reconciliation runs only after the durable bucket commit.
+Git credentials and remotes stay on the server; agents do not push with Git.
 
-The daemon turns a burst of relevant filesystem events into one jj snapshot and
-publish. The debounce interval is therefore the unacknowledged durability
-window. A server lease coordinates one cooperating daemon per workspace
-identity. A scoped renewal worker keeps that lease alive while snapshot and
-bucket publication block, while every new snapshot validates the role again.
-The lease is not an authorization lock checked by the publish endpoint.
-Remote head
-events are wake-ups: the daemon coalesces them with filesystem and timer wakes
-in bounded state, then refreshes authoritative heads. It marks local state
-stale but never moves files under an active editor.
-Concurrent rewrites of a stacked change can produce jj divergence: the
-rebased descendant and the workspace's independent rewrite both remain in
-published history. The daemon leaves the local files intact. An explicit jj
-workspace update reports divergence and can select either version; resolving
-that divergence remains an ordinary jj operation.
+### Compacted object storage
 
-### Server
+The bucket (local directory in dev, S3-compatible store in production) holds
+immutable publish records, zstd CAS segments (`segments/<id>.seg`), the head
+index (`index/heads.json`), and a checkpoint manifest naming the active zstd
+checkpoint (`checkpoints/<id>.chk`) and live segments. A bounded local NVMe LRU
+cache accelerates segment reads without holding authority.
 
-The forge layer records repository creation and local Git imports in the bucket
-catalog (`_forge/catalog.json` via CAS) and opens repository engines on demand.
-It marks a repository ready only after its initial history (including imported
-Git commits, trees, and blobs when imported via `td repo import`) is durable in
-the bucket. Warm requests reuse the resident engine; a cold host validates the
-catalog and recovers from the bucket before serving the repository.
-The forge manager retains one engine, its leases, and its event stream per
-repository up to a configurable resident limit (with idle-engine eviction when
-exceeded). Per-name loading slots keep slow bucket recovery from holding the
-manager lock; a bounded permit pool limits concurrent opens without merging
-repository state. Shared admission bounds decoded request bodies, active
-publishes, and staged object memory. Three general body slots and one small
-control slot keep writer renewal available without exceeding the four-body memory
-budget. Each repository serializes its publish commit and has its own bounded
-wait queue, so a slow repository leaves capacity for others.
+Cold recovery installs the active checkpoint and replays only post-checkpoint
+WAL entries (falling back to full WAL ancestry when no checkpoint exists).
+Content-addressed records make replay idempotent. Compaction packs reachable
+objects and writes a new checkpoint before optional mark-before-sweep GC
+removes entries unreferenced by durable roots (heads, workspace shards,
+bookmarks, and manifests).
 
-The server embeds jj-lib over a normal colocated jj/Git repository. It exposes an
-HTTP API for immutable objects, operations, views, mutable heads, writer leases,
-server-sent event wake-ups, and forge repository control (`/api/whoami`,
-`/api/repos`, `/repos/{name}/api/...`). The route definitions and generated CLI
-help describe the current API surface; the forge also serves an OpenAPI 3.1
-document at `/api/openapi.json`, mirrored by the TypeScript client in
-`packages/sdk-ts`.
+## Security model
 
-### Server-evaluated queries and workspace intents
+Under `--auth tailscale` (default), peers authenticate via Tailscale identity
+and authorize through `tandem.dev/cap/forge` grants or zero-config tag defaults:
 
-The forge evaluates read queries on the server: tree listing, log, diff,
-search, and batched prefetches support sparse and ephemeral clients without
-materializing a full local repository. Read-only identities can use these
-queries and prefetches, and searches cover the whole revision even when a
-workspace materialized only a subset of paths.
+- **`admin`:** Full forge control (create, import, delete) and unrestricted publishing.
+- **`workspace`:** Add commits, move its assigned workspace (`$node` expands to
+  the Tailscale node name), and update bookmarks in its own namespace.
+- **`readonly`:** Read repos, objects, queries, prefetches, storage stats, and
+  SSE events; mutations return HTTP 403.
+- **`statusWrite` / `tag:ci`:** Report CI checks without publish authority.
+  Zero-config `tag:ci` peers resolve as `readonly` with `statusWrite: true` for
+  `td checkout` and `td checks report`.
 
-Workspace mutations (`snapshot`, `new`, `describe`, `squash`, `rebase`) are
-server-executed intents over sharded per-workspace state. Each workspace has a
-versioned pointer at `workspaces/<name>.json` and immutable commit bundles at
-`shards/<commit_hex>`. The immutable shard is written before the pointer's
-compare-and-swap, and changes are serialized per workspace rather than on a
-global repository lock. Private workspace saves therefore avoid global
-`index/heads.json` contention and cold recovery scans the shard chains directly.
-`td land` and bookmark updates remain repository-level operations: they merge a
-workspace or revision onto a target bookmark, check conflicts, enforce bookmark
-scope, and publish through the durable index path.
-
-### CI checks
-
-CI check runs are durable bucket JSON keyed by jj Change ID at
-`checks/<change_id_hex>.json` and updated by compare-and-swap. A check records
-the current commit ID, status, reporter, summary, optional URL, and duration,
-so a describe or rebase that changes only the commit ID keeps the change's
-check history attached. Reporting and listing go through the checks endpoint
-and `td checks`; successful reports also emit a check-updated wake-up event.
-Admin identities and grants with `statusWrite` may report checks; zero-config
-`tag:ci` peers receive read-only access with check writes, so a CI runner can
-use `td checkout` and `td checks report` without publishing heads.
-
-The `jj-tandem-server` HTTP host parses and authenticates requests, manages
-writer leases and event streams, and owns control sockets and lifecycle. The headless
-`jj-tandem-repository` crate enforces view scope, serializes head updates,
-persists the durability transaction, applies it to jj, and emits head wake-ups.
-It accepts an already-authenticated publish identity and has no HTTP or client
-dependency. Reads of heads are read-only. Reconciliation belongs
-to the publish path because a read that mutates heads can force retries and
-diverge a change ID.
-
-### Bucket
-
-The bucket stores immutable publish records, immutable Storage v2 segments, a
-mutable head index, and a checkpoint manifest with its checkpoints. It may be a
-filesystem directory for local use or an S3-compatible object store for a
-replaceable server. The server repo is materialized from the checkpoint and the
-remaining index/WAL delta at startup; without a checkpoint it walks the WAL
-ancestry. Content-addressed records make replay idempotent.
-
-Storage v2 writes zstd-compressed WAL v2 frames (while continuing to decode v1
-frames), packs cold objects into immutable zstd CAS segments at
-`segments/<id>.seg`, and keeps a bounded local NVMe LRU cache of unpacked
-objects. `manifest/v2.json` names the active zstd checkpoint at
-`checkpoints/<id>.chk` and the live segments, so a cold boot installs the
-checkpoint's object index and jj index files without replaying full history,
-then replays only post-checkpoint WAL entries. Compaction packs reachable
-objects and writes a new checkpoint before an optional mark-before-sweep GC
-sweeps stale segments, checkpoints, and WAL entries not named by the durable
-roots (index heads, sharded workspaces, bookmarks, and manifests). The
-checkpoint format and recovery guarantees are owned by
-[docs/reliability.md](docs/reliability.md).
-
-The publish order and failure behavior are a protocol, not an implementation
-detail. See [docs/reliability.md](docs/reliability.md).
-
-## Data flow
-
-### Read
-
-1. jj asks one of its stores for content or repository state.
-2. Immutable content is served from the client's verified disk cache when
-   present; otherwise the HTTP client fetches it and caches it by content ID.
-3. Mutable heads bypass caches. Event streams only prompt a fresh head read;
-   events do not carry authoritative state and may coalesce.
-
-### Publish
-
-1. jj writes content-addressed objects, a view, and an operation.
-2. The client proposes an operation-head update against the observed version.
-3. The server validates identity and scope, makes the operation and reachable
-   staged content durable, and compare-and-swaps the durable index.
-4. Only then does it apply the update locally, reconcile heads through jj, and
-   acknowledge a state it can both serve and recover.
-5. A CAS loss is normal contention. The op-heads adapter refreshes the version
-   and retries publishing the same operation, preserving every concurrent head;
-   it does not rerun the jj transaction.
-
-## Security boundary
-
-Under `--auth tailscale` (default), every request is authenticated from the
-connecting Tailscale peer via the local `tailscaled` `WhoIs` socket (or trusted
-loopback `tailscale serve` headers). Authorization uses structured Tailscale
-App Capability grants (`tandem.dev/cap/forge`) or zero-config tailnet tag
-defaults:
-
-- **Admin (`admin`):** Full forge control (repository creation, import,
-  deletion) and unrestricted bookmark/head publishing.
-- **Workspace (`workspace`):** Scoped via a server-vouched view diff in
-  `crates/repository/src/scope.rs`: may add commits, move its assigned
-  workspace pointer (supporting `$node` expansion from the peer's Tailscale node
-  name), and move bookmarks in its own namespace without gaining control of
-  other workspaces or integration bookmarks like `main`.
-- **Read-only (`readonly`):** May inspect repos, objects, operations, views,
-  heads, server-evaluated queries, prefetches, storage statistics, and SSE
-  events; mutating endpoints return HTTP 403. A grant with
-  `statusWrite: true` adds permission to report CI checks without publish
-  authority.
-- **CI (`tag:ci` default):** Zero-config `tag:ci` peers resolve as read-only
-  with `statusWrite: true`; explicit `statusWrite` grants apply per repo. CI
-  runners can materialize a revision with `td checkout` and report checks with
-  `td checks report` without creating workspaces or moving heads.
-
-Requests with no matching grant fail closed (HTTP 401/403). `--auth none`
-disables peer verification for isolated local development/testing and optionally
-accepts `X-Tandem-As` (`admin`, `readonly`, `workspace:<name>`). Transport
-encryption comes from Tailscale WireGuard or `tailscale serve` HTTPS.
-
-## Git boundary
-
-Objects are jj/Git-compatible and the materialized server repository is
-colocated, so upstream operations use jj's normal Git support. Git credentials
-and shipping decisions stay on the server. Agents do not run Git operations or
-push directly.
+Unmatched requests fail closed (HTTP 401/403). `--auth none` is for isolated
+local development only and optionally accepts `X-Tandem-As` (`admin`,
+`readonly`, `workspace:<name>`). Transport encryption comes from Tailscale
+WireGuard or `tailscale serve` HTTPS.
 
 ## Current limits
 
-One active host serves each catalog. Automatic failover and active-active
-hosting are not implemented. A reverse proxy supplies TLS. Storage v2 provides
-zstd WAL frames, zstd CAS segments, a bounded NVMe LRU cache, O(1) index
-checkpoints, and compaction with mark-before-sweep GC (`td repo compact
-[--gc]`); do not apply external bucket lifecycle expiration outside that GC
-protocol.
-
-Integration and conflict resolution use ordinary jj commands. The server does
-not automatically merge each burst of edits.
-
-## Derived implementation detail
-
-### Build boundaries
-
-Tandem is a pre-1.0 Cargo workspace. The root centralizes dependency versions,
-profiles, and lints; the `jj-tandem` package is only the executable composition
-layer. Dependency arrows always point toward lower-level contracts:
-
-- Wire protocol and WAL formats are separate low-churn leaves. Storage owns
-  conditional object writes, not repository policy. jj interoperability owns
-  the version-sensitive jj encodings shared by both sides.
-- Client integration depends on protocol and jj interoperability. Workspace
-  automation depends on those client stores, never on server implementation.
-- Repository authority depends on WAL, storage, protocol values, and jj
-  interoperability. The network/lifecycle host depends on the repository,
-  never on the client or workspace implementation.
-- CLI composition depends on both branches. Simulation, shared test support,
-  and benchmarks are non-published packages allowed to exercise both branches.
-
-Keep format and interoperability APIs narrow: changes there rebuild both
-branches. Client/server behavior changes should invalidate only their own
-branch and its consumers. “Low churn” describes build boundaries, not a stable
-public API promise. `python3 scripts/check_workspace.py` checks production
-dependency direction and lockstep package versions. Use `cargo metadata --no-deps` to inspect current packages and dependencies.
-Use source and generated CLI help for commands, routes, modules, and tests;
-do not maintain duplicate inventories in prose.
+- Single active host per catalog; no automatic failover or active-active mode.
+- External TLS termination (e.g. `tailscale serve` or reverse proxy).
+- Reclaim bucket space only with `td repo compact --gc`; do not apply external
+  bucket lifecycle or expiration rules.
+- Conflicts and divergence are resolved via ordinary jj commands, not auto-merged.

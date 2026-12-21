@@ -1,6 +1,6 @@
 //! The bucket half of the server: WAL entries and the index object.
 //!
-//! The bucket is the durable source of truth (see `docs/reliability.md`).
+//! The bucket is the durable source of truth.
 //! Everything in this file exists
 //! to keep one ordering: a WAL entry, then the index compare-and-swap, and only
 //! then any local state — so a crash anywhere in between leaves the bucket

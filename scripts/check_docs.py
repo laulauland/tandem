@@ -18,11 +18,10 @@ ACTIVE_DOCS = {
     ROOT / "AGENTS.md",
     ROOT / "ARCHITECTURE.md",
     ROOT / "docs/README.md",
-    ROOT / "docs/reliability.md",
-    ROOT / "docs/testing.md",
     ROOT / "docs/operations.md",
     ROOT / "docs/self-hosting.md",
     ROOT / "docs/images/README.md",
+    ROOT / "packages/sdk-ts/README.md",
     ROOT / ".agents/skills/release/SKILL.md",
     ROOT / ".agents/skills/distributed-smoke/SKILL.md",
 }
@@ -37,6 +36,8 @@ RETIRED_PATHS = (
     "docs/hosting-on-exe.md",
     "docs/publish-improvements.md",
     "docs/decision-ledger.md",
+    "docs/reliability.md",
+    "docs/testing.md",
 )
 
 RETIRED_TERMS = {
@@ -44,12 +45,20 @@ RETIRED_TERMS = {
     "line-JSON": re.compile(r"line[- ]json", re.IGNORECASE),
     "raw TCP": re.compile(r"raw tcp", re.IGNORECASE),
     "slice-number planning": re.compile(r"\bslice\s*\d+", re.IGNORECASE),
+    "Forge v2": re.compile(r"\bforge\s+v2\b", re.IGNORECASE),
+    "Storage v2": re.compile(r"\bstorage\s+v2\b", re.IGNORECASE),
+    "WAL v2": re.compile(r"\bwal\s+v2\b", re.IGNORECASE),
+    "legacy jj versions": re.compile(r"\b0\.(?:38|45)\.1?\b"),
+    "legacy hosted domain": re.compile(r"tandem\.land", re.IGNORECASE),
+    "legacy bearer/admin/workspace tokens": re.compile(
+        r"\b(?:bearer|admin|workspace)\s+tokens?\b", re.IGNORECASE
+    ),
 }
 
 MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 INLINE_CODE = re.compile(r"`([^`\n]+)`")
 REPO_PATH_START = re.compile(
-    r"^(?:\.agents/|\.github/|benches/|crates/|docs/|scripts/|skills/|src/|tests/|testing/|"
+    r"^(?:\.agents/|\.github/|benches/|crates/|deploy/|docs/|packages/|scripts/|skills/|src/|tests/|testing/|"
     r"AGENTS\.md$|ARCHITECTURE\.md$|Cargo\.toml$|README\.md$)"
 )
 

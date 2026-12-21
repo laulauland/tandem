@@ -1,5 +1,4 @@
 //! One native hosted process, ten named repositories, and an explicit load mix.
-//! See docs/testing.md for benchmark usage.
 mod bench_support;
 
 use pollster::FutureExt as _;
