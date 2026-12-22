@@ -36,11 +36,12 @@ use tracing::Instrument as _;
 
 use super::Server;
 use jj_tandem_protocol::forge::{
-    CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, LandConflictBody,
-    LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse, ListWorkspacesResponse,
-    LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest,
-    SearchResponse, SetBookmarkRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
-    StorageStatsResponse, TreeListResponse, WorkspaceSummary,
+    CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, GitHubMirrorResponse,
+    LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse,
+    ListWorkspacesResponse, LogResponse, MirrorSyncRequest, MirrorSyncResponse, NewCommitRequest,
+    PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, SearchResponse, SetBookmarkRequest,
+    SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest, StorageStatsResponse,
+    TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
@@ -110,6 +111,13 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/checks", get(list_checks).post(report_check))
         .route("/api/storage", get(get_storage_stats))
         .route("/api/compact", post(compact_repository))
+        .route(
+            "/api/mirror/github",
+            get(get_github_mirror)
+                .put(put_github_mirror)
+                .delete(delete_github_mirror),
+        )
+        .route("/api/mirror/github/sync", post(sync_github_mirror))
         .route("/api/export/git-bundle", get(export_git_bundle))
         .route("/api/openapi.json", get(openapi_json))
         // Every route above, the handshake included. A server that answered
@@ -339,6 +347,12 @@ impl ApiError {
                 .is_some()
         {
             return Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<crate::github_mirror::MirrorPushError>()
+            .is_some()
+        {
+            return Self::new(StatusCode::BAD_GATEWAY, format!("{error:#}"));
         }
         if error
             .downcast_ref::<jj_tandem_repository::NotFound>()
@@ -852,6 +866,7 @@ async fn update_heads(
     .map_err(ApiError::from_publish)?;
 
     let status = if result.ok {
+        server.notify_mirror_changed();
         StatusCode::OK
     } else {
         StatusCode::PRECONDITION_FAILED
@@ -1300,6 +1315,7 @@ async fn set_bookmark(
     })
     .await
     .map_err(ApiError::from_forge)?;
+    server.notify_mirror_changed();
     Ok(StatusCode::OK)
 }
 
@@ -1315,6 +1331,7 @@ async fn delete_bookmark(
     })
     .await
     .map_err(ApiError::from_forge)?;
+    server.notify_mirror_changed();
     Ok(StatusCode::OK)
 }
 
@@ -1329,6 +1346,7 @@ async fn land_change(
     })
     .await
     .map_err(ApiError::from_forge)?;
+    server.notify_mirror_changed();
     Ok(Json(response))
 }
 
@@ -1457,6 +1475,82 @@ async fn compact_repository(
     })
     .await
     .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+// ─── Handlers: GitHub push mirror ────────────────────────────────────────────
+
+async fn get_github_mirror(
+    State(server): State<Arc<Server>>,
+) -> ApiResult<Json<GitHubMirrorResponse>> {
+    let response = blocking(&server, |server| server.get_github_mirror_sync())
+        .await
+        .map_err(ApiError::from_forge)?;
+    Ok(Json(response))
+}
+
+async fn put_github_mirror(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    Json(request): Json<SetGitHubMirrorRequest>,
+) -> ApiResult<Json<GitHubMirrorResponse>> {
+    if !authority_of(&extensions)?.is_admin() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin authority is required to configure the GitHub mirror",
+        ));
+    }
+    let response = blocking(&server, move |server| server.set_github_mirror_sync(request))
+        .await
+        .map_err(ApiError::from_forge)?;
+    server.notify_mirror_changed();
+    Ok(Json(response))
+}
+
+async fn delete_github_mirror(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+) -> ApiResult<StatusCode> {
+    if !authority_of(&extensions)?.is_admin() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin authority is required to delete the GitHub mirror",
+        ));
+    }
+    let deleted = blocking(&server, |server| server.delete_github_mirror_sync())
+        .await
+        .map_err(ApiError::from_forge)?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "GitHub mirror is not configured",
+        ))
+    }
+}
+
+async fn sync_github_mirror(
+    State(server): State<Arc<Server>>,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> ApiResult<Json<MirrorSyncResponse>> {
+    if !authority_of(&extensions)?.is_admin() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin authority is required to sync the GitHub mirror",
+        ));
+    }
+    let request: MirrorSyncRequest = if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+        MirrorSyncRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("invalid JSON body: {error}")))?
+    };
+    let response = server
+        .sync_github_mirror(true, request.force)
+        .await
+        .map_err(ApiError::from_forge)?;
     Ok(Json(response))
 }
 
@@ -2294,6 +2388,8 @@ mod forge_v2_tests {
             "/api/checks",
             "/api/storage",
             "/api/compact",
+            "/api/mirror/github",
+            "/api/mirror/github/sync",
             "/api/workspaces/{id}/snapshot",
             "/api/trees:prefetch",
             "/api/search",
@@ -2305,16 +2401,162 @@ mod forge_v2_tests {
         }
         assert!(doc["paths"]["/api/storage"]["get"].is_object());
         assert!(doc["paths"]["/api/compact"]["post"].is_object());
+        assert!(doc["paths"]["/api/mirror/github"]["get"].is_object());
+        assert!(doc["paths"]["/api/mirror/github"]["put"].is_object());
+        assert!(doc["paths"]["/api/mirror/github"]["delete"].is_object());
+        assert!(doc["paths"]["/api/mirror/github/sync"]["post"].is_object());
         for schema in [
             "StorageStatsResponse",
             "CompactRequest",
             "CompactResponse",
+            "MirrorSyncState",
+            "GitHubMirrorConfig",
+            "SetGitHubMirrorRequest",
+            "MirrorSyncStatus",
+            "GitHubMirrorResponse",
+            "MirrorSyncRequest",
+            "MirrorSyncResponse",
         ] {
             assert!(
                 doc["components"]["schemas"].get(schema).is_some(),
                 "OpenAPI document is missing schema {schema}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn github_mirror_routes_enforce_admin_mutations_and_allow_reads() {
+        let (_directory, app) = test_app();
+        let body = serde_json::json!({
+            "owner": "acme",
+            "repo": "demo",
+            "bookmarks": ["main"],
+            "force": false,
+            "enabled": true
+        });
+
+        for actor in ["readonly", "ci", "workspace:agent-a"] {
+            let (status, _, bytes) = call(
+                &app,
+                Method::GET,
+                "/api/mirror/github",
+                Body::empty(),
+                Some(actor),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "GET /api/mirror/github as {actor}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let mirror: GitHubMirrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert!(!mirror.app_configured);
+            assert!(mirror.config.is_none());
+
+            let (status, _, bytes) = call(
+                &app,
+                Method::PUT,
+                "/api/mirror/github",
+                json_body(body.clone()),
+                Some(actor),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "PUT /api/mirror/github as {actor}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+
+            let (status, _, bytes) = call(
+                &app,
+                Method::DELETE,
+                "/api/mirror/github",
+                Body::empty(),
+                Some(actor),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "DELETE /api/mirror/github as {actor}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+
+            let (status, _, bytes) = call(
+                &app,
+                Method::POST,
+                "/api/mirror/github/sync",
+                Body::empty(),
+                Some(actor),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "POST /api/mirror/github/sync as {actor}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+
+        // Admin sync before configuration returns 400.
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            "/api/mirror/github/sync",
+            Body::empty(),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Admin configure, read, sync without server GitHub App (400), delete, repeat delete (404).
+        let (status, _, bytes) = call(
+            &app,
+            Method::PUT,
+            "/api/mirror/github",
+            json_body(body),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let configured: GitHubMirrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(!configured.app_configured);
+        let cfg = configured.config.expect("mirror config");
+        assert_eq!(cfg.owner, "acme");
+        assert_eq!(cfg.repo, "demo");
+        assert_eq!(cfg.bookmarks, vec!["main".to_string()]);
+
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            "/api/mirror/github/sync",
+            Body::empty(),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _, _) = call(
+            &app,
+            Method::DELETE,
+            "/api/mirror/github",
+            Body::empty(),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _, _) = call(
+            &app,
+            Method::DELETE,
+            "/api/mirror/github",
+            Body::empty(),
+            Some("admin"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

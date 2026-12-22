@@ -8,6 +8,7 @@ import type {
   DescribeRequest,
   DiffResponse,
   ForgeEvent,
+  GitHubMirrorResponse,
   ImportLocalGitRequest,
   ImportLocalGitResponse,
   LandRequest,
@@ -17,12 +18,15 @@ import type {
   ListReposResponse,
   ListWorkspacesResponse,
   LogResponse,
+  MirrorSyncRequest,
+  MirrorSyncResponse,
   NewCommitRequest,
   RebaseRequest,
   RepoSummary,
   ReportCheckRequest,
   SearchResponse,
   SetBookmarkRequest,
+  SetGitHubMirrorRequest,
   SnapshotRequest,
   SnapshotResponse,
   SquashRequest,
@@ -664,6 +668,37 @@ export class RepoClient {
     return this.transport.request<CompactResponse>("POST", "/api/compact", {
       body: { gc: Boolean(req.gc) },
     });
+  }
+
+  githubMirror(): Promise<GitHubMirrorResponse> {
+    return this.transport.request<GitHubMirrorResponse>(
+      "GET",
+      "/api/mirror/github",
+    );
+  }
+
+  setGithubMirror(
+    req: SetGitHubMirrorRequest,
+  ): Promise<GitHubMirrorResponse> {
+    return this.transport.request<GitHubMirrorResponse>(
+      "PUT",
+      "/api/mirror/github",
+      { body: req },
+    );
+  }
+
+  async deleteGithubMirror(): Promise<void> {
+    await this.transport.requestVoid("DELETE", "/api/mirror/github");
+  }
+
+  syncGithubMirror(
+    req: MirrorSyncRequest = {},
+  ): Promise<MirrorSyncResponse> {
+    return this.transport.request<MirrorSyncResponse>(
+      "POST",
+      "/api/mirror/github/sync",
+      { body: { force: Boolean(req.force) } },
+    );
   }
 
   exportGitBundle(

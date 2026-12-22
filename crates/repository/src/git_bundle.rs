@@ -156,6 +156,42 @@ impl Repository {
             }
         };
 
+        let (temp, git_dir) = self.materialize_git_refs_to_temp_repo(&target_refs)?;
+
+        let bundle_path = temp.path().join("export.bundle");
+        let mut bundle_cmd = Command::new("git");
+        bundle_cmd
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .args(["bundle", "create"])
+            .arg(&bundle_path)
+            .arg("HEAD");
+        for (ref_name, _) in &target_refs {
+            bundle_cmd.arg(ref_name);
+        }
+        let output = bundle_cmd.output().context("run git bundle create")?;
+        if !output.status.success() {
+            bail!(
+                "git bundle create failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        fs::read(&bundle_path)
+            .with_context(|| format!("read generated Git bundle {}", bundle_path.display()))
+    }
+
+    /// Materialize the specified Git refs and their reachable objects from the
+    /// repository store into a disposable jj/Git repository.
+    pub(crate) fn materialize_git_refs_to_temp_repo(
+        &self,
+        target_refs: &[(String, CommitId)],
+    ) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+        if target_refs.is_empty() {
+            return Err(anyhow::Error::new(InvalidRequest(
+                "no Git refs specified for materialization".to_string(),
+            )));
+        }
+        let root_commit_id = self.store.root_commit_id().clone();
         let temp = tempfile::TempDir::new().context("create temporary directory for Git export")?;
         let export_dir = temp.path().join("export");
         fs::create_dir_all(&export_dir)
@@ -289,9 +325,9 @@ impl Repository {
             }
         }
 
-        let git_dir = export_git_backend.git_repo_path();
-        for (ref_name, commit_id) in &target_refs {
-            run_git(git_dir, &["update-ref", ref_name, &commit_id.hex()])
+        let git_dir = export_git_backend.git_repo_path().to_path_buf();
+        for (ref_name, commit_id) in target_refs {
+            run_git(&git_dir, &["update-ref", ref_name, &commit_id.hex()])
                 .with_context(|| format!("update Git ref {ref_name}"))?;
         }
         let default_ref = target_refs
@@ -305,29 +341,10 @@ impl Repository {
             .unwrap_or(&target_refs[0])
             .0
             .as_str();
-        run_git(git_dir, &["symbolic-ref", "HEAD", default_ref])
+        run_git(&git_dir, &["symbolic-ref", "HEAD", default_ref])
             .with_context(|| format!("set HEAD to {default_ref}"))?;
 
-        let bundle_path = temp.path().join("export.bundle");
-        let mut bundle_cmd = Command::new("git");
-        bundle_cmd
-            .arg("--git-dir")
-            .arg(git_dir)
-            .args(["bundle", "create"])
-            .arg(&bundle_path)
-            .arg("HEAD");
-        for (ref_name, _) in &target_refs {
-            bundle_cmd.arg(ref_name);
-        }
-        let output = bundle_cmd.output().context("run git bundle create")?;
-        if !output.status.success() {
-            bail!(
-                "git bundle create failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        fs::read(&bundle_path)
-            .with_context(|| format!("read generated Git bundle {}", bundle_path.display()))
+        Ok((temp, git_dir))
     }
 
     fn collect_commits_topological(
@@ -402,7 +419,7 @@ impl Repository {
     }
 }
 
-fn validate_git_branch_name(name: &str) -> Result<String> {
+pub(crate) fn validate_git_branch_name(name: &str) -> Result<String> {
     let invalid = |reason: &str| {
         Err(anyhow::Error::new(InvalidRequest(format!(
             "invalid Git branch name {name:?}: {reason}"

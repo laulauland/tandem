@@ -290,6 +290,53 @@ export interface CompactResponse {
   sweptCheckpoints: number;
 }
 
+// ─── GitHub push mirror ─────────────────────────────────────────────────────
+
+export type MirrorSyncState = "idle" | "synced" | "error";
+
+export interface GitHubMirrorConfig {
+  owner: string;
+  repo: string;
+  installationId?: number;
+  bookmarks: string[];
+  force: boolean;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+export interface SetGitHubMirrorRequest {
+  owner: string;
+  repo: string;
+  installationId?: number;
+  bookmarks?: string[];
+  force?: boolean;
+  enabled?: boolean;
+}
+
+export interface MirrorSyncStatus {
+  state: MirrorSyncState;
+  lastAttemptAt?: number;
+  lastSuccessAt?: number;
+  lastError?: string;
+  pushedRefs: Record<string, string>;
+}
+
+export interface GitHubMirrorResponse {
+  appConfigured: boolean;
+  config?: GitHubMirrorConfig;
+  status?: MirrorSyncStatus;
+}
+
+export interface MirrorSyncRequest {
+  force?: boolean;
+}
+
+export interface MirrorSyncResponse {
+  pushedRefs: Record<string, string>;
+  skipped: boolean;
+  status: MirrorSyncStatus;
+}
+
 // ─── Events ─────────────────────────────────────────────────────────────────
 
 export type ForgeEvent =

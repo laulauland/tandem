@@ -158,6 +158,39 @@ td checks report --server https://forge.tailnet.ts.net/project \
   --name unit --status passed --rev main
 ```
 
+## Mirror repositories to GitHub
+
+To enable one-way push mirroring from Tandem to GitHub, create a private GitHub
+App with **Repository permissions -> Contents: Read and write**, generate a
+private key (`.pem`), and install the App on your account or organization.
+
+Save the key at `/etc/tandem/github-app.pem` with mode `0600` owned by
+`tandem`, then configure `/etc/tandem/host.env` and restart `tandem`:
+
+```dotenv
+TANDEM_GITHUB_APP_ID=123456
+TANDEM_GITHUB_APP_PRIVATE_KEY_PATH=/etc/tandem/github-app.pem
+# Optional:
+# TANDEM_GITHUB_APP_INSTALLATION_ID=12345678
+# TANDEM_MIRROR_INTERVAL_SECS=30
+```
+
+The private key and minted installation tokens remain on the host and are never
+stored in the bucket.
+
+Configure and operate per-repository mirrors with `td repo mirror`:
+
+```bash
+td repo mirror set --server https://forge.tailnet.ts.net/project my-org/project --bookmark main
+td repo mirror status --server https://forge.tailnet.ts.net/project
+td repo mirror sync --server https://forge.tailnet.ts.net/project
+td repo mirror remove --server https://forge.tailnet.ts.net/project
+```
+
+Mirrors default to the `main` bookmark and perform one-way Tandem → GitHub
+pushes (non-force by default). Removing a mirror stops mirroring and does not
+delete the GitHub repository.
+
 ## Try a local S3 instance in Docker
 
 This loopback-only example uses SeaweedFS and `--auth none` to test S3

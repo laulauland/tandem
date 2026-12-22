@@ -19,12 +19,13 @@ use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
 use jj_tandem_protocol::{
     forge::{
         CheckRun, CompactRequest, CompactResponse, CreateRepoRequest, DescribeRequest,
-        DiffResponse, ImportLocalGitRequest, ImportLocalGitResponse, LandConflictBody,
-        LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse, ListReposResponse,
-        ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
-        ReportCheckRequest, RepoSummary, SearchResponse, SetBookmarkRequest, SnapshotRequest,
-        SnapshotResponse, SquashRequest, StorageStatsResponse, TreeListResponse, WhoAmIResponse,
-        WorkspaceSummary,
+        DiffResponse, GitHubMirrorResponse, ImportLocalGitRequest, ImportLocalGitResponse,
+        LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse,
+        ListReposResponse, ListWorkspacesResponse, LogResponse, MirrorSyncRequest,
+        MirrorSyncResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
+        ReportCheckRequest, RepoSummary, SearchResponse, SetBookmarkRequest,
+        SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
+        StorageStatsResponse, TreeListResponse, WhoAmIResponse, WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
     http::etag_for_version,
@@ -1270,6 +1271,49 @@ impl TandemClient {
         )?;
         let bytes = response.bytes().context("read git bundle response body")?;
         Ok(bytes.to_vec())
+    }
+
+    pub fn forge_get_github_mirror(&self) -> Result<GitHubMirrorResponse> {
+        let url = self.forge_url(&["api", "mirror", "github"], &[])?;
+        let response = Self::check(self.send(self.http.get(url))?, "get github mirror")?;
+        response.json().context("decode github mirror response")
+    }
+
+    pub fn forge_set_github_mirror(
+        &self,
+        req: &SetGitHubMirrorRequest,
+    ) -> Result<GitHubMirrorResponse> {
+        let url = self.forge_url(&["api", "mirror", "github"], &[])?;
+        let response = Self::check(
+            self.send(self.http.put(url).json(req))?,
+            "set github mirror",
+        )?;
+        response.json().context("decode github mirror response")
+    }
+
+    pub fn forge_delete_github_mirror(&self) -> Result<()> {
+        let url = self.forge_url(&["api", "mirror", "github"], &[])?;
+        let _ = Self::check(self.send(self.http.delete(url))?, "delete github mirror")?;
+        Ok(())
+    }
+
+    pub fn forge_sync_github_mirror(&self, force: bool) -> Result<MirrorSyncResponse> {
+        let url = self.forge_url(&["api", "mirror", "github", "sync"], &[])?;
+        let http = build_http_client(Some(BUNDLE_TIMEOUT))?;
+        let body = MirrorSyncRequest { force };
+        let mut request = http.post(url).json(&body);
+        if let Some(identity) = self.as_identity.as_deref() {
+            request = request.header("X-Tandem-As", identity);
+        }
+        let response = Self::check(
+            request
+                .send()
+                .with_context(|| format!("sync github mirror on {}", self.server_addr()))?,
+            "sync github mirror",
+        )?;
+        response
+            .json()
+            .context("decode github mirror sync response")
     }
 }
 
@@ -3149,5 +3193,237 @@ mod tests {
         );
         assert_eq!(requests[2].method, "DELETE");
         assert_eq!(requests[2].path, "/api/repos/demo?purge=true");
+    }
+
+    #[test]
+    fn forge_get_github_mirror_gets_and_decodes_response() {
+        use jj_tandem_protocol::forge::{GitHubMirrorConfig, MirrorSyncState, MirrorSyncStatus};
+
+        let expected = GitHubMirrorResponse {
+            app_configured: true,
+            config: Some(GitHubMirrorConfig {
+                owner: "acme".to_string(),
+                repo: "tandem".to_string(),
+                installation_id: Some(42),
+                bookmarks: vec!["main".to_string(), "release".to_string()],
+                force: false,
+                enabled: true,
+                updated_at: 100,
+            }),
+            status: Some(MirrorSyncStatus {
+                state: MirrorSyncState::Synced,
+                last_attempt_at: Some(110),
+                last_success_at: Some(110),
+                last_error: None,
+                pushed_refs: BTreeMap::from([("refs/heads/main".to_string(), "aa".repeat(20))]),
+            }),
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "GET".to_string(),
+                "/repos/monorepo/api/mirror/github".to_string(),
+            ),
+            (200, serde_json::to_vec(&expected).unwrap()),
+        )]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let actual = client.forge_get_github_mirror().expect("get github mirror");
+        assert_eq!(actual, expected);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/repos/monorepo/api/mirror/github");
+    }
+
+    #[test]
+    fn forge_set_github_mirror_puts_json_and_decodes_response() {
+        use jj_tandem_protocol::forge::GitHubMirrorConfig;
+
+        let req = SetGitHubMirrorRequest {
+            owner: "acme".to_string(),
+            repo: "tandem".to_string(),
+            installation_id: Some(7),
+            bookmarks: Some(vec!["main".to_string()]),
+            force: true,
+            enabled: Some(true),
+        };
+        let expected = GitHubMirrorResponse {
+            app_configured: true,
+            config: Some(GitHubMirrorConfig {
+                owner: "acme".to_string(),
+                repo: "tandem".to_string(),
+                installation_id: Some(7),
+                bookmarks: vec!["main".to_string()],
+                force: true,
+                enabled: true,
+                updated_at: 200,
+            }),
+            status: None,
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "PUT".to_string(),
+                "/repos/monorepo/api/mirror/github".to_string(),
+            ),
+            (200, serde_json::to_vec(&expected).unwrap()),
+        )]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let actual = client
+            .forge_set_github_mirror(&req)
+            .expect("set github mirror");
+        assert_eq!(actual, expected);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].path, "/repos/monorepo/api/mirror/github");
+        let sent: SetGitHubMirrorRequest = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(sent, req);
+    }
+
+    #[test]
+    fn forge_delete_github_mirror_accepts_200_and_204() {
+        for (status, body) in [(200, b"{}".to_vec()), (204, Vec::new())] {
+            let server = ForgeServer::start(HashMap::from([(
+                (
+                    "DELETE".to_string(),
+                    "/repos/monorepo/api/mirror/github".to_string(),
+                ),
+                (status, body),
+            )]));
+            let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+            client
+                .forge_delete_github_mirror()
+                .expect("delete github mirror");
+
+            let requests = server.take_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "DELETE");
+            assert_eq!(requests[0].path, "/repos/monorepo/api/mirror/github");
+        }
+    }
+
+    #[test]
+    fn forge_sync_github_mirror_posts_force_forwards_identity_and_decodes_response() {
+        use jj_tandem_protocol::forge::{MirrorSyncState, MirrorSyncStatus};
+
+        let expected = MirrorSyncResponse {
+            pushed_refs: BTreeMap::from([("refs/heads/main".to_string(), "bb".repeat(20))]),
+            skipped: false,
+            status: MirrorSyncStatus {
+                state: MirrorSyncState::Synced,
+                last_attempt_at: Some(300),
+                last_success_at: Some(300),
+                last_error: None,
+                pushed_refs: BTreeMap::from([("refs/heads/main".to_string(), "bb".repeat(20))]),
+            },
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            (
+                "POST".to_string(),
+                "/repos/monorepo/api/mirror/github/sync".to_string(),
+            ),
+            (200, serde_json::to_vec(&expected).unwrap()),
+        )]));
+        let client = TandemClient {
+            as_identity: Some("admin".to_string()),
+            ..forge_base_client(&format!("http://{}/repos/monorepo", server.addr))
+        };
+
+        let actual = client
+            .forge_sync_github_mirror(true)
+            .expect("sync github mirror");
+        assert_eq!(actual, expected);
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/repos/monorepo/api/mirror/github/sync");
+        assert_eq!(requests[0].identity.as_deref(), Some("admin"));
+        let sent_value: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(sent_value, serde_json::json!({"force": true}));
+    }
+
+    #[test]
+    fn forge_github_mirror_write_methods_propagate_403_errors() {
+        let server = ForgeServer::start(HashMap::from([
+            (
+                (
+                    "PUT".to_string(),
+                    "/repos/monorepo/api/mirror/github".to_string(),
+                ),
+                (
+                    403,
+                    br#"{"error":"admin required to configure mirror"}"#.to_vec(),
+                ),
+            ),
+            (
+                (
+                    "DELETE".to_string(),
+                    "/repos/monorepo/api/mirror/github".to_string(),
+                ),
+                (
+                    403,
+                    br#"{"error":"admin required to delete mirror"}"#.to_vec(),
+                ),
+            ),
+            (
+                (
+                    "POST".to_string(),
+                    "/repos/monorepo/api/mirror/github/sync".to_string(),
+                ),
+                (
+                    403,
+                    br#"{"error":"admin required to sync mirror"}"#.to_vec(),
+                ),
+            ),
+        ]));
+        let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
+
+        let set_err = client
+            .forge_set_github_mirror(&SetGitHubMirrorRequest {
+                owner: "acme".to_string(),
+                repo: "tandem".to_string(),
+                installation_id: None,
+                bookmarks: None,
+                force: false,
+                enabled: None,
+            })
+            .expect_err("403 set mirror");
+        let set_msg = format!("{set_err:#}");
+        assert!(set_msg.contains("403"), "{set_msg}");
+        assert!(
+            set_msg.contains("admin required to configure mirror"),
+            "{set_msg}"
+        );
+
+        let delete_err = client
+            .forge_delete_github_mirror()
+            .expect_err("403 delete mirror");
+        let delete_msg = format!("{delete_err:#}");
+        assert!(delete_msg.contains("403"), "{delete_msg}");
+        assert!(
+            delete_msg.contains("admin required to delete mirror"),
+            "{delete_msg}"
+        );
+
+        let sync_err = client
+            .forge_sync_github_mirror(false)
+            .expect_err("403 sync mirror");
+        let sync_msg = format!("{sync_err:#}");
+        assert!(sync_msg.contains("403"), "{sync_msg}");
+        assert!(
+            sync_msg.contains("admin required to sync mirror"),
+            "{sync_msg}"
+        );
+
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[1].method, "DELETE");
+        assert_eq!(requests[2].method, "POST");
     }
 }

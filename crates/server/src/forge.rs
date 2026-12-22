@@ -81,6 +81,8 @@ pub struct ForgeServer {
     staging_budget: Arc<jj_tandem_repository::StagingBudget>,
     public_url: String,
     max_resident_engines: usize,
+    github_app: Option<Arc<crate::github_mirror::GitHubAppAuth>>,
+    mirror_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ForgeServer {
@@ -130,7 +132,22 @@ impl ForgeServer {
             staging_budget: Arc::new(jj_tandem_repository::StagingBudget::default()),
             public_url,
             max_resident_engines,
+            github_app: None,
+            mirror_notify: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    pub fn with_github_app(
+        mut self,
+        github_app: Option<Arc<crate::github_mirror::GitHubAppAuth>>,
+    ) -> Self {
+        self.github_app = github_app;
+        self
+    }
+
+    pub fn with_mirror_notify(mut self, mirror_notify: Arc<tokio::sync::Notify>) -> Self {
+        self.mirror_notify = mirror_notify;
+        self
     }
 
     pub fn with_max_resident_engines(mut self, maximum: usize) -> Self {
@@ -262,13 +279,17 @@ impl ForgeServer {
                 self.faults.clone(),
                 self.staging_budget.clone(),
             )?;
-            let server = Arc::new(Server::from_repository_with_admissions(
-                repository,
-                self.auth_mode.clone(),
-                self.body_admission.clone(),
-                self.control_body_admission.clone(),
-                self.publish_admission.clone(),
-            ));
+            let server = Arc::new(
+                Server::from_repository_with_admissions(
+                    repository,
+                    self.auth_mode.clone(),
+                    self.body_admission.clone(),
+                    self.control_body_admission.clone(),
+                    self.publish_admission.clone(),
+                )
+                .with_github_app(self.github_app.clone())
+                .with_mirror_notify(Arc::clone(&self.mirror_notify)),
+            );
             if initialize {
                 server.durably_initialize()?;
             }
@@ -310,13 +331,17 @@ impl ForgeServer {
             self.faults.clone(),
             self.staging_budget.clone(),
         )?;
-        let server = Arc::new(Server::from_repository_with_admissions(
-            repository,
-            self.auth_mode.clone(),
-            self.body_admission.clone(),
-            self.control_body_admission.clone(),
-            self.publish_admission.clone(),
-        ));
+        let server = Arc::new(
+            Server::from_repository_with_admissions(
+                repository,
+                self.auth_mode.clone(),
+                self.body_admission.clone(),
+                self.control_body_admission.clone(),
+                self.publish_admission.clone(),
+            )
+            .with_github_app(self.github_app.clone())
+            .with_mirror_notify(Arc::clone(&self.mirror_notify)),
+        );
         Ok((server, summary))
     }
 
@@ -338,13 +363,17 @@ impl ForgeServer {
             self.faults.clone(),
             self.staging_budget.clone(),
         )?;
-        let server = Arc::new(Server::from_repository_with_admissions(
-            repository,
-            self.auth_mode.clone(),
-            self.body_admission.clone(),
-            self.control_body_admission.clone(),
-            self.publish_admission.clone(),
-        ));
+        let server = Arc::new(
+            Server::from_repository_with_admissions(
+                repository,
+                self.auth_mode.clone(),
+                self.body_admission.clone(),
+                self.control_body_admission.clone(),
+                self.publish_admission.clone(),
+            )
+            .with_github_app(self.github_app.clone())
+            .with_mirror_notify(Arc::clone(&self.mirror_notify)),
+        );
         Ok((server, summary))
     }
 
@@ -409,6 +438,95 @@ impl ForgeServer {
             }
         }
         compacted
+    }
+
+    /// Sync enabled GitHub mirrors across Ready repositories without loading
+    /// non-mirrored or disabled repositories into memory.
+    pub async fn sync_due_mirrors(self: &Arc<Self>) -> usize {
+        if self.github_app.is_none() {
+            return 0;
+        }
+        let repo_names = match blocking(Arc::clone(self), |server| {
+            Ok(server
+                .read_catalog()?
+                .0
+                .repos
+                .into_iter()
+                .filter(|(_, record)| record.state == RepoState::Ready)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>())
+        })
+        .await
+        {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(%error, "could not read forge catalog for background GitHub mirror sync");
+                return 0;
+            }
+        };
+
+        let mut synced = 0usize;
+        for name in repo_names {
+            let mirror_enabled = blocking(Arc::clone(self), {
+                let name = name.clone();
+                move |server| {
+                    let key = format!("repos/{name}/mirror/github.json");
+                    let Some(bytes) = server.bucket.get(&key)? else {
+                        return Ok(false);
+                    };
+                    let config: jj_tandem_protocol::forge::GitHubMirrorConfig =
+                        serde_json::from_slice(&bytes)
+                            .with_context(|| format!("decode mirror config {key}"))?;
+                    Ok(config.enabled)
+                }
+            })
+            .await;
+            match mirror_enabled {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(repository = %name, %error, "could not inspect GitHub mirror config");
+                    continue;
+                }
+            }
+
+            let loaded = blocking(Arc::clone(self), {
+                let name = name.clone();
+                move |server| {
+                    if server.engines.at_capacity() {
+                        server.engines.evict_idle();
+                    }
+                    server
+                        .engines
+                        .load(name.clone(), || server.open_engine(&name, false))
+                }
+            })
+            .await;
+            let engine = match loaded {
+                Ok(engine) => engine,
+                Err(error) => {
+                    tracing::warn!(repository = %name, %error, "could not open repository for GitHub mirror sync");
+                    continue;
+                }
+            };
+
+            match engine.sync_github_mirror(false, false).await {
+                Ok(response) => {
+                    if !response.skipped {
+                        synced += 1;
+                        tracing::info!(
+                            repository = %name,
+                            refs = response.pushed_refs.len(),
+                            "background forge GitHub mirror sync completed"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(repository = %name, %error, "background forge GitHub mirror sync failed");
+                }
+            }
+        }
+        synced
     }
 
     fn install_engine(&self, name: &str, engine: Arc<Server>) {
@@ -2569,5 +2687,76 @@ mod tests {
         assert!(
             harness.forge.bucket.list_prefix("repos/bundle-app/").unwrap().is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn sync_due_mirrors_skips_unconfigured_and_disabled_repos_without_loading_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let bucket = dir.path().join("bucket");
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("spawn openssl");
+        assert!(key_out.status.success());
+        let github_app = Arc::new(
+            crate::github_mirror::GitHubAppAuth::from_config(
+                crate::github_mirror::GitHubAppConfig {
+                    app_id: 1234,
+                    private_key_pem: String::from_utf8(key_out.stdout).unwrap(),
+                    default_installation_id: None,
+                    api_base: "http://127.0.0.1:1".to_string(),
+                    web_base: "http://127.0.0.1:1".to_string(),
+                },
+            )
+            .unwrap(),
+        );
+        let forge = ForgeServer::new(
+            cache_root.clone(),
+            bucket.to_string_lossy().to_string(),
+            AuthMode::None,
+        )
+        .unwrap()
+        .with_github_app(Some(github_app));
+        let harness = harness_with_forge(forge, dir, cache_root);
+
+        for name in ["plain-repo", "disabled-repo"] {
+            let (status, _) = call_simple(
+                &harness.router,
+                Method::POST,
+                "/api/repos",
+                Some(serde_json::json!({"name": name})),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::PUT,
+            "/repos/disabled-repo/api/mirror/github",
+            Some(serde_json::json!({
+                "owner": "acme",
+                "repo": "disabled",
+                "enabled": false
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Evict idle engines so neither repository is resident.
+        harness.forge.evict_idle();
+        assert_eq!(harness.forge.engines.len(), 0);
+
+        // sync_due_mirrors must skip both without loading either engine.
+        assert_eq!(harness.forge.sync_due_mirrors().await, 0);
+        assert_eq!(harness.forge.engines.len(), 0);
     }
 }

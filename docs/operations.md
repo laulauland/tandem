@@ -93,6 +93,9 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
   unpacks bookmarks (or `--rev` into `--branch`), or saves `--bundle`.
 - `td repo delete`: removes the repo from `_forge/catalog.json` and deletes the
   host cache (`--purge` / `?purge=true` also deletes `repos/<name>/`).
+- `td repo mirror status` / `td repo mirror sync`: inspects or triggers
+  one-way GitHub push mirroring (admin access required to configure, sync, or
+  remove a mirror).
 
 ## Backups
 
@@ -104,9 +107,10 @@ publishes and compaction during manual copies. Mark-before-sweep GC removes
 stale objects only after publishing the new manifest, keeping older versioned
 snapshots consistent.
 
-Back up Git remote config, service unit, Tailscale ACL policy, and S3
-credentials separately. Periodically restore into an isolated empty directory
-and verify operation-log walks and exact file bytes.
+Back up Git remote config, `/etc/tandem/github-app.pem` (alongside other host
+credentials), service unit, Tailscale ACL policy, and S3 credentials outside the
+host—never in the bucket or repository. Periodically restore into an isolated
+empty directory and verify operation-log walks and exact file bytes.
 
 ## Recover a lost server disk
 

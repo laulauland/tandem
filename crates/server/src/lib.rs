@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod control;
 pub mod forge;
+pub mod github_mirror;
 mod http;
 mod logging;
 pub mod openapi;
@@ -14,6 +15,7 @@ pub use auth::{AuthConfig, AuthMode, Authority};
 pub use http::router;
 pub use process::{resolve_control_socket, start_background, stop_background, StartedServer};
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -21,10 +23,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jj_tandem_protocol::forge::{
-    CheckRun, DescribeRequest, DiffResponse, LandRequest, LandResponse, ListBookmarksResponse,
-    ListChecksResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest, PrefetchTreeRequest,
-    RebaseRequest, ReportCheckRequest, SearchResponse, SnapshotRequest, SnapshotResponse,
-    SquashRequest, TreeListResponse, WorkspaceSummary,
+    CheckRun, DescribeRequest, DiffResponse, GitHubMirrorResponse, LandRequest, LandResponse,
+    ListBookmarksResponse, ListChecksResponse, ListWorkspacesResponse, LogResponse,
+    MirrorSyncResponse, MirrorSyncState, MirrorSyncStatus, NewCommitRequest, PrefetchTreeRequest,
+    RebaseRequest, ReportCheckRequest, SearchResponse, SetGitHubMirrorRequest, SnapshotRequest,
+    SnapshotResponse, SquashRequest, TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
 use jj_tandem_repository::{MalformedId, NotFound, PublishAuthority, Repository, UpdateResult, ScopeDenied};
@@ -37,6 +40,9 @@ pub struct Server {
     body_admission: Arc<tokio::sync::Semaphore>,
     control_body_admission: Arc<tokio::sync::Semaphore>,
     publish_admission: PublishAdmission,
+    pub(crate) github_app: Option<Arc<github_mirror::GitHubAppAuth>>,
+    pub(crate) mirror_notify: Arc<tokio::sync::Notify>,
+    mirror_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 const MAX_DECODED_BODIES: usize = 4;
@@ -227,7 +233,23 @@ impl Server {
             body_admission,
             control_body_admission,
             publish_admission: PublishAdmission::new(host_publish),
+            github_app: None,
+            mirror_notify: Arc::new(tokio::sync::Notify::new()),
+            mirror_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn with_github_app(
+        mut self,
+        github_app: Option<Arc<github_mirror::GitHubAppAuth>>,
+    ) -> Self {
+        self.github_app = github_app;
+        self
+    }
+
+    pub fn with_mirror_notify(mut self, mirror_notify: Arc<tokio::sync::Notify>) -> Self {
+        self.mirror_notify = mirror_notify;
+        self
     }
 
     #[doc(hidden)]
@@ -442,6 +464,198 @@ impl Server {
         self.repository.list_checks_sync(change_id, commit_id, rev)
     }
 
+    pub fn get_github_mirror_sync(&self) -> Result<GitHubMirrorResponse> {
+        Ok(GitHubMirrorResponse {
+            app_configured: self.github_app.is_some(),
+            config: self.repository.get_github_mirror_config_sync()?,
+            status: self.repository.get_github_mirror_status_sync()?,
+        })
+    }
+
+    pub fn set_github_mirror_sync(
+        &self,
+        req: SetGitHubMirrorRequest,
+    ) -> Result<GitHubMirrorResponse> {
+        let config = self.repository.set_github_mirror_config_sync(req)?;
+        let status = self.repository.get_github_mirror_status_sync()?;
+        Ok(GitHubMirrorResponse {
+            app_configured: self.github_app.is_some(),
+            config: Some(config),
+            status,
+        })
+    }
+
+    pub fn delete_github_mirror_sync(&self) -> Result<bool> {
+        self.repository.delete_github_mirror_config_sync()
+    }
+
+    pub fn notify_mirror_changed(&self) {
+        self.mirror_notify.notify_one();
+    }
+
+    pub async fn sync_github_mirror(
+        self: &Arc<Self>,
+        manual: bool,
+        force_override: bool,
+    ) -> Result<MirrorSyncResponse> {
+        let _guard = self.mirror_sync_lock.lock().await;
+        let server = Arc::clone(self);
+        let (config, previous_status) = tokio::task::spawn_blocking(move || {
+            Ok::<_, anyhow::Error>((
+                server.repository.get_github_mirror_config_sync()?,
+                server.repository.get_github_mirror_status_sync()?,
+            ))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("mirror state task failed: {error}"))??;
+
+        let Some(config) = config else {
+            return Err(anyhow::Error::new(jj_tandem_repository::InvalidRequest(
+                "GitHub mirror is not configured".to_string(),
+            )));
+        };
+
+        let idle_status = || MirrorSyncStatus {
+            state: MirrorSyncState::Idle,
+            last_attempt_at: None,
+            last_success_at: None,
+            last_error: None,
+            pushed_refs: BTreeMap::new(),
+        };
+
+        if !manual && !config.enabled {
+            let status = previous_status.unwrap_or_else(idle_status);
+            return Ok(MirrorSyncResponse {
+                pushed_refs: status.pushed_refs.clone(),
+                skipped: true,
+                status,
+            });
+        }
+
+        let Some(github_app) = self.github_app.clone() else {
+            return Err(anyhow::Error::new(jj_tandem_repository::InvalidRequest(
+                "GitHub App credentials are not configured on this server".to_string(),
+            )));
+        };
+
+        let server = Arc::clone(self);
+        let bookmarks = config.bookmarks.clone();
+        let refs = tokio::task::spawn_blocking(move || {
+            server.repository.resolve_mirror_bookmarks_sync(&bookmarks)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("mirror bookmark resolve task failed: {error}"))??;
+
+        if refs.is_empty() {
+            let status = previous_status.unwrap_or_else(idle_status);
+            return Ok(MirrorSyncResponse {
+                pushed_refs: BTreeMap::new(),
+                skipped: true,
+                status,
+            });
+        }
+
+        if !force_override {
+            if let Some(prev) = previous_status.as_ref() {
+                if prev.state == MirrorSyncState::Synced && prev.pushed_refs == refs {
+                    return Ok(MirrorSyncResponse {
+                        pushed_refs: refs,
+                        skipped: true,
+                        status: prev.clone(),
+                    });
+                }
+            }
+        }
+
+        let server = Arc::clone(self);
+        let refs_for_materialize = refs.clone();
+        let (temp_dir, git_dir) = tokio::task::spawn_blocking(move || {
+            server
+                .repository
+                .materialize_mirror_git_repo_sync(&refs_for_materialize)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("mirror materialization task failed: {error}"))??;
+
+        let attempt_at = github_mirror::now_unix_secs();
+        let force_push = config.force || force_override;
+        let push_result: Result<()> = async {
+            let installation_id = github_app
+                .resolve_installation_id(&config.owner, &config.repo, config.installation_id)
+                .await?;
+            let token = github_app
+                .installation_token(&config.owner, &config.repo, installation_id)
+                .await?;
+            let app = Arc::clone(&github_app);
+            let owner = config.owner.clone();
+            let repo = config.repo.clone();
+            let refs_for_push = refs.clone();
+            let git_dir_for_push = git_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                app.push_refs_sync(
+                    &git_dir_for_push,
+                    &owner,
+                    &repo,
+                    &refs_for_push,
+                    &token,
+                    force_push,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("mirror push task failed: {error}"))?
+        }
+        .await;
+        drop(temp_dir);
+
+        match push_result {
+            Ok(()) => {
+                let status = MirrorSyncStatus {
+                    state: MirrorSyncState::Synced,
+                    last_attempt_at: Some(attempt_at),
+                    last_success_at: Some(attempt_at),
+                    last_error: None,
+                    pushed_refs: refs.clone(),
+                };
+                let server = Arc::clone(self);
+                let status_to_store = status.clone();
+                tokio::task::spawn_blocking(move || {
+                    server
+                        .repository
+                        .record_github_mirror_status_sync(&status_to_store)
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("mirror status write task failed: {error}"))??;
+                Ok(MirrorSyncResponse {
+                    pushed_refs: refs,
+                    skipped: false,
+                    status,
+                })
+            }
+            Err(error) => {
+                let status = MirrorSyncStatus {
+                    state: MirrorSyncState::Error,
+                    last_attempt_at: Some(attempt_at),
+                    last_success_at: previous_status.as_ref().and_then(|s| s.last_success_at),
+                    last_error: Some(format!("{error:#}")),
+                    pushed_refs: previous_status
+                        .map(|s| s.pushed_refs)
+                        .unwrap_or_default(),
+                };
+                let server = Arc::clone(self);
+                if let Err(record_err) = tokio::task::spawn_blocking(move || {
+                    server.repository.record_github_mirror_status_sync(&status)
+                })
+                .await
+                .map_err(|join_err| anyhow::anyhow!("mirror status write task failed: {join_err}"))
+                .and_then(|inner| inner)
+                {
+                    tracing::warn!(error = %record_err, "failed to persist GitHub mirror error status");
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn storage_stats_sync(
         &self,
     ) -> Result<jj_tandem_protocol::forge::StorageStatsResponse> {
@@ -540,6 +754,7 @@ pub struct ServeOptions {
     pub auth: AuthConfig,
     pub single_repo: bool,
     pub compact_interval_secs: u64,
+    pub mirror_interval_secs: u64,
 }
 
 pub async fn run_serve(opts: ServeOptions) -> Result<()> {
@@ -559,14 +774,29 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         tracing::debug!(log_file = %path, "serve log file argument");
     }
 
+    let github_app = match github_mirror::GitHubAppConfig::from_env()? {
+        Some(config) => {
+            tracing::info!(
+                app_id = config.app_id,
+                api_base = %config.api_base,
+                web_base = %config.web_base,
+                default_installation_id = config.default_installation_id,
+                "GitHub App mirror integration enabled"
+            );
+            Some(Arc::new(github_mirror::GitHubAppAuth::from_config(config)?))
+        }
+        None => None,
+    };
+    let mirror_notify = Arc::new(tokio::sync::Notify::new());
+
     let cache_root = PathBuf::from(&opts.repo_path);
     let auth_mode = opts.auth.into_mode();
     let (router, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
-        let server = Arc::new(Server::new(
-            cache_root,
-            opts.bucket.as_deref(),
-            auth_mode,
-        )?);
+        let server = Arc::new(
+            Server::new(cache_root, opts.bucket.as_deref(), auth_mode)?
+                .with_github_app(github_app.clone())
+                .with_mirror_notify(Arc::clone(&mirror_notify)),
+        );
         let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
         (http::router(Arc::clone(&server)), bucket_status, Some(server), None)
     } else {
@@ -576,11 +806,11 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
                 .to_string_lossy()
                 .into_owned()
         });
-        let forge = Arc::new(forge::ForgeServer::new(
-            cache_root,
-            bucket_spec.clone(),
-            auth_mode,
-        )?);
+        let forge = Arc::new(
+            forge::ForgeServer::new(cache_root, bucket_spec.clone(), auth_mode)?
+                .with_github_app(github_app.clone())
+                .with_mirror_notify(Arc::clone(&mirror_notify)),
+        );
         let bucket_status = control::BucketStatus {
             backend: "forge".to_string(),
             location: bucket_spec,
@@ -592,6 +822,8 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         };
         (forge::router(Arc::clone(&forge)), bucket_status, None, Some(forge))
     };
+    let single_mirror_server = single_compactor.clone();
+    let forge_mirror_server = forge_compactor.clone();
 
     let listener = tokio::net::TcpListener::bind(&opts.listen_addr)
         .await
@@ -682,6 +914,67 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     } else {
         None
     };
+    let (mirror_stop_tx, mut mirror_stop_rx) = tokio::sync::watch::channel(false);
+    let mirror_task = if github_app.is_some() && opts.mirror_interval_secs > 0 {
+        let interval_secs = opts.mirror_interval_secs;
+        let notify = Arc::clone(&mirror_notify);
+        tracing::info!(interval_secs, "starting background GitHub mirror loop");
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = notify.notified() => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                            changed = mirror_stop_rx.changed() => {
+                                if changed.is_err() || *mirror_stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    changed = mirror_stop_rx.changed() => {
+                        if changed.is_err() || *mirror_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+                if *mirror_stop_rx.borrow() {
+                    break;
+                }
+                if let Some(forge) = &forge_mirror_server {
+                    let synced = forge.sync_due_mirrors().await;
+                    tracing::debug!(synced, "background forge mirror tick complete");
+                } else if let Some(server) = &single_mirror_server {
+                    match server.sync_github_mirror(false, false).await {
+                        Ok(response) => {
+                            if !response.skipped {
+                                tracing::info!(
+                                    refs = response.pushed_refs.len(),
+                                    "background GitHub mirror sync completed"
+                                );
+                            }
+                        }
+                        Err(error)
+                            if error
+                                .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+                                .is_some() =>
+                        {
+                            tracing::debug!(%error, "background GitHub mirror sync skipped");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "background GitHub mirror sync failed");
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
     let serve = tokio::spawn(std::future::IntoFuture::into_future(
         axum::serve(
@@ -697,12 +990,20 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         _ = shutdown_rx.recv() => tracing::info!("shutdown requested via control socket, draining connections"),
     }
     let _ = compact_stop_tx.send(true);
+    let _ = mirror_stop_tx.send(true);
     let _ = drain_tx.send(());
     if let Some(task) = compact_task {
         match tokio::time::timeout(Duration::from_secs(5), task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "background compaction task failed"),
             Err(_) => tracing::warn!("background compaction shutdown timeout reached"),
+        }
+    }
+    if let Some(task) = mirror_task {
+        match tokio::time::timeout(Duration::from_secs(5), task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "background GitHub mirror task failed"),
+            Err(_) => tracing::warn!("background GitHub mirror shutdown timeout reached"),
         }
     }
     match tokio::time::timeout(Duration::from_secs(5), serve).await {

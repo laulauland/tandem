@@ -34,6 +34,8 @@ mod file_batching;
 mod fixture_readiness;
 #[path = "integration/git_round_trip.rs"]
 mod git_round_trip;
+#[path = "integration/github_mirror.rs"]
+mod github_mirror;
 #[path = "integration/handshake.rs"]
 mod handshake;
 #[path = "integration/forge_lifecycle.rs"]

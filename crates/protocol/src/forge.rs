@@ -1,5 +1,7 @@
 //! Forge control-plane types for the self-hosted Tailscale forge.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -484,6 +486,153 @@ pub struct CompactResponse {
     pub swept_wal_entries: usize,
     pub swept_segments: usize,
     pub swept_checkpoints: usize,
+}
+
+// ─── GitHub push mirror ─────────────────────────────────────────────────────
+
+fn default_mirror_bookmarks() -> Vec<String> {
+    vec!["main".to_string()]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Validate a GitHub user or organization name.
+pub fn validate_github_owner(owner: &str) -> Result<(), String> {
+    if !(1..=39).contains(&owner.len()) {
+        return Err(format!(
+            "GitHub owner must be 1 to 39 bytes, got {}",
+            owner.len()
+        ));
+    }
+    let bytes = owner.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return Err(format!(
+            "GitHub owner {owner:?} must start and end with an ASCII letter or digit"
+        ));
+    }
+    if owner.contains("--") {
+        return Err(format!(
+            "GitHub owner {owner:?} must not contain consecutive hyphens"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(format!(
+            "GitHub owner {owner:?} may contain only ASCII letters, digits, and '-'"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a GitHub repository name (without a trailing `.git` suffix).
+pub fn validate_github_repo(repo: &str) -> Result<(), String> {
+    if !(1..=100).contains(&repo.len()) {
+        return Err(format!(
+            "GitHub repository name must be 1 to 100 bytes, got {}",
+            repo.len()
+        ));
+    }
+    if repo == "." || repo == ".." {
+        return Err(format!("GitHub repository name {repo:?} is not allowed"));
+    }
+    if repo.ends_with(".git") {
+        return Err(format!(
+            "GitHub repository name {repo:?} must not end with '.git'"
+        ));
+    }
+    if !repo
+        .as_bytes()
+        .iter()
+        .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "GitHub repository name {repo:?} may contain only ASCII letters, digits, '.', '_', and '-'"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MirrorSyncState {
+    Idle,
+    Synced,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubMirrorConfig {
+    pub owner: String,
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installation_id: Option<u64>,
+    #[serde(default = "default_mirror_bookmarks")]
+    pub bookmarks: Vec<String>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetGitHubMirrorRequest {
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    #[serde(default)]
+    pub bookmarks: Option<Vec<String>>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSyncStatus {
+    pub state: MirrorSyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub pushed_refs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubMirrorResponse {
+    pub app_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<GitHubMirrorConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<MirrorSyncStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSyncRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorSyncResponse {
+    pub pushed_refs: BTreeMap<String, String>,
+    pub skipped: bool,
+    pub status: MirrorSyncStatus,
 }
 
 // ─── Events ──────────────────────────────────────────────────────────────────
@@ -1236,6 +1385,110 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CompactResponse>(json).unwrap(),
             no_segment
+        );
+    }
+
+    #[test]
+    fn github_owner_and_repo_validators_enforce_boundaries() {
+        for valid in ["a", "laulauland", "my-org-1", &"a".repeat(39)] {
+            assert!(validate_github_owner(valid).is_ok(), "owner {valid}");
+        }
+        for invalid in [
+            "",
+            "-abc",
+            "abc-",
+            "a--b",
+            "bad_owner",
+            "bad/owner",
+            &"a".repeat(40),
+        ] {
+            assert!(validate_github_owner(invalid).is_err(), "owner {invalid}");
+        }
+
+        for valid in ["a", "tandem", "my.repo_1-2", &"r".repeat(100)] {
+            assert!(validate_github_repo(valid).is_ok(), "repo {valid}");
+        }
+        for invalid in ["", ".", "..", "repo.git", "a/b", "bad name", &"r".repeat(101)] {
+            assert!(validate_github_repo(invalid).is_err(), "repo {invalid}");
+        }
+    }
+
+    #[test]
+    fn github_mirror_dtos_defaults_and_roundtrips() {
+        let config: GitHubMirrorConfig =
+            serde_json::from_str(r#"{"owner":"laulauland","repo":"tandem"}"#).unwrap();
+        assert_eq!(config.bookmarks, vec!["main".to_string()]);
+        assert!(!config.force);
+        assert!(config.enabled);
+        assert_eq!(config.updated_at, 0);
+        assert!(config.installation_id.is_none());
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(json.get("installationId").is_none());
+        assert_eq!(json["updatedAt"], 0);
+        assert_eq!(
+            serde_json::from_value::<GitHubMirrorConfig>(json).unwrap(),
+            config
+        );
+
+        let req: SetGitHubMirrorRequest =
+            serde_json::from_str(r#"{"owner":"org","repo":"proj"}"#).unwrap();
+        assert!(!req.force);
+        assert!(req.enabled.is_none());
+        assert!(req.bookmarks.is_none());
+        assert!(req.installation_id.is_none());
+
+        let mut pushed_refs = BTreeMap::new();
+        pushed_refs.insert("main".to_string(), "deadbeef".to_string());
+        let status = MirrorSyncStatus {
+            state: MirrorSyncState::Synced,
+            last_attempt_at: Some(10),
+            last_success_at: Some(10),
+            last_error: None,
+            pushed_refs: pushed_refs.clone(),
+        };
+        let status_json = serde_json::to_value(&status).unwrap();
+        assert_eq!(status_json["state"], "synced");
+        assert!(status_json.get("lastError").is_none());
+        assert_eq!(status_json["pushedRefs"]["main"], "deadbeef");
+        assert_eq!(
+            serde_json::from_value::<MirrorSyncStatus>(status_json).unwrap(),
+            status
+        );
+
+        let resp = GitHubMirrorResponse {
+            app_configured: true,
+            config: Some(config),
+            status: Some(status.clone()),
+        };
+        let resp_json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_json["appConfigured"], true);
+        assert_eq!(
+            serde_json::from_value::<GitHubMirrorResponse>(resp_json).unwrap(),
+            resp
+        );
+
+        let unconfigured = GitHubMirrorResponse {
+            app_configured: false,
+            config: None,
+            status: None,
+        };
+        let unconfigured_json = serde_json::to_value(&unconfigured).unwrap();
+        assert!(unconfigured_json.get("config").is_none());
+        assert!(unconfigured_json.get("status").is_none());
+
+        let sync_req: MirrorSyncRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(sync_req, MirrorSyncRequest { force: false });
+
+        let sync_resp = MirrorSyncResponse {
+            pushed_refs,
+            skipped: false,
+            status,
+        };
+        let sync_json = serde_json::to_value(&sync_resp).unwrap();
+        assert_eq!(sync_json["skipped"], false);
+        assert_eq!(
+            serde_json::from_value::<MirrorSyncResponse>(sync_json).unwrap(),
+            sync_resp
         );
     }
 }

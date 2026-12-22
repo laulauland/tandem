@@ -70,6 +70,7 @@ Run `tandem --help` for the current command reference.
 - **Sharded workspaces and landing:** private workspace state is sharded across `workspaces/*.json` and immutable `shards/<commit_hex>` entries to avoid global head contention; `td land` merges onto a target bookmark with conflict checks.
 - **Change-ID CI checks:** `td checks` records and lists results keyed by jj Change ID so checks survive rewrites. `tag:ci` peers or `statusWrite` grants report checks without publish access.
 - **Git import and export:** `td repo import` loads local Git repos or bundles; `td repo export` writes bookmarks or revisions back to Git.
+- **GitHub push mirroring:** `td repo mirror` configures one-way Tandem → GitHub push mirroring using a host-side GitHub App.
 - **OpenAPI and TypeScript SDK:** `/api/openapi.json` serves the OpenAPI 3.1 schema, paired with the TypeScript client in [packages/sdk-ts](packages/sdk-ts/README.md).
 - **Compacted object storage:** zstd-compressed WAL frames and immutable CAS segments pair with a bounded local NVMe LRU cache and checkpointed cold recovery via `td repo compact --gc`.
 

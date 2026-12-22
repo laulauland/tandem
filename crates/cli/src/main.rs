@@ -11,7 +11,8 @@ use jj_tandem_client::{
     forge_import_local_git, forge_list_repos, forge_whoami, LandRequest, TandemClient,
 };
 use jj_tandem_protocol::forge::{
-    CheckRun, CheckStatus, ForgeRole, ReportCheckRequest,
+    validate_github_owner, validate_github_repo, CheckRun, CheckStatus, ForgeRole,
+    MirrorSyncState, ReportCheckRequest, SetGitHubMirrorRequest,
 };
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_server::{self as server, control, resolve_control_socket};
@@ -80,6 +81,19 @@ ENVIRONMENT:
     TANDEM_COMPACT_INTERVAL_SECS
                             Interval in seconds for background compaction and GC
                             in `td serve` (0 disables background compaction)
+    TANDEM_GITHUB_APP_ID    GitHub App numeric ID used to authenticate one-way
+                            push mirrors in `td serve`
+    TANDEM_GITHUB_APP_PRIVATE_KEY_PATH
+                            Path to the GitHub App RSA private key PEM file
+                            (PKCS#1 or PKCS#8); read at startup and kept in
+                            memory only
+    TANDEM_GITHUB_APP_INSTALLATION_ID
+                            Default GitHub App installation ID when not
+                            overridden per repository
+    TANDEM_MIRROR_INTERVAL_SECS
+                            Interval in seconds for background GitHub mirror
+                            reconciliation in `td serve` (defaults to 30;
+                            0 disables background mirroring)
 
 SETUP:
     # Start a multi-repository forge authenticated by Tailscale
@@ -92,6 +106,12 @@ SETUP:
     # Import a local Git repo over HTTP (or --server-local on the host), export back to Git
     td repo import --server forge.ts.net ./existing-git project
     td repo export --server forge.ts.net/project ./exported-git
+
+    # Configure, inspect, sync, and remove a one-way GitHub push mirror
+    td repo mirror set --server forge.ts.net/project owner/repo --bookmark main
+    td repo mirror status --server forge.ts.net/project
+    td repo mirror sync --server forge.ts.net/project
+    td repo mirror remove --server forge.ts.net/project
 
     # Clone a repository into a workspace (add --create to create it on demand)
     td clone forge.ts.net/monorepo ./work --workspace agent-a
@@ -270,6 +290,9 @@ enum Commands {
         /// Interval in seconds for background compaction and GC (0 disables)
         #[arg(long, env = "TANDEM_COMPACT_INTERVAL_SECS", default_value_t = 0)]
         compact_interval_secs: u64,
+        /// Interval in seconds for background GitHub push mirror sync (0 disables)
+        #[arg(long, env = "TANDEM_MIRROR_INTERVAL_SECS", default_value_t = 30)]
+        mirror_interval_secs: u64,
     },
 
     /// Initialize a tandem-backed workspace
@@ -570,6 +593,77 @@ enum RepoCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage a one-way GitHub push mirror for a repository
+    Mirror {
+        #[command(subcommand)]
+        command: MirrorCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum MirrorCommands {
+    /// Show GitHub mirror configuration and sync status
+    Status {
+        /// Server address (host:port or URL) or repository address
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge
+        #[arg(long)]
+        name: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure the GitHub push mirror target for a repository
+    Set {
+        /// Server address (host:port or URL) or repository address
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge
+        #[arg(long)]
+        name: Option<String>,
+        /// Target GitHub repository (<owner>/<repo>[.git] or https://github.com/<owner>/<repo>[.git])
+        target: String,
+        /// Bookmark to mirror (repeatable; defaults to server default)
+        #[arg(long = "bookmark")]
+        bookmarks: Vec<String>,
+        /// Override the GitHub App installation ID for this repository
+        #[arg(long)]
+        installation_id: Option<u64>,
+        /// Force-push mirrored branches
+        #[arg(long)]
+        force: bool,
+        /// Save the mirror configuration in a disabled state
+        #[arg(long)]
+        disabled: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the GitHub push mirror configuration
+    Remove {
+        /// Server address (host:port or URL) or repository address
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Trigger an immediate GitHub mirror sync
+    Sync {
+        /// Server address (host:port or URL) or repository address
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Repository name on a multi-repository forge
+        #[arg(long)]
+        name: Option<String>,
+        /// Force a push even when bookmarks match the last pushed refs
+        #[arg(long)]
+        force: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -693,6 +787,7 @@ pub fn main() -> ExitCode {
             cap_key,
             single_repo,
             compact_interval_secs,
+            mirror_interval_secs,
         }) => run_serve(
             &listen,
             &repo,
@@ -707,6 +802,7 @@ pub fn main() -> ExitCode {
             &cap_key,
             single_repo,
             compact_interval_secs,
+            mirror_interval_secs,
         ),
         Some(Commands::Init {
             server,
@@ -852,6 +948,39 @@ pub fn main() -> ExitCode {
                 gc,
                 json,
             } => run_repo_compact(&server, name.as_deref(), gc, json),
+            RepoCommands::Mirror { command } => match command {
+                MirrorCommands::Status { server, name, json } => {
+                    run_repo_mirror_status(&server, name.as_deref(), json)
+                }
+                MirrorCommands::Set {
+                    server,
+                    name,
+                    target,
+                    bookmarks,
+                    installation_id,
+                    force,
+                    disabled,
+                    json,
+                } => run_repo_mirror_set(
+                    &server,
+                    name.as_deref(),
+                    &target,
+                    bookmarks,
+                    installation_id,
+                    force,
+                    disabled,
+                    json,
+                ),
+                MirrorCommands::Remove { server, name } => {
+                    run_repo_mirror_remove(&server, name.as_deref())
+                }
+                MirrorCommands::Sync {
+                    server,
+                    name,
+                    force,
+                    json,
+                } => run_repo_mirror_sync(&server, name.as_deref(), force, json),
+            },
         },
         Some(Commands::Daemon {
             path,
@@ -1386,6 +1515,285 @@ fn run_repo_compact(server_addr: &str, name: Option<&str>, gc: bool, json: bool)
     }
 }
 
+fn parse_github_mirror_target(raw: &str) -> Result<(String, String), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(
+            "empty GitHub mirror target: expected <owner>/<repo>[.git] or https://github.com/<owner>/<repo>[.git]"
+                .to_string(),
+        );
+    }
+
+    let path = match raw.split_once("://") {
+        Some((scheme, rest)) => {
+            if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+                return Err(format!(
+                    "invalid GitHub mirror target {raw:?}: unsupported scheme {scheme:?} (expected https://github.com/<owner>/<repo>[.git])"
+                ));
+            }
+            if rest.contains('?') || rest.contains('#') {
+                return Err(format!(
+                    "invalid GitHub mirror target {raw:?}: queries and fragments are not allowed"
+                ));
+            }
+            let Some((host, path)) = rest.split_once('/') else {
+                return Err(format!(
+                    "invalid GitHub mirror target {raw:?}: expected <owner>/<repo>[.git] after host"
+                ));
+            };
+            if !host.eq_ignore_ascii_case("github.com") {
+                return Err(format!(
+                    "invalid GitHub mirror target {raw:?}: unsupported host {host:?} (expected github.com)"
+                ));
+            }
+            path
+        }
+        None => {
+            if raw.contains('?') || raw.contains('#') {
+                return Err(format!(
+                    "invalid GitHub mirror target {raw:?}: queries and fragments are not allowed"
+                ));
+            }
+            raw
+        }
+    };
+
+    let segments: Vec<&str> = path.split('/').collect();
+    let [owner, repo_raw] = segments.as_slice() else {
+        return Err(format!(
+            "invalid GitHub mirror target {raw:?}: expected <owner>/<repo>[.git]"
+        ));
+    };
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    validate_github_owner(owner)?;
+    validate_github_repo(repo)?;
+    Ok(((*owner).to_string(), repo.to_string()))
+}
+
+fn mirror_state_name(state: MirrorSyncState) -> &'static str {
+    match state {
+        MirrorSyncState::Idle => "idle",
+        MirrorSyncState::Synced => "synced",
+        MirrorSyncState::Error => "error",
+    }
+}
+
+fn format_pushed_refs(pushed_refs: &std::collections::BTreeMap<String, String>) -> String {
+    if pushed_refs.is_empty() {
+        "-".to_string()
+    } else {
+        pushed_refs
+            .iter()
+            .map(|(branch, commit)| format!("{branch}={commit}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn run_repo_mirror_status(server_addr: &str, name: Option<&str>, json: bool) -> ExitCode {
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_get_github_mirror() {
+        Ok(response) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response).unwrap());
+            } else {
+                println!(
+                    "app: {}",
+                    if response.app_configured {
+                        "configured"
+                    } else {
+                        "unconfigured"
+                    }
+                );
+                if let Some(config) = response.config.as_ref() {
+                    println!("target: {}/{}", config.owner, config.repo);
+                    println!("enabled: {}", config.enabled);
+                    println!("bookmarks: {}", config.bookmarks.join(", "));
+                    println!("force: {}", config.force);
+                    if let Some(installation_id) = config.installation_id {
+                        println!("installation_id: {installation_id}");
+                    }
+                } else {
+                    println!("mirror: none");
+                }
+                if let Some(status) = response.status.as_ref() {
+                    println!("state: {}", mirror_state_name(status.state));
+                    println!(
+                        "last_attempt_at: {}",
+                        status
+                            .last_attempt_at
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                    println!(
+                        "last_success_at: {}",
+                        status
+                            .last_success_at
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                    if let Some(last_error) = status.last_error.as_deref() {
+                        println!("last_error: {last_error}");
+                    }
+                    println!("pushed_refs: {}", format_pushed_refs(&status.pushed_refs));
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_repo_mirror_set(
+    server_addr: &str,
+    name: Option<&str>,
+    target: &str,
+    bookmarks: Vec<String>,
+    installation_id: Option<u64>,
+    force: bool,
+    disabled: bool,
+    json: bool,
+) -> ExitCode {
+    let (owner, repo) = match parse_github_mirror_target(target) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let request = SetGitHubMirrorRequest {
+        owner,
+        repo,
+        installation_id,
+        bookmarks: if bookmarks.is_empty() {
+            None
+        } else {
+            Some(bookmarks)
+        },
+        force,
+        enabled: Some(!disabled),
+    };
+    match client.forge_set_github_mirror(&request) {
+        Ok(response) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response).unwrap());
+            } else {
+                if let Some(config) = response.config.as_ref() {
+                    println!("target: {}/{}", config.owner, config.repo);
+                    println!("bookmarks: {}", config.bookmarks.join(", "));
+                    println!("enabled: {}", config.enabled);
+                    println!("force: {}", config.force);
+                }
+                println!(
+                    "app: {}",
+                    if response.app_configured {
+                        "configured"
+                    } else {
+                        "unconfigured"
+                    }
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_mirror_remove(server_addr: &str, name: Option<&str>) -> ExitCode {
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_delete_github_mirror() {
+        Ok(()) => {
+            println!("removed GitHub mirror");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_repo_mirror_sync(server_addr: &str, name: Option<&str>, force: bool, json: bool) -> ExitCode {
+    let base_url = match resolve_storage_base_url(server_addr, name) {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match TandemClient::connect(&base_url) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.forge_sync_github_mirror(force) {
+        Ok(response) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response).unwrap());
+            } else if response.skipped {
+                println!("skipped (state: {})", mirror_state_name(response.status.state));
+            } else {
+                println!("state: {}", mirror_state_name(response.status.state));
+                println!("pushed_refs: {}", format_pushed_refs(&response.pushed_refs));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 // ─── Watch mode ───────────────────────────────────────────────────────────────
 
 fn run_watch(server_addr: &str) -> ExitCode {
@@ -1412,6 +1820,7 @@ fn run_serve(
     cap_key: &str,
     single_repo: bool,
     compact_interval_secs: u64,
+    mirror_interval_secs: u64,
 ) -> ExitCode {
     // In daemon mode, stdout/stderr are already redirected to the log file
     // by `run_up` before spawning this process. Nothing extra needed here.
@@ -1443,6 +1852,7 @@ fn run_serve(
         auth: auth_config,
         single_repo,
         compact_interval_secs,
+        mirror_interval_secs,
     };
 
     if let Err(err) = rt.block_on(server::run_serve(opts)) {
@@ -2774,9 +3184,211 @@ mod tests {
         match serve.command {
             Some(Commands::Serve {
                 compact_interval_secs,
+                mirror_interval_secs,
                 ..
-            }) => assert_eq!(compact_interval_secs, 120),
+            }) => {
+                assert_eq!(compact_interval_secs, 120);
+                assert_eq!(mirror_interval_secs, 30);
+            }
             _ => panic!("expected serve"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_repo_mirror_commands_and_mirror_interval_secs() {
+        let status = Cli::try_parse_from([
+            "td",
+            "repo",
+            "mirror",
+            "status",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--name",
+            "demo",
+            "--json",
+        ])
+        .expect("parse repo mirror status");
+        match status.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Mirror {
+                        command: MirrorCommands::Status { server, name, json },
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(name.as_deref(), Some("demo"));
+                assert!(json);
+            }
+            _ => panic!("expected repo mirror status"),
+        }
+
+        let set = Cli::try_parse_from([
+            "td",
+            "repo",
+            "mirror",
+            "set",
+            "--server",
+            "http://127.0.0.1:13013/demo",
+            "https://github.com/acme/demo.git",
+            "--bookmark",
+            "main",
+            "--bookmark",
+            "release",
+            "--installation-id",
+            "4242",
+            "--force",
+            "--disabled",
+            "--json",
+        ])
+        .expect("parse repo mirror set");
+        match set.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Mirror {
+                        command:
+                            MirrorCommands::Set {
+                                server,
+                                name,
+                                target,
+                                bookmarks,
+                                installation_id,
+                                force,
+                                disabled,
+                                json,
+                            },
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013/demo");
+                assert!(name.is_none());
+                assert_eq!(target, "https://github.com/acme/demo.git");
+                assert_eq!(bookmarks, vec!["main".to_string(), "release".to_string()]);
+                assert_eq!(installation_id, Some(4242));
+                assert!(force);
+                assert!(disabled);
+                assert!(json);
+            }
+            _ => panic!("expected repo mirror set"),
+        }
+
+        let remove = Cli::try_parse_from([
+            "td",
+            "repo",
+            "mirror",
+            "remove",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--name",
+            "demo",
+        ])
+        .expect("parse repo mirror remove");
+        match remove.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Mirror {
+                        command: MirrorCommands::Remove { server, name },
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(name.as_deref(), Some("demo"));
+            }
+            _ => panic!("expected repo mirror remove"),
+        }
+
+        let sync = Cli::try_parse_from([
+            "td",
+            "repo",
+            "mirror",
+            "sync",
+            "--server",
+            "http://127.0.0.1:13013/demo",
+            "--force",
+            "--json",
+        ])
+        .expect("parse repo mirror sync");
+        match sync.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Mirror {
+                        command:
+                            MirrorCommands::Sync {
+                                server,
+                                name,
+                                force,
+                                json,
+                            },
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013/demo");
+                assert!(name.is_none());
+                assert!(force);
+                assert!(json);
+            }
+            _ => panic!("expected repo mirror sync"),
+        }
+
+        let serve = Cli::try_parse_from([
+            "td",
+            "serve",
+            "--listen",
+            "127.0.0.1:13013",
+            "--repo",
+            "/tmp/repo",
+            "--mirror-interval-secs",
+            "5",
+        ])
+        .expect("parse serve --mirror-interval-secs");
+        match serve.command {
+            Some(Commands::Serve {
+                mirror_interval_secs,
+                ..
+            }) => assert_eq!(mirror_interval_secs, 5),
+            _ => panic!("expected serve"),
+        }
+    }
+
+    #[test]
+    fn parse_github_mirror_target_accepts_valid_and_rejects_invalid_inputs() {
+        for (raw, expected_owner, expected_repo) in [
+            ("acme/demo", "acme", "demo"),
+            ("acme/demo.git", "acme", "demo"),
+            ("https://github.com/acme/demo", "acme", "demo"),
+            ("https://github.com/acme/demo.git", "acme", "demo"),
+            ("http://github.com/acme/demo", "acme", "demo"),
+            ("http://github.com/acme/demo.git", "acme", "demo"),
+            ("  https://GITHUB.COM/my-org/my.repo_1.git  ", "my-org", "my.repo_1"),
+        ] {
+            let (owner, repo) =
+                parse_github_mirror_target(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+            assert_eq!(owner, expected_owner, "input {raw:?}");
+            assert_eq!(repo, expected_repo, "input {raw:?}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "acme",
+            "acme/",
+            "/demo",
+            "acme/demo/extra",
+            "acme/demo/",
+            "https://github.com/acme/demo/tree/main",
+            "https://github.com/acme/demo?tab=readme",
+            "https://github.com/acme/demo#top",
+            "acme/demo?foo=bar",
+            "acme/demo#frag",
+            "ssh://github.com/acme/demo.git",
+            "git://github.com/acme/demo.git",
+            "https://gitlab.com/acme/demo.git",
+            "https://github.com/acme",
+            "-bad/demo",
+            "bad--owner/demo",
+            "acme/..",
+            "acme/demo.git.git",
+        ] {
+            assert!(
+                parse_github_mirror_target(invalid).is_err(),
+                "expected invalid target {invalid:?} to fail"
+            );
         }
     }
 }

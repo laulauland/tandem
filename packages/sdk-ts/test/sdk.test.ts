@@ -663,6 +663,52 @@ test(
     expect(compactDenied).toBeInstanceOf(TandemApiError);
     expect((compactDenied as TandemApiError).status).toBe(403);
 
+    const initialMirror = await adminRepo.githubMirror();
+    expect(typeof initialMirror.appConfigured).toBe("boolean");
+    expect(initialMirror.config).toBeUndefined();
+
+    const configuredMirror = await adminRepo.setGithubMirror({
+      owner: "laulauland",
+      repo: "tandem-demo",
+      bookmarks: ["main"],
+    });
+    expect(configuredMirror.config?.owner).toBe("laulauland");
+    expect(configuredMirror.config?.repo).toBe("tandem-demo");
+    expect(configuredMirror.config?.bookmarks).toEqual(["main"]);
+    expect(configuredMirror.config?.enabled).toBe(true);
+
+    const fetchedMirror = await adminRepo.githubMirror();
+    expect(typeof fetchedMirror.appConfigured).toBe("boolean");
+    expect(fetchedMirror.config?.owner).toBe("laulauland");
+    expect(fetchedMirror.config?.repo).toBe("tandem-demo");
+    expect(fetchedMirror.config?.bookmarks).toEqual(["main"]);
+    expect(fetchedMirror.config?.enabled).toBe(true);
+
+    for (const attempt of [
+      () =>
+        readonlyRepo.setGithubMirror({
+          owner: "laulauland",
+          repo: "tandem-demo",
+          bookmarks: ["main"],
+        }),
+      () => readonlyRepo.deleteGithubMirror(),
+      () => readonlyRepo.syncGithubMirror({ force: false }),
+    ]) {
+      let mirrorDenied: unknown = null;
+      try {
+        await attempt();
+      } catch (error) {
+        mirrorDenied = error;
+      }
+      expect(mirrorDenied).toBeInstanceOf(TandemApiError);
+      expect((mirrorDenied as TandemApiError).status).toBe(403);
+    }
+
+    await adminRepo.deleteGithubMirror();
+    const clearedMirror = await adminRepo.githubMirror();
+    expect(typeof clearedMirror.appConfigured).toBe("boolean");
+    expect(clearedMirror.config).toBeUndefined();
+
     const exportedBundle = await adminRepo.exportGitBundle();
     expect(exportedBundle.length).toBeGreaterThan(0);
     expect(

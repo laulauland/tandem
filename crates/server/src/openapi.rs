@@ -1153,6 +1153,131 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
+            "/api/mirror/github": {
+                "get": {
+                    "operationId": "getGitHubMirror",
+                    "summary": "Read GitHub push mirror configuration and sync status",
+                    "responses": {
+                        "200": {
+                            "description": "GitHub mirror configuration and status",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/GitHubMirrorResponse"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "put": {
+                    "operationId": "setGitHubMirror",
+                    "summary": "Configure the GitHub push mirror",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/SetGitHubMirrorRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Updated GitHub mirror configuration and status",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/GitHubMirrorResponse"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid mirror configuration",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "delete": {
+                    "operationId": "deleteGitHubMirror",
+                    "summary": "Delete the GitHub push mirror configuration and status",
+                    "responses": {
+                        "204": {"description": "GitHub mirror deleted"},
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "404": {
+                            "description": "GitHub mirror is not configured",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/mirror/github/sync": {
+                "post": {
+                    "operationId": "syncGitHubMirror",
+                    "summary": "Trigger a GitHub push mirror sync",
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/MirrorSyncRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "GitHub mirror sync result",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/MirrorSyncResponse"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Mirror or GitHub App is not configured",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "502": {
+                            "description": "GitHub API or git push failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             "/api/events": {
                 "get": {
                     "operationId": "events",
@@ -1814,6 +1939,99 @@ const OPENAPI_JSON: &str = r##"{
                         "sweptWalEntries": {"type": "integer", "minimum": 0},
                         "sweptSegments": {"type": "integer", "minimum": 0},
                         "sweptCheckpoints": {"type": "integer", "minimum": 0}
+                    }
+                },
+                "MirrorSyncState": {
+                    "type": "string",
+                    "enum": ["idle", "synced", "error"]
+                },
+                "GitHubMirrorConfig": {
+                    "type": "object",
+                    "required": [
+                        "owner",
+                        "repo",
+                        "bookmarks",
+                        "force",
+                        "enabled",
+                        "updatedAt"
+                    ],
+                    "properties": {
+                        "owner": {"type": "string"},
+                        "repo": {"type": "string"},
+                        "installationId": {"type": ["integer", "null"], "minimum": 0},
+                        "bookmarks": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        "force": {"type": "boolean"},
+                        "enabled": {"type": "boolean"},
+                        "updatedAt": {"type": "integer", "minimum": 0}
+                    }
+                },
+                "SetGitHubMirrorRequest": {
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": {"type": "string"},
+                        "repo": {"type": "string"},
+                        "installationId": {"type": ["integer", "null"], "minimum": 0},
+                        "bookmarks": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"}
+                        },
+                        "force": {"type": "boolean", "default": false},
+                        "enabled": {"type": ["boolean", "null"]}
+                    }
+                },
+                "MirrorSyncStatus": {
+                    "type": "object",
+                    "required": ["state", "pushedRefs"],
+                    "properties": {
+                        "state": {"$ref": "#/components/schemas/MirrorSyncState"},
+                        "lastAttemptAt": {"type": ["integer", "null"], "minimum": 0},
+                        "lastSuccessAt": {"type": ["integer", "null"], "minimum": 0},
+                        "lastError": {"type": ["string", "null"]},
+                        "pushedRefs": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"}
+                        }
+                    }
+                },
+                "GitHubMirrorResponse": {
+                    "type": "object",
+                    "required": ["appConfigured"],
+                    "properties": {
+                        "appConfigured": {"type": "boolean"},
+                        "config": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/GitHubMirrorConfig"},
+                                {"type": "null"}
+                            ]
+                        },
+                        "status": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/MirrorSyncStatus"},
+                                {"type": "null"}
+                            ]
+                        }
+                    }
+                },
+                "MirrorSyncRequest": {
+                    "type": "object",
+                    "properties": {
+                        "force": {"type": "boolean", "default": false}
+                    }
+                },
+                "MirrorSyncResponse": {
+                    "type": "object",
+                    "required": ["pushedRefs", "skipped", "status"],
+                    "properties": {
+                        "pushedRefs": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"}
+                        },
+                        "skipped": {"type": "boolean"},
+                        "status": {"$ref": "#/components/schemas/MirrorSyncStatus"}
                     }
                 }
             }
