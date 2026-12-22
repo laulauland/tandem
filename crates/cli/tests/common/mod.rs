@@ -319,9 +319,9 @@ fn apply_server_mode_args(cmd: &mut Command, extra_args: &[&str], forge: bool) {
     if !forge && !has_single_repo {
         cmd.arg("--single-repo");
     }
-    let has_auth = extra_args.iter().any(|arg| {
-        *arg == "--auth" || arg.starts_with("--auth=")
-    });
+    let has_auth = extra_args
+        .iter()
+        .any(|arg| *arg == "--auth" || arg.starts_with("--auth="));
     if !has_auth {
         cmd.args(["--auth", "none"]);
     }

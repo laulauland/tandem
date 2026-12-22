@@ -12,7 +12,7 @@ use std::time::SystemTime;
 pub const NVME_CACHE_MAX_BYTES_ENV: &str = "TANDEM_NVME_CACHE_MAX_BYTES";
 pub const DEFAULT_NVME_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-const NVME_CACHE_MAGIC: &[u8; 8] = b"TDMNVM01";
+const NVME_CACHE_MAGIC: &[u8; 8] = b"TDMNVM02";
 const HEADER_LEN: usize = 8 + 16;
 
 type Key = (u8, Vec<u8>);
@@ -77,9 +77,12 @@ pub struct NvmeCache {
     inner: Mutex<Inner>,
 }
 
-fn blake2b_128(data: &[u8]) -> [u8; 16] {
+fn checksum(kind: u8, id: &[u8], data: &[u8]) -> [u8; 16] {
     use blake2::Digest as _;
     let mut hasher = blake2::Blake2b512::new();
+    hasher.update([kind]);
+    hasher.update((id.len() as u64).to_le_bytes());
+    hasher.update(id);
     hasher.update(data);
     let digest = hasher.finalize();
     let mut out = [0u8; 16];
@@ -124,7 +127,7 @@ fn path_for(root: &Path, kind: u8, id: &[u8]) -> PathBuf {
     root.join(kind.to_string()).join(shard).join(name)
 }
 
-fn validate_file(bytes: &[u8]) -> Option<&[u8]> {
+fn validate_file<'a>(kind: u8, id: &[u8], bytes: &'a [u8]) -> Option<&'a [u8]> {
     if bytes.len() < HEADER_LEN {
         return None;
     }
@@ -132,7 +135,7 @@ fn validate_file(bytes: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let payload = &bytes[HEADER_LEN..];
-    let checksum = blake2b_128(payload);
+    let checksum = checksum(kind, id, payload);
     if checksum.as_slice() != &bytes[8..HEADER_LEN] {
         return None;
     }
@@ -148,11 +151,9 @@ impl NvmeCache {
         let mut found: Vec<(PathBuf, Key, u64, SystemTime)> = Vec::new();
         let kind_dirs = match fs::read_dir(&root) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::finish_open(
-                root,
-                max_bytes,
-                Vec::new(),
-            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Self::finish_open(root, max_bytes, Vec::new())
+            }
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("read NVMe cache directory {}", root.display()))
@@ -173,7 +174,9 @@ impl NvmeCache {
                 Err(_) => continue,
             };
             for shard_entry in shard_dirs {
-                let Ok(shard_entry) = shard_entry else { continue };
+                let Ok(shard_entry) = shard_entry else {
+                    continue;
+                };
                 let shard_path = shard_entry.path();
                 if !shard_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
@@ -214,7 +217,7 @@ impl NvmeCache {
                             continue;
                         }
                     };
-                    if validate_file(&bytes).is_none() {
+                    if validate_file(kind, &id, &bytes).is_none() {
                         let _ = fs::remove_file(&path);
                         continue;
                     }
@@ -281,7 +284,7 @@ impl NvmeCache {
         }
         let path = path_for(&self.root, kind, id);
         let payload = match fs::read(&path) {
-            Ok(bytes) => validate_file(&bytes).map(|payload| payload.to_vec()),
+            Ok(bytes) => validate_file(kind, id, &bytes).map(|payload| payload.to_vec()),
             Err(_) => None,
         };
         let Some(payload) = payload else {
@@ -337,7 +340,7 @@ impl NvmeCache {
 
         let mut encoded = Vec::with_capacity(encoded_len as usize);
         encoded.extend_from_slice(NVME_CACHE_MAGIC);
-        encoded.extend_from_slice(&blake2b_128(data));
+        encoded.extend_from_slice(&checksum(kind, id, data));
         encoded.extend_from_slice(data);
 
         let Some(parent) = path.parent() else {
@@ -505,6 +508,23 @@ mod tests {
     }
 
     #[test]
+    fn misdirected_cache_files_are_misses_even_with_valid_payload_checksums() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = NvmeCache::open(tmp.path(), 1024).unwrap();
+        cache.put(1, b"a", b"first");
+        cache.put(1, b"b", b"other");
+        fs::copy(path_for(tmp.path(), 1, b"a"), path_for(tmp.path(), 1, b"b")).unwrap();
+        assert_eq!(cache.get(1, b"b"), None);
+        assert_eq!(cache.get(1, b"a").unwrap(), b"first");
+        drop(cache);
+        fs::copy(path_for(tmp.path(), 1, b"a"), path_for(tmp.path(), 1, b"b")).unwrap();
+        assert_eq!(
+            NvmeCache::open(tmp.path(), 1024).unwrap().stats().entries,
+            1
+        );
+    }
+
+    #[test]
     fn corrupt_entry_self_heals_and_frees_accounting() {
         let tmp = tempfile::tempdir().unwrap();
         let max_bytes = encoded_size(64) * 3;
@@ -557,7 +577,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let large_limit = encoded_size(100) * 10;
         let cache = NvmeCache::open(tmp.path(), large_limit).unwrap();
-        for (prefix, byte) in [(b"obj-a".as_slice(), b'a'), (b"obj-b", b'b'), (b"obj-c", b'c')] {
+        for (prefix, byte) in [
+            (b"obj-a".as_slice(), b'a'),
+            (b"obj-b", b'b'),
+            (b"obj-c", b'c'),
+        ] {
             cache.put(2, prefix, &vec![byte; 100]);
         }
         let stats = cache.stats();
@@ -575,7 +599,11 @@ mod tests {
         assert!(stats.evictions >= 2);
 
         let mut found = 0;
-        for (id, byte) in [(b"obj-a".as_slice(), b'a'), (b"obj-b", b'b'), (b"obj-c", b'c')] {
+        for (id, byte) in [
+            (b"obj-a".as_slice(), b'a'),
+            (b"obj-b", b'b'),
+            (b"obj-c", b'c'),
+        ] {
             match reopened.get(2, id) {
                 Some(payload) => {
                     assert_eq!(payload, vec![byte; 100]);

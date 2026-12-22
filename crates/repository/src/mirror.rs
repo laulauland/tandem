@@ -101,8 +101,9 @@ impl Repository {
                 let (existing, expected_etag) = match self
                     .bucket
                     .get_with_etag(MIRROR_CONFIG_KEY)
-                    .with_context(|| format!("read mirror config {MIRROR_CONFIG_KEY}"))?
-                {
+                    .with_context(|| {
+                    format!("read mirror config {MIRROR_CONFIG_KEY}")
+                })? {
                     Some((bytes, etag)) => (Some(decode_config(&bytes)?), Some(etag)),
                     None => (None, None),
                 };
@@ -650,7 +651,8 @@ mod tests {
         let root = tempfile::TempDir::new().unwrap();
         let bucket_spec = new_bucket(root.path());
         let settings = test_settings();
-        let repo = Repository::new(&settings, root.path().join("cache"), Some(&bucket_spec)).unwrap();
+        let repo =
+            Repository::new(&settings, root.path().join("cache"), Some(&bucket_spec)).unwrap();
         repo.durably_initialize().unwrap();
 
         assert!(repo
@@ -844,7 +846,10 @@ mod tests {
         let (_temp, git_dir) = cold
             .materialize_mirror_git_repo_sync(&resolved)
             .expect("materialize mirror git repo");
-        assert_eq!(git_text(&git_dir, &["rev-parse", "refs/heads/main"]), main_id);
+        assert_eq!(
+            git_text(&git_dir, &["rev-parse", "refs/heads/main"]),
+            main_id
+        );
         assert_eq!(
             git_text(&git_dir, &["rev-parse", "refs/heads/feature"]),
             feature_id
@@ -879,7 +884,10 @@ mod tests {
             "git clone failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(fs::read(checkout.join("nested/data.bin")).unwrap(), binary_bytes);
+        assert_eq!(
+            fs::read(checkout.join("nested/data.bin")).unwrap(),
+            binary_bytes
+        );
         assert_eq!(fs::read(checkout.join("run.sh")).unwrap(), script_bytes);
         assert_eq!(
             fs::symlink_metadata(checkout.join("run.sh"))

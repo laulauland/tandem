@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use jj_tandem_protocol::forge::{
-    validate_github_owner, validate_github_repo, CreateRepoRequest, ImportGitHubRequest,
+    validate_github_owner, validate_github_repo, CreateRepoRequest, ForgeRole, ImportGitHubRequest,
     ImportGitHubResponse, ImportLocalGitRequest, ImportLocalGitResponse, ListReposResponse,
     MirrorSyncState, MirrorSyncStatus, RepoSummary, SetGitHubMirrorRequest,
 };
@@ -35,6 +35,10 @@ use crate::Server;
 pub const CATALOG_KEY: &str = "_forge/catalog.json";
 pub const DEFAULT_MAX_RESIDENT_ENGINES: usize = 64;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CatalogRepo {
@@ -43,6 +47,29 @@ struct CatalogRepo {
     description: Option<String>,
     created_at: u64,
     state: RepoState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisioning_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    delete_purge: bool,
+}
+
+impl CatalogRepo {
+    fn is_provisioning(&self, id: &str) -> bool {
+        self.state == RepoState::Provisioning && self.provisioning_id.as_deref() == Some(id)
+    }
+
+    fn is_deleting(&self, id: &str) -> bool {
+        self.state == RepoState::Deleting && self.provisioning_id.as_deref() == Some(id)
+    }
+}
+
+fn new_provisioning_id() -> Result<String> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut bytes = [0; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("generate repository provisioning id failed"))?;
+    Ok(jj_tandem_protocol::hex::to_hex(&bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +77,7 @@ struct CatalogRepo {
 enum RepoState {
     Provisioning,
     Ready,
+    Deleting,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -63,6 +91,12 @@ enum CatalogInsert {
     AlreadyExists,
 }
 
+enum CatalogDeleteStart {
+    Started { delete_id: String, purge: bool },
+    NotFound,
+    Provisioning,
+}
+
 enum CasWrite {
     Written,
     Conflict,
@@ -73,6 +107,8 @@ pub struct ForgeServer {
     bucket_spec: String,
     bucket: Arc<dyn ObjectStore>,
     conditional_put: bool,
+    catalog_lock: Mutex<()>,
+    repo_gates: Mutex<HashMap<String, Arc<RepoGate>>>,
     engines: LoadingSlots<Server>,
     auth_mode: AuthMode,
     body_admission: Arc<Semaphore>,
@@ -125,12 +161,12 @@ impl ForgeServer {
             bucket_spec,
             bucket,
             conditional_put,
+            catalog_lock: Mutex::new(()),
+            repo_gates: Mutex::new(HashMap::new()),
             engines: LoadingSlots::new(max_resident_engines),
             auth_mode,
             body_admission: Arc::new(Semaphore::new(crate::FORGE_BODY_ADMISSION)),
-            control_body_admission: Arc::new(Semaphore::new(
-                crate::FORGE_CONTROL_BODY_ADMISSION,
-            )),
+            control_body_admission: Arc::new(Semaphore::new(crate::FORGE_CONTROL_BODY_ADMISSION)),
             publish_admission: Arc::new(Semaphore::new(crate::FORGE_PUBLISH_ADMISSION)),
             faults: jj_tandem_repository::FaultPoints::from_environment(),
             staging_budget: Arc::new(jj_tandem_repository::StagingBudget::default()),
@@ -220,6 +256,10 @@ impl ForgeServer {
     }
 
     fn insert_provisioning(&self, record: CatalogRepo) -> Result<CatalogInsert> {
+        let _guard = self
+            .catalog_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         for _ in 0..16 {
             let (mut catalog, etag) = self.read_catalog()?;
             if catalog.repos.contains_key(&record.name) {
@@ -234,12 +274,19 @@ impl ForgeServer {
         bail!("forge catalog insert conflicted repeatedly")
     }
 
-    fn mark_ready(&self, name: &str) -> Result<bool> {
+    fn mark_ready(&self, name: &str, provisioning_id: &str) -> Result<bool> {
+        let _guard = self
+            .catalog_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         for _ in 0..16 {
             let (mut catalog, etag) = self.read_catalog()?;
             let Some(record) = catalog.repos.get_mut(name) else {
                 return Ok(false);
             };
+            if record.provisioning_id.as_deref() != Some(provisioning_id) {
+                return Ok(false);
+            }
             if record.state == RepoState::Ready {
                 return Ok(true);
             }
@@ -252,13 +299,19 @@ impl ForgeServer {
         bail!("forge catalog ready update conflicted repeatedly")
     }
 
-    fn remove_provisioning_record(&self, name: &str) -> Result<()> {
+    fn remove_provisioning_record(&self, name: &str, provisioning_id: &str) -> Result<()> {
+        let _guard = self
+            .catalog_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         for _ in 0..16 {
             let (mut catalog, etag) = self.read_catalog()?;
-            match catalog.repos.get(name) {
-                None => return Ok(()),
-                Some(record) if record.state != RepoState::Provisioning => return Ok(()),
-                Some(_) => {}
+            if !catalog
+                .repos
+                .get(name)
+                .is_some_and(|record| record.is_provisioning(provisioning_id))
+            {
+                return Ok(());
             }
             catalog.repos.remove(name);
             match self.write_catalog(&catalog, etag.as_deref())? {
@@ -269,18 +322,205 @@ impl ForgeServer {
         bail!("forge catalog cleanup conflicted repeatedly")
     }
 
-    fn remove_catalog_record(&self, name: &str) -> Result<bool> {
+    fn start_deleting(&self, name: &str, purge: bool) -> Result<CatalogDeleteStart> {
+        let _guard = self
+            .catalog_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let delete_id = new_provisioning_id()?;
         for _ in 0..16 {
             let (mut catalog, etag) = self.read_catalog()?;
-            if catalog.repos.remove(name).is_none() {
-                return Ok(false);
-            }
+            let Some(record) = catalog.repos.get_mut(name) else {
+                return Ok(CatalogDeleteStart::NotFound);
+            };
+            let effective_purge = match record.state {
+                RepoState::Provisioning => return Ok(CatalogDeleteStart::Provisioning),
+                RepoState::Deleting => purge || record.delete_purge,
+                RepoState::Ready => purge,
+            };
+            record.state = RepoState::Deleting;
+            record.provisioning_id = Some(delete_id.clone());
+            record.delete_purge = effective_purge;
             match self.write_catalog(&catalog, etag.as_deref())? {
-                CasWrite::Written => return Ok(true),
+                CasWrite::Written => {
+                    return Ok(CatalogDeleteStart::Started {
+                        delete_id,
+                        purge: effective_purge,
+                    });
+                }
                 CasWrite::Conflict => continue,
             }
         }
-        bail!("forge catalog remove conflicted repeatedly")
+        bail!("forge catalog delete reservation conflicted repeatedly")
+    }
+
+    fn finish_deleting(&self, name: &str, delete_id: &str) -> Result<()> {
+        let _guard = self
+            .catalog_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for _ in 0..16 {
+            let (mut catalog, etag) = self.read_catalog()?;
+            if !catalog
+                .repos
+                .get(name)
+                .is_some_and(|record| record.is_deleting(delete_id))
+            {
+                return Ok(());
+            }
+            catalog.repos.remove(name);
+            match self.write_catalog(&catalog, etag.as_deref())? {
+                CasWrite::Written => return Ok(()),
+                CasWrite::Conflict => continue,
+            }
+        }
+        bail!("forge catalog delete completion conflicted repeatedly")
+    }
+
+    fn repo_gate(&self, name: &str) -> Arc<RepoGate> {
+        let mut gates = self
+            .repo_gates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::clone(
+            gates
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(RepoGate::default())),
+        )
+    }
+
+    fn load_ready_engine(&self, name: &str) -> Result<Option<EngineLease>> {
+        let Some(guard) = self.repo_gate(name).try_enter_user() else {
+            return Ok(None);
+        };
+        let ready = self
+            .read_catalog()?
+            .0
+            .repos
+            .get(name)
+            .is_some_and(|record| record.state == RepoState::Ready);
+        if !ready {
+            return Ok(None);
+        }
+        if self.engines.at_capacity() {
+            self.engines.evict_idle();
+        }
+        let engine = self
+            .engines
+            .load(name.to_string(), || self.open_engine(name, false))?;
+        Ok(Some(EngineLease { engine, guard }))
+    }
+
+    /// Reconcile catalog reservations left behind by a previous process crash.
+    pub fn recover_interrupted_catalog_states(&self) -> Result<usize> {
+        let pending: Vec<(String, RepoState, Option<String>, bool)> = {
+            let _guard = self
+                .catalog_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let (catalog, _) = self.read_catalog()?;
+            catalog
+                .repos
+                .iter()
+                .filter_map(|(name, record)| match record.state {
+                    RepoState::Provisioning => Some((
+                        name.clone(),
+                        record.state,
+                        record.provisioning_id.clone(),
+                        false,
+                    )),
+                    RepoState::Deleting => Some((
+                        name.clone(),
+                        record.state,
+                        record.provisioning_id.clone(),
+                        record.delete_purge,
+                    )),
+                    RepoState::Ready => None,
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let mut recovered = 0usize;
+        for (name, expected_state, expected_id, purge) in pending {
+            let _exclusive_guard = self.repo_gate(&name).enter_exclusive_blocking();
+            let still_pending =
+                {
+                    let _guard = self
+                        .catalog_lock
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    self.read_catalog()?.0.repos.get(&name).is_some_and(|r| {
+                        r.state == expected_state && r.provisioning_id == expected_id
+                    })
+                };
+            if !still_pending {
+                continue;
+            }
+
+            self.remove_engine(&name);
+            self.remove_cache_dir(&name)?;
+            if expected_state == RepoState::Deleting && purge {
+                let prefix = format!("repos/{name}/");
+                for key in self.bucket.list_prefix(&prefix)? {
+                    self.bucket
+                        .delete(&key)
+                        .with_context(|| format!("purge interrupted delete object {key}"))?;
+                }
+            }
+
+            let removed = {
+                let _guard = self
+                    .catalog_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut did_remove = false;
+                let mut conflicted = true;
+                for _ in 0..16 {
+                    let (mut catalog, etag) = self.read_catalog()?;
+                    if !catalog.repos.get(&name).is_some_and(|r| {
+                        r.state == expected_state && r.provisioning_id == expected_id
+                    }) {
+                        conflicted = false;
+                        break;
+                    }
+                    catalog.repos.remove(&name);
+                    match self.write_catalog(&catalog, etag.as_deref())? {
+                        CasWrite::Written => {
+                            did_remove = true;
+                            conflicted = false;
+                            break;
+                        }
+                        CasWrite::Conflict => continue,
+                    }
+                }
+                if conflicted {
+                    bail!("forge catalog startup recovery conflicted repeatedly");
+                }
+                did_remove
+            };
+            if removed {
+                recovered += 1;
+                match expected_state {
+                    RepoState::Provisioning => {
+                        tracing::warn!(
+                            repository = %name,
+                            "cleared stranded provisioning reservation during startup recovery"
+                        );
+                    }
+                    RepoState::Deleting => {
+                        tracing::info!(
+                            repository = %name,
+                            "finished interrupted repository deletion during startup recovery"
+                        );
+                    }
+                    RepoState::Ready => {}
+                }
+            }
+        }
+        Ok(recovered)
     }
 
     fn open_engine(&self, name: &str, initialize: bool) -> Result<Arc<Server>> {
@@ -418,24 +658,18 @@ impl ForgeServer {
         for name in repo_names {
             let loaded = blocking(Arc::clone(self), {
                 let name = name.clone();
-                move |server| {
-                    if server.engines.at_capacity() {
-                        server.engines.evict_idle();
-                    }
-                    server
-                        .engines
-                        .load(name.clone(), || server.open_engine(&name, false))
-                }
+                move |server| server.load_ready_engine(&name)
             })
             .await;
-            let engine = match loaded {
-                Ok(engine) => engine,
+            let lease = match loaded {
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(repository = %name, %error, "could not open repository for background compaction");
                     continue;
                 }
             };
-            match engine.compact_if_due().await {
+            match lease.engine.compact_if_due().await {
                 Ok(Some(stats)) => {
                     compacted += 1;
                     tracing::info!(
@@ -509,25 +743,19 @@ impl ForgeServer {
 
             let loaded = blocking(Arc::clone(self), {
                 let name = name.clone();
-                move |server| {
-                    if server.engines.at_capacity() {
-                        server.engines.evict_idle();
-                    }
-                    server
-                        .engines
-                        .load(name.clone(), || server.open_engine(&name, false))
-                }
+                move |server| server.load_ready_engine(&name)
             })
             .await;
-            let engine = match loaded {
-                Ok(engine) => engine,
+            let lease = match loaded {
+                Ok(Some(lease)) => lease,
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(repository = %name, %error, "could not open repository for GitHub mirror sync");
                     continue;
                 }
             };
 
-            match engine.sync_github_mirror(false, false).await {
+            match lease.engine.sync_github_mirror(false, false).await {
                 Ok(response) => {
                     if !response.skipped {
                         synced += 1;
@@ -547,10 +775,7 @@ impl ForgeServer {
     }
 
     fn install_engine(&self, name: &str, engine: Arc<Server>) {
-        if !self
-            .engines
-            .insert_ready(name.to_string(), engine)
-        {
+        if !self.engines.insert_ready(name.to_string(), engine) {
             tracing::debug!(
                 repository = name,
                 max_resident_engines = self.max_resident_engines,
@@ -559,22 +784,31 @@ impl ForgeServer {
         }
     }
 
+    fn finalize_provisioning(
+        &self,
+        name: &str,
+        provisioning_id: &str,
+        engine: Arc<Server>,
+    ) -> Result<bool> {
+        let _exclusive_guard = self.repo_gate(name).enter_exclusive_blocking();
+        if !self.mark_ready(name, provisioning_id)? {
+            return Ok(false);
+        }
+        self.install_engine(name, engine);
+        Ok(true)
+    }
+
     fn remove_engine(&self, name: &str) -> bool {
         self.engines.remove(name)
     }
 
-    fn remove_cache_dir(&self, name: &str) {
+    fn remove_cache_dir(&self, name: &str) -> Result<()> {
         let cache = self.repo_cache_dir(name);
         match std::fs::remove_dir_all(&cache) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    repository = name,
-                    path = %cache.display(),
-                    "could not remove repository cache"
-                );
+                Err(error).with_context(|| format!("remove repository cache {}", cache.display()))
             }
         }
     }
@@ -705,9 +939,7 @@ impl<T> LoadingSlots<T> {
                             .map_err(|error| anyhow::anyhow!("engine load slot wait: {error}"))?;
                     }
                     LoadState::Ready(value) => return Ok(value.clone()),
-                    LoadState::Failed(message) => {
-                        return Err(anyhow::anyhow!(message.to_string()))
-                    }
+                    LoadState::Failed(message) => return Err(anyhow::anyhow!(message.to_string())),
                 }
             }
         }
@@ -805,7 +1037,10 @@ pub fn router(server: Arc<ForgeServer>) -> Router {
         .route("/fonts/{name}", get(site_font))
         .route("/api/whoami", get(whoami))
         .route("/api/openapi.json", get(openapi_json))
-        .route("/api/github/app", get(get_github_app).delete(delete_github_app))
+        .route(
+            "/api/github/app",
+            get(get_github_app).delete(delete_github_app),
+        )
         .route("/api/github/setup", get(github_setup))
         .route("/api/github/callback", get(github_callback))
         .route("/api/github/installed", get(github_installed))
@@ -933,8 +1168,15 @@ async fn authenticate(
         .map_err(|(status, message)| ForgeError::new(status, message))
 }
 
-fn require_admin(context: &PeerContext) -> ForgeResult<()> {
-    if context.authority.is_admin() {
+fn require_admin(context: &PeerContext, repo: Option<&str>) -> ForgeResult<()> {
+    // The highest role reported by whoami may only apply to some repositories.
+    if context.grants.iter().any(|grant| {
+        grant.role == ForgeRole::Admin
+            && match repo {
+                Some(name) => grant.matches_repo(name),
+                None => grant.repos.iter().any(|pattern| pattern == "*"),
+            }
+    }) {
         Ok(())
     } else {
         Err(ForgeError::new(
@@ -960,18 +1202,33 @@ fn parse_json<T: DeserializeOwned>(body: &[u8]) -> ForgeResult<T> {
         .map_err(|error| ForgeError::bad_request(format!("invalid JSON body: {error}")))
 }
 
-async fn cleanup_failed_provisioning(server: Arc<ForgeServer>, name: String) {
-    let cleanup_name = name.clone();
+async fn cleanup_failed_provisioning(
+    server: Arc<ForgeServer>,
+    name: &str,
+    provisioning_id: String,
+    purge_bucket: bool,
+) {
+    let cleanup_name = name.to_string();
     let result = blocking(server, move |server| {
-        if let Err(error) = server.remove_provisioning_record(&cleanup_name) {
-            tracing::warn!(
-                %error,
-                repository = %cleanup_name,
-                "failed to remove provisioning catalog entry"
-            );
+        let _exclusive_guard = server.repo_gate(&cleanup_name).enter_exclusive_blocking();
+        // Keep the name reserved until cleanup finishes. An ambiguous catalog
+        // write may have made this repository ready despite returning an error.
+        let (catalog, _) = server.read_catalog()?;
+        if !catalog
+            .repos
+            .get(&cleanup_name)
+            .is_some_and(|record| record.is_provisioning(&provisioning_id))
+        {
+            return Ok(());
         }
-        server.remove_cache_dir(&cleanup_name);
-        Ok(())
+        server.remove_cache_dir(&cleanup_name)?;
+        if purge_bucket {
+            let prefix = format!("repos/{cleanup_name}/");
+            for key in server.bucket.list_prefix(&prefix)? {
+                server.bucket.delete(&key)?;
+            }
+        }
+        server.remove_provisioning_record(&cleanup_name, &provisioning_id)
     })
     .await;
     if let Err(error) = result {
@@ -1153,7 +1410,7 @@ async fn delete_github_app(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
+    require_admin(&context, None)?;
     let removed = server
         .github_app
         .disconnect()
@@ -1175,7 +1432,7 @@ async fn github_setup(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
+    require_admin(&context, None)?;
     let origin = derive_request_origin(&server, &headers);
     let (action_url, manifest) = server
         .github_app
@@ -1223,7 +1480,7 @@ async fn github_callback(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
+    require_admin(&context, None)?;
     let code = query
         .code
         .as_deref()
@@ -1244,8 +1501,8 @@ async fn github_callback(
     server.mirror_notify.notify_one();
     if let Some(install_url) = status.install_url {
         let mut response = axum::http::StatusCode::SEE_OTHER.into_response();
-        let location = axum::http::HeaderValue::from_str(&install_url)
-            .map_err(ForgeError::internal)?;
+        let location =
+            axum::http::HeaderValue::from_str(&install_url).map_err(ForgeError::internal)?;
         response.headers_mut().insert(header::LOCATION, location);
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -1295,7 +1552,7 @@ async fn github_installed(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
+    require_admin(&context, None)?;
     let installation_id = query.installation_id.ok_or_else(|| {
         ForgeError::bad_request("missing required query parameter 'installation_id'")
     })?;
@@ -1319,7 +1576,12 @@ async fn github_installed(
         .setup_action
         .as_deref()
         .filter(|value| !value.is_empty())
-        .map(|action| format!("<p>Setup action: <code>{}</code></p>\n", escape_html(action)))
+        .map(|action| {
+            format!(
+                "<p>Setup action: <code>{}</code></p>\n",
+                escape_html(action)
+            )
+        })
         .unwrap_or_default();
     let import_cmd = escape_html(&format!(
         "td repo import --server {origin} github:<owner>/<repo> --mirror"
@@ -1381,21 +1643,18 @@ async fn list_repos(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    let catalog = blocking(Arc::clone(&server), |server| {
-        Ok(server.read_catalog()?.0)
-    })
-    .await
-    .map_err(ForgeError::internal)?;
+    let catalog = blocking(Arc::clone(&server), |server| Ok(server.read_catalog()?.0))
+        .await
+        .map_err(ForgeError::internal)?;
     let repos = catalog
         .repos
         .values()
         .filter(|record| record.state == RepoState::Ready)
         .filter(|record| {
-            context.authority.is_admin()
-                || context
-                    .grants
-                    .iter()
-                    .any(|grant| grant.matches_repo(&record.name))
+            context
+                .grants
+                .iter()
+                .any(|grant| grant.matches_repo(&record.name))
         })
         .map(repo_summary)
         .collect();
@@ -1408,16 +1667,19 @@ async fn create_repo(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
     let body = request_body(request).await?;
     let request: CreateRepoRequest = parse_json(&body)?;
+    require_admin(&context, Some(&request.name))?;
     let name = RepositoryName::parse(&request.name)
         .map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    let provisioning_id = new_provisioning_id().map_err(ForgeError::internal)?;
     let record = CatalogRepo {
         name: name.as_str().to_string(),
         description: request.description,
         created_at: unix_now(),
         state: RepoState::Provisioning,
+        provisioning_id: Some(provisioning_id.clone()),
+        delete_purge: false,
     };
 
     let inserted = blocking(Arc::clone(&server), {
@@ -1441,36 +1703,32 @@ async fn create_repo(
     let engine = match engine_result {
         Ok(engine) => engine,
         Err(error) => {
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::internal(error));
         }
     };
 
     let marked_result = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| server.mark_ready(&name)
+        let provisioning_id = provisioning_id.clone();
+        move |server| server.finalize_provisioning(&name, &provisioning_id, engine)
     })
     .await;
     match marked_result {
         Ok(true) => {}
         Ok(false) => {
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::new(
                 axum::http::StatusCode::CONFLICT,
                 format!("repository {name} disappeared from the catalog while provisioning"),
             ));
         }
         Err(error) => {
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::internal(error));
         }
     }
-    server.install_engine(name.as_str(), engine);
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(repo_summary(&record)),
-    )
-        .into_response())
+    Ok((axum::http::StatusCode::CREATED, Json(repo_summary(&record))).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -1485,6 +1743,111 @@ struct ImportBundleQuery {
     branch: Option<String>,
 }
 
+#[derive(Default)]
+struct RepoGate {
+    state: Mutex<RepoGateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct RepoGateState {
+    active_users: usize,
+    exclusive: bool,
+}
+
+struct RepoUserGuard {
+    gate: Arc<RepoGate>,
+}
+
+impl Drop for RepoUserGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.active_users -= 1;
+        if state.active_users == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+struct RepoExclusiveGuard {
+    gate: Arc<RepoGate>,
+}
+
+impl Drop for RepoExclusiveGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.exclusive = false;
+        self.gate.changed.notify_all();
+    }
+}
+
+struct EngineLease {
+    engine: Arc<Server>,
+    guard: Arc<RepoUserGuard>,
+}
+
+impl RepoGate {
+    fn try_enter_user(self: &Arc<Self>) -> Option<Arc<RepoUserGuard>> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.exclusive {
+            return None;
+        }
+        state.active_users += 1;
+        Some(Arc::new(RepoUserGuard {
+            gate: Arc::clone(self),
+        }))
+    }
+
+    fn try_enter_exclusive(self: &Arc<Self>) -> Option<RepoExclusiveGuard> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.exclusive {
+            return None;
+        }
+        state.exclusive = true;
+        Some(RepoExclusiveGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    fn wait_for_active_users_zero(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.active_users > 0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    fn enter_exclusive_blocking(self: &Arc<Self>) -> RepoExclusiveGuard {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while state.exclusive || state.active_users > 0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        state.exclusive = true;
+        RepoExclusiveGuard {
+            gate: Arc::clone(self),
+        }
+    }
+}
+
+enum DeleteOutcome {
+    Deleted,
+    NotFound,
+    Provisioning,
+}
+
 async fn delete_repo(
     State(server): State<Arc<ForgeServer>>,
     AxumPath(name): AxumPath<String>,
@@ -1493,44 +1856,57 @@ async fn delete_repo(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
-    let name = RepositoryName::parse(&name)
-        .map_err(|error| ForgeError::bad_request(error.to_string()))?;
-    let removed = blocking(Arc::clone(&server), {
-        let name = name.as_str().to_string();
-        move |server| server.remove_catalog_record(&name)
-    })
-    .await
-    .map_err(ForgeError::internal)?;
-    if !removed {
+    require_admin(&context, Some(&name))?;
+    let name =
+        RepositoryName::parse(&name).map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    let gate = server.repo_gate(name.as_str());
+    let Some(exclusive_guard) = gate.try_enter_exclusive() else {
         return Err(ForgeError::new(
-            axum::http::StatusCode::NOT_FOUND,
-            format!("repository {name} was not found"),
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} is already being deleted or finalized"),
         ));
-    }
-    server.remove_engine(name.as_str());
-    let server_for_cleanup = Arc::clone(&server);
+    };
     let cleanup_name = name.as_str().to_string();
     let purge = query.purge;
-    let purge_result = tokio::task::spawn_blocking(move || -> Result<()> {
-        server_for_cleanup.remove_cache_dir(&cleanup_name);
-        if purge {
+    // Acquired synchronously before spawning blocking work so duplicate DELETEs
+    // fail fast with zero bucket I/O and can never queue behind an active
+    // deletion to purge a later replacement. Drain every in-flight engine
+    // lease before removing the engine, cache directory, or bucket objects.
+    let outcome = blocking(Arc::clone(&server), move |server| {
+        let _exclusive_guard = exclusive_guard;
+        let (delete_id, effective_purge) = match server.start_deleting(&cleanup_name, purge)? {
+            CatalogDeleteStart::Started { delete_id, purge } => (delete_id, purge),
+            CatalogDeleteStart::NotFound => return Ok(DeleteOutcome::NotFound),
+            CatalogDeleteStart::Provisioning => return Ok(DeleteOutcome::Provisioning),
+        };
+        gate.wait_for_active_users_zero();
+        server.remove_engine(&cleanup_name);
+        server.remove_cache_dir(&cleanup_name)?;
+        if effective_purge {
             let prefix = format!("repos/{cleanup_name}/");
-            for key in server_for_cleanup.bucket.list_prefix(&prefix)? {
-                server_for_cleanup
+            for key in server.bucket.list_prefix(&prefix)? {
+                server
                     .bucket
                     .delete(&key)
                     .with_context(|| format!("purge bucket object {key}"))?;
             }
         }
-        Ok(())
+        server.finish_deleting(&cleanup_name, &delete_id)?;
+        Ok(DeleteOutcome::Deleted)
     })
     .await
-    .map_err(|error| ForgeError::internal(format!("cleanup task failed: {error}")))?;
-    if let Err(error) = purge_result {
-        return Err(ForgeError::internal(error));
+    .map_err(ForgeError::internal)?;
+    match outcome {
+        DeleteOutcome::Deleted => Ok(axum::http::StatusCode::NO_CONTENT.into_response()),
+        DeleteOutcome::NotFound => Err(ForgeError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            format!("repository {name} was not found"),
+        )),
+        DeleteOutcome::Provisioning => Err(ForgeError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} is still being provisioned"),
+        )),
     }
-    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
 fn is_local_git_repository(path: &Path) -> bool {
@@ -1546,21 +1922,15 @@ async fn import_local_repo(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
-    let name = RepositoryName::parse(&name)
-        .map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    require_admin(&context, None)?;
+    let name =
+        RepositoryName::parse(&name).map_err(|error| ForgeError::bad_request(error.to_string()))?;
     let body = request_body(request).await?;
     let request: ImportLocalGitRequest = parse_json(&body)?;
 
     let exists = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| {
-            Ok(server
-                .read_catalog()?
-                .0
-                .repos
-                .contains_key(&name))
-        }
+        move |server| Ok(server.read_catalog()?.0.repos.contains_key(&name))
     })
     .await
     .map_err(ForgeError::internal)?;
@@ -1579,11 +1949,14 @@ async fn import_local_repo(
         )));
     }
 
+    let provisioning_id = new_provisioning_id().map_err(ForgeError::internal)?;
     let record = CatalogRepo {
         name: name.as_str().to_string(),
         description: None,
         created_at: unix_now(),
         state: RepoState::Provisioning,
+        provisioning_id: Some(provisioning_id.clone()),
+        delete_purge: false,
     };
     let inserted = blocking(Arc::clone(&server), {
         let record = record.clone();
@@ -1608,30 +1981,28 @@ async fn import_local_repo(
     let (engine, summary) = match import_result {
         Ok(imported) => imported,
         Err(error) => {
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::internal(error));
         }
     };
 
-    server.install_engine(name.as_str(), engine);
     let marked_result = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| server.mark_ready(&name)
+        let provisioning_id = provisioning_id.clone();
+        move |server| server.finalize_provisioning(&name, &provisioning_id, engine)
     })
     .await;
     match marked_result {
         Ok(true) => {}
         Ok(false) => {
-            server.remove_engine(name.as_str());
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::new(
                 axum::http::StatusCode::CONFLICT,
                 format!("repository {name} disappeared from the catalog while importing"),
             ));
         }
         Err(error) => {
-            server.remove_engine(name.as_str());
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::internal(error));
         }
     }
@@ -1652,9 +2023,9 @@ async fn import_bundle_repo(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
-    let name = RepositoryName::parse(&name)
-        .map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    require_admin(&context, Some(&name))?;
+    let name =
+        RepositoryName::parse(&name).map_err(|error| ForgeError::bad_request(error.to_string()))?;
     let bundle_bytes = request_body(request).await?;
     if bundle_bytes.is_empty() {
         return Err(ForgeError::bad_request("Git bundle payload is empty"));
@@ -1662,13 +2033,7 @@ async fn import_bundle_repo(
 
     let exists = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| {
-            Ok(server
-                .read_catalog()?
-                .0
-                .repos
-                .contains_key(&name))
-        }
+        move |server| Ok(server.read_catalog()?.0.repos.contains_key(&name))
     })
     .await
     .map_err(ForgeError::internal)?;
@@ -1679,11 +2044,14 @@ async fn import_bundle_repo(
         ));
     }
 
+    let provisioning_id = new_provisioning_id().map_err(ForgeError::internal)?;
     let record = CatalogRepo {
         name: name.as_str().to_string(),
         description: None,
         created_at: unix_now(),
         state: RepoState::Provisioning,
+        provisioning_id: Some(provisioning_id.clone()),
+        delete_purge: false,
     };
     let inserted = blocking(Arc::clone(&server), {
         let record = record.clone();
@@ -1707,7 +2075,7 @@ async fn import_bundle_repo(
     let (engine, summary) = match import_result {
         Ok(imported) => imported,
         Err(error) => {
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             if let Some(invalid) = error.downcast_ref::<jj_tandem_repository::InvalidRequest>() {
                 return Err(ForgeError::bad_request(invalid.0.clone()));
             }
@@ -1715,25 +2083,23 @@ async fn import_bundle_repo(
         }
     };
 
-    server.install_engine(name.as_str(), engine);
     let marked_result = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| server.mark_ready(&name)
+        let provisioning_id = provisioning_id.clone();
+        move |server| server.finalize_provisioning(&name, &provisioning_id, engine)
     })
     .await;
     match marked_result {
         Ok(true) => {}
         Ok(false) => {
-            server.remove_engine(name.as_str());
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::new(
                 axum::http::StatusCode::CONFLICT,
                 format!("repository {name} disappeared from the catalog while importing"),
             ));
         }
         Err(error) => {
-            server.remove_engine(name.as_str());
-            cleanup_failed_provisioning(Arc::clone(&server), name.as_str().to_string()).await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
             return Err(ForgeError::internal(error));
         }
     }
@@ -1744,40 +2110,6 @@ async fn import_bundle_repo(
         head_commit_id: summary.head_commit_id,
     };
     Ok((axum::http::StatusCode::CREATED, Json(response)).into_response())
-}
-
-async fn cleanup_failed_github_import(server: Arc<ForgeServer>, name: String, purge_bucket: bool) {
-    let cleanup_name = name.clone();
-    let result = blocking(server, move |server| {
-        if let Err(error) = server.remove_provisioning_record(&cleanup_name) {
-            tracing::warn!(
-                %error,
-                repository = %cleanup_name,
-                "failed to remove provisioning catalog entry"
-            );
-        }
-        server.remove_cache_dir(&cleanup_name);
-        if purge_bucket {
-            let prefix = format!("repos/{cleanup_name}/");
-            if let Ok(keys) = server.bucket.list_prefix(&prefix) {
-                for key in keys {
-                    if let Err(error) = server.bucket.delete(&key) {
-                        tracing::warn!(
-                            %error,
-                            repository = %cleanup_name,
-                            key = %key,
-                            "failed to purge bucket object after failed GitHub import"
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
-    })
-    .await;
-    if let Err(error) = result {
-        tracing::warn!(%error, repository = %name, "failed to clean up GitHub import state");
-    }
 }
 
 fn select_import_mirror_bookmarks(
@@ -1847,9 +2179,9 @@ async fn import_github_repo(
 ) -> ForgeResult<Response> {
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, None).await?;
-    require_admin(&context)?;
-    let name = RepositoryName::parse(&name)
-        .map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    require_admin(&context, None)?;
+    let name =
+        RepositoryName::parse(&name).map_err(|error| ForgeError::bad_request(error.to_string()))?;
     let body = request_body(request).await?;
     let req: ImportGitHubRequest = parse_json(&body)?;
     validate_github_owner(&req.owner).map_err(ForgeError::bad_request)?;
@@ -1857,13 +2189,7 @@ async fn import_github_repo(
 
     let exists = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| {
-            Ok(server
-                .read_catalog()?
-                .0
-                .repos
-                .contains_key(&name))
-        }
+        move |server| Ok(server.read_catalog()?.0.repos.contains_key(&name))
     })
     .await
     .map_err(ForgeError::internal)?;
@@ -1907,11 +2233,14 @@ async fn import_github_repo(
     .map_err(|error| ForgeError::internal(format!("git clone task failed: {error}")))?
     .map_err(ForgeError::from_error)?;
 
+    let provisioning_id = new_provisioning_id().map_err(ForgeError::internal)?;
     let record = CatalogRepo {
         name: name.as_str().to_string(),
         description: None,
         created_at: unix_now(),
         state: RepoState::Provisioning,
+        provisioning_id: Some(provisioning_id.clone()),
+        delete_purge: false,
     };
     let inserted = blocking(Arc::clone(&server), {
         let record = record.clone();
@@ -1926,6 +2255,22 @@ async fn import_github_repo(
         ));
     }
 
+    // Soft deletion intentionally retains the old WAL and index. Only allow
+    // rollback to purge a prefix known to be empty after reserving the name.
+    let empty = blocking(Arc::clone(&server), {
+        let prefix = format!("repos/{name}/");
+        move |server| Ok(server.bucket.list_prefix(&prefix)?.is_empty())
+    })
+    .await;
+    if !matches!(empty, Ok(true)) {
+        cleanup_failed_provisioning(server, name.as_str(), provisioning_id, false).await;
+        empty.map_err(ForgeError::internal)?;
+        return Err(ForgeError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} has retained bucket data; import under a different name"),
+        ));
+    }
+
     let import_result = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
         let source = bare_dir.clone();
@@ -1937,8 +2282,7 @@ async fn import_github_repo(
     let (engine, summary) = match import_result {
         Ok(imported) => imported,
         Err(error) => {
-            cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
-                .await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, true).await;
             return Err(ForgeError::from_error(error));
         }
     };
@@ -1986,8 +2330,7 @@ async fn import_github_repo(
             Ok(config) => Some(config),
             Err(error) => {
                 drop(engine);
-                cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
-                    .await;
+                cleanup_failed_provisioning(server, name.as_str(), provisioning_id, true).await;
                 return Err(ForgeError::from_error(error));
             }
         }
@@ -1997,28 +2340,24 @@ async fn import_github_repo(
 
     let marked_result = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| server.mark_ready(&name)
+        let provisioning_id = provisioning_id.clone();
+        move |server| server.finalize_provisioning(&name, &provisioning_id, engine)
     })
     .await;
     match marked_result {
         Ok(true) => {}
         Ok(false) => {
-            drop(engine);
-            cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
-                .await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, true).await;
             return Err(ForgeError::new(
                 axum::http::StatusCode::CONFLICT,
                 format!("repository {name} disappeared from the catalog while importing"),
             ));
         }
         Err(error) => {
-            drop(engine);
-            cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
-                .await;
+            cleanup_failed_provisioning(server, name.as_str(), provisioning_id, true).await;
             return Err(ForgeError::internal(error));
         }
     }
-    server.install_engine(name.as_str(), engine);
     server.mirror_notify.notify_one();
 
     let response = ImportGitHubResponse {
@@ -2085,18 +2424,17 @@ async fn forward_repository(
 
     let loaded = blocking(Arc::clone(&server), {
         let name = name.as_str().to_string();
-        move |server| {
-            if server.engines.at_capacity() {
-                server.engines.evict_idle();
-            }
-            server
-                .engines
-                .load(name.clone(), || server.open_engine(&name, false))
-        }
+        move |server| server.load_ready_engine(&name)
     })
     .await;
-    let engine = match loaded {
-        Ok(engine) => engine,
+    let lease = match loaded {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            return Err(ForgeError::new(
+                axum::http::StatusCode::NOT_FOUND,
+                format!("repository {name} was not found"),
+            ));
+        }
         Err(error) => {
             return Err(if LoadingSlots::<Server>::is_capacity_error(&error) {
                 ForgeError::new(
@@ -2129,14 +2467,18 @@ async fn forward_repository(
     let authority = context.authority.clone();
     request.extensions_mut().insert(authority);
     request.extensions_mut().insert(context);
+    // Keep the user lease wrapped so `http.rs` holds it inside its detached
+    // task even if an extractor consumes `Request` or the client cancels.
+    request.extensions_mut().insert(crate::http::RepoLeaseGuard(
+        Arc::clone(&lease.guard) as Arc<dyn std::any::Any + Send + Sync>
+    ));
     use tower::ServiceExt as _;
-    let response = crate::http::router(engine)
+    let response = crate::http::router(Arc::clone(&lease.engine))
         .oneshot(request)
         .await
         .unwrap_or_else(|never| match never {});
     Ok(response)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2234,10 +2576,7 @@ mod tests {
         Body::from(serde_json::to_vec(&value).unwrap())
     }
 
-    async fn call(
-        router: &Router,
-        request: HttpRequest<Body>,
-    ) -> (StatusCode, HeaderMap, Bytes) {
+    async fn call(router: &Router, request: HttpRequest<Body>) -> (StatusCode, HeaderMap, Bytes) {
         let response = router.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();
@@ -2420,7 +2759,13 @@ mod tests {
 
         let (status, headers, body) = call(
             &harness.router,
-            build_request(Method::GET, "/fonts/ibm-plex-mono-400.woff2", None, &[], None),
+            build_request(
+                Method::GET,
+                "/fonts/ibm-plex-mono-400.woff2",
+                None,
+                &[],
+                None,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -2760,8 +3105,14 @@ mod tests {
         assert!(!listed.repos.iter().any(|repo| repo.name == "failed-import"));
         assert!(!harness.cache_root.join("repos/failed-import").exists());
 
-        let (status, _) =
-            call_simple(router, Method::GET, "/repos/no-such-repo/api/heads", None, &[]).await;
+        let (status, _) = call_simple(
+            router,
+            Method::GET,
+            "/repos/no-such-repo/api/heads",
+            None,
+            &[],
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         let (status, _) =
@@ -2799,6 +3150,731 @@ mod tests {
         }
     }
 
+    fn reserve_repo(server: &ForgeServer) -> CatalogRepo {
+        let record = CatalogRepo {
+            name: "pending".into(),
+            description: None,
+            created_at: unix_now(),
+            state: RepoState::Provisioning,
+            provisioning_id: Some(new_provisioning_id().unwrap()),
+            delete_purge: false,
+        };
+        assert!(matches!(
+            server.insert_provisioning(record.clone()).unwrap(),
+            CatalogInsert::Inserted
+        ));
+        record
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_provisioning_repository() {
+        let harness = harness();
+        let record = reserve_repo(&harness.forge);
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::DELETE,
+            "/api/repos/pending?purge=true",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            harness.forge.read_catalog().unwrap().0.repos["pending"],
+            record
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_import_cleanup_preserves_replacement_reservation() {
+        let harness = harness();
+        let server = &harness.forge;
+        let old_id = reserve_repo(server).provisioning_id.unwrap();
+        server
+            .remove_provisioning_record("pending", &old_id)
+            .unwrap();
+        let replacement = reserve_repo(server);
+        let current_id = replacement.provisioning_id.as_deref().unwrap();
+        assert_ne!(old_id, current_id);
+        let cache = server.repo_cache_dir("pending");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("marker"), b"new cache").unwrap();
+        let key = "repos/pending/marker";
+        server.bucket.put_immutable(key, b"new data").unwrap();
+
+        assert!(!server.mark_ready("pending", &old_id).unwrap());
+        cleanup_failed_provisioning(Arc::clone(server), "pending", old_id.clone(), true).await;
+        server
+            .remove_provisioning_record("pending", &old_id)
+            .unwrap();
+        assert_eq!(std::fs::read(cache.join("marker")).unwrap(), b"new cache");
+        assert_eq!(server.bucket.get(key).unwrap().unwrap(), b"new data");
+        assert_eq!(
+            server.read_catalog().unwrap().0.repos["pending"],
+            replacement
+        );
+
+        assert!(server.mark_ready("pending", current_id).unwrap());
+        assert!(server.mark_ready("pending", current_id).unwrap());
+        assert!(!server.mark_ready("pending", &old_id).unwrap());
+    }
+
+    #[test]
+    fn unconditional_catalog_writes_serialize_concurrent_provisioning() {
+        let mut harness = harness();
+        drop(harness.router);
+        let server = Arc::get_mut(&mut harness.forge).unwrap();
+        server.conditional_put = false;
+        let server = Arc::clone(&harness.forge);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let server = Arc::clone(&server);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let record = CatalogRepo {
+                        name: "raced".into(),
+                        description: None,
+                        created_at: unix_now(),
+                        state: RepoState::Provisioning,
+                        provisioning_id: Some(new_provisioning_id().unwrap()),
+                        delete_purge: false,
+                    };
+                    barrier.wait();
+                    matches!(
+                        server.insert_provisioning(record).unwrap(),
+                        CatalogInsert::Inserted
+                    )
+                })
+            })
+            .collect();
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_repository_reserved_until_cleanup_finishes() {
+        let harness = harness();
+        let server = &harness.forge;
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "ephemeral"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let exclusive = server.repo_gate("ephemeral").try_enter_exclusive().unwrap();
+        let delete_id = match server.start_deleting("ephemeral", true).unwrap() {
+            CatalogDeleteStart::Started { delete_id, purge } => {
+                assert!(purge);
+                delete_id
+            }
+            _ => panic!("expected delete to start"),
+        };
+
+        let (status, body) =
+            call_simple(&harness.router, Method::GET, "/api/repos", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let list: ListReposResponse = serde_json::from_slice(&body).unwrap();
+        assert!(list.repos.is_empty());
+
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "ephemeral"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::DELETE,
+            "/api/repos/ephemeral",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Simulate the active delete handler dropping after a transient error;
+        // a retry can take over the Deleting reservation and finish cleanup.
+        drop(exclusive);
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::DELETE,
+            "/api/repos/ephemeral",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        server.finish_deleting("ephemeral", &delete_id).unwrap();
+
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "ephemeral"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[test]
+    fn startup_recovery_clears_stranded_provisioning_and_finishes_deleting() {
+        let harness = harness();
+        let server = &harness.forge;
+        let prov_record = CatalogRepo {
+            name: "stranded-prov".into(),
+            description: None,
+            created_at: unix_now(),
+            state: RepoState::Provisioning,
+            provisioning_id: Some(new_provisioning_id().unwrap()),
+            delete_purge: false,
+        };
+        let del_record = CatalogRepo {
+            name: "stranded-del".into(),
+            description: None,
+            created_at: unix_now(),
+            state: RepoState::Deleting,
+            provisioning_id: Some(new_provisioning_id().unwrap()),
+            delete_purge: true,
+        };
+        assert!(matches!(
+            server.insert_provisioning(prov_record).unwrap(),
+            CatalogInsert::Inserted
+        ));
+        assert!(matches!(
+            server.insert_provisioning(del_record).unwrap(),
+            CatalogInsert::Inserted
+        ));
+        for name in ["stranded-prov", "stranded-del"] {
+            let cache = server.repo_cache_dir(name);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("marker"), b"cache").unwrap();
+            server
+                .bucket
+                .put_immutable(&format!("repos/{name}/marker"), b"bucket")
+                .unwrap();
+        }
+
+        assert_eq!(server.recover_interrupted_catalog_states().unwrap(), 2);
+        let (catalog, _) = server.read_catalog().unwrap();
+        assert!(catalog.repos.is_empty());
+        assert!(!server.repo_cache_dir("stranded-prov").exists());
+        assert!(!server.repo_cache_dir("stranded-del").exists());
+        // Provisioning recovery preserves pre-existing bucket objects; Deleting honors delete_purge.
+        assert_eq!(
+            server
+                .bucket
+                .get("repos/stranded-prov/marker")
+                .unwrap()
+                .as_deref(),
+            Some(b"bucket".as_slice())
+        );
+        assert!(server
+            .bucket
+            .get("repos/stranded-del/marker")
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_cancellation_keeps_reservation_and_completes_atomically() {
+        let harness = harness();
+        let server = &harness.forge;
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "cancel-me"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let gate = server.repo_gate("cancel-me");
+        let user_guard = gate.try_enter_user().unwrap();
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/repos/cancel-me?purge=true")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let mut fut = Box::pin(tower::ServiceExt::oneshot(harness.router.clone(), request));
+        // Poll until the blocking task has acquired exclusive deletion and
+        // reserved the catalog entry, then drop the HTTP future.
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let started_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            if server
+                .read_catalog()
+                .unwrap()
+                .0
+                .repos
+                .get("cancel-me")
+                .is_some_and(|record| record.state == RepoState::Deleting)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < started_deadline,
+                "delete task did not enter Deleting state"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(fut);
+        drop(user_guard);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if !server
+                .read_catalog()
+                .unwrap()
+                .0
+                .repos
+                .contains_key("cancel-me")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached delete task did not finish after HTTP cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!gate.state.lock().unwrap().exclusive);
+        assert_eq!(gate.state.lock().unwrap().active_users, 0);
+        assert!(!server.repo_cache_dir("cancel-me").exists());
+    }
+
+    #[tokio::test]
+    async fn load_ready_engine_waits_for_delete_and_does_not_recreate_cache() {
+        let harness = harness();
+        let server = Arc::clone(&harness.forge);
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "race"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let exclusive = server.repo_gate("race").try_enter_exclusive().unwrap();
+        server.start_deleting("race", true).unwrap();
+        server.remove_engine("race");
+        server.remove_cache_dir("race").unwrap();
+        assert!(server.load_ready_engine("race").unwrap().is_none());
+        drop(exclusive);
+        assert!(!server.repo_cache_dir("race").exists());
+    }
+
+    #[tokio::test]
+    async fn finalize_provisioning_rejects_stale_reservation_without_overwriting_engine() {
+        let harness = harness();
+        let server = Arc::clone(&harness.forge);
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "reused"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let original = server.load_ready_engine("reused").unwrap().unwrap();
+        let original_engine = Arc::clone(&original.engine);
+        drop(original);
+        let stale_dir = tempfile::tempdir().unwrap();
+        let stale_engine =
+            Arc::new(Server::new(stale_dir.path().to_path_buf(), None, AuthMode::None).unwrap());
+        let stale_id = new_provisioning_id().unwrap();
+        assert!(!server
+            .finalize_provisioning("reused", &stale_id, stale_engine)
+            .unwrap());
+        let current = server.load_ready_engine("reused").unwrap().unwrap();
+        assert!(Arc::ptr_eq(&original_engine, &current.engine));
+    }
+
+    #[tokio::test]
+    async fn delete_drains_in_flight_engine_user_before_purging() {
+        let harness = harness();
+        let server = Arc::clone(&harness.forge);
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "drain"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let lease = server.load_ready_engine("drain").unwrap().unwrap();
+        let router = harness.router.clone();
+        let delete_task = tokio::spawn(async move {
+            call_simple(
+                &router,
+                Method::DELETE,
+                "/api/repos/drain?purge=true",
+                None,
+                &[],
+            )
+            .await
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if server
+                .read_catalog()
+                .unwrap()
+                .0
+                .repos
+                .get("drain")
+                .is_some_and(|record| record.state == RepoState::Deleting)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "delete task did not mark drain as Deleting"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(server.load_ready_engine("drain").unwrap().is_none());
+        assert!(server.repo_cache_dir("drain").exists());
+        server
+            .bucket
+            .put_immutable("repos/drain/late-write", b"in-flight")
+            .unwrap();
+        drop(lease);
+
+        let (status, _) = delete_task.await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!server.repo_cache_dir("drain").exists());
+        assert!(server
+            .bucket
+            .list_prefix("repos/drain/")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_delete_rejects_immediately_and_cannot_delete_replacement() {
+        let harness = harness();
+        let server = Arc::clone(&harness.forge);
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "dup"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let lease = server.load_ready_engine("dup").unwrap().unwrap();
+        let router = harness.router.clone();
+        let first_delete = tokio::spawn(async move {
+            call_simple(
+                &router,
+                Method::DELETE,
+                "/api/repos/dup?purge=true",
+                None,
+                &[],
+            )
+            .await
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if server
+                .read_catalog()
+                .unwrap()
+                .0
+                .repos
+                .get("dup")
+                .is_some_and(|record| record.state == RepoState::Deleting)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first delete did not mark dup as Deleting"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let (dup_status, _) = call_simple(
+            &harness.router,
+            Method::DELETE,
+            "/api/repos/dup?purge=true",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(dup_status, StatusCode::CONFLICT);
+
+        drop(lease);
+        let (first_status, _) = first_delete.await.unwrap();
+        assert_eq!(first_status, StatusCode::NO_CONTENT);
+
+        let (recreate_status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "dup"})),
+            &[],
+        )
+        .await;
+        assert_eq!(recreate_status, StatusCode::CREATED);
+        assert_eq!(
+            server.read_catalog().unwrap().0.repos["dup"].state,
+            RepoState::Ready
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_retains_reservation_when_cache_removal_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let harness = harness();
+        let server = &harness.forge;
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "stuck"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let repos_dir = server.cache_root.join("repos");
+        let orig_mode = std::fs::metadata(&repos_dir).unwrap().permissions().mode();
+        std::fs::set_permissions(&repos_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::DELETE,
+            "/api/repos/stuck",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            server.read_catalog().unwrap().0.repos["stuck"].state,
+            RepoState::Deleting
+        );
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "stuck"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        std::fs::set_permissions(&repos_dir, std::fs::Permissions::from_mode(orig_mode)).unwrap();
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::DELETE,
+            "/api/repos/stuck",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(server.read_catalog().unwrap().0.repos.is_empty());
+        assert!(!server.repo_cache_dir("stuck").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_import_cleanup_preserves_ready_repositories() {
+        let harness = harness();
+        let server = &harness.forge;
+        let (status, _) = call_simple(
+            &harness.router,
+            Method::POST,
+            "/api/repos",
+            Some(serde_json::json!({"name": "ready"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let key = "repos/ready/marker";
+        server.bucket.put_immutable(key, b"ready").unwrap();
+        let id = server.read_catalog().unwrap().0.repos["ready"]
+            .provisioning_id
+            .clone()
+            .unwrap();
+        cleanup_failed_provisioning(Arc::clone(server), "ready", id, true).await;
+        assert_eq!(
+            server.bucket.get(key).unwrap().as_deref(),
+            Some(b"ready".as_slice())
+        );
+        assert!(server.repo_cache_dir("ready").exists());
+    }
+
+    #[tokio::test]
+    async fn shared_imports_and_mirror_mutations_require_forge_admin() {
+        let addr: SocketAddr = "100.64.0.5:4000".parse().unwrap();
+        for scope in ["team-*", "*"] {
+            let peer = tailscale_peer(
+                None,
+                "operator",
+                vec![grant(ForgeRole::Admin, &[scope], None)],
+            );
+            let harness = harness_with_auth(AuthMode::Tailscale {
+                resolver: Arc::new(MapResolver {
+                    peers: HashMap::from([(addr.ip(), peer)]),
+                }),
+                cap_key: DEFAULT_CAP_KEY.to_string(),
+            });
+            let router = &harness.router;
+            let (status, _) = call_with_peer(
+                router,
+                Method::POST,
+                "/api/repos",
+                Some(serde_json::json!({"name": "team-app"})),
+                addr,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+            let github = serde_json::json!({"owner": "acme", "repo": "demo"});
+            // Authorized imports see the existing name, and sync sees the missing App.
+            for (method, path, body, authorized) in [
+                (
+                    Method::POST,
+                    "/api/repos/team-app/import-local",
+                    Some(serde_json::json!({"path": "/unused"})),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    Method::POST,
+                    "/api/repos/team-app/import-github",
+                    Some(github.clone()),
+                    StatusCode::CONFLICT,
+                ),
+                (
+                    Method::PUT,
+                    "/repos/team-app/api/mirror/github",
+                    Some(github),
+                    StatusCode::OK,
+                ),
+                (
+                    Method::POST,
+                    "/repos/team-app/api/mirror/github/sync",
+                    None,
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    Method::DELETE,
+                    "/repos/team-app/api/mirror/github",
+                    None,
+                    StatusCode::NO_CONTENT,
+                ),
+            ] {
+                let (status, _) = call_with_peer(router, method, path, body, addr).await;
+                let expected = if scope == "*" {
+                    authorized
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(status, expected, "{scope} {path}");
+            }
+            let (status, _) = call_with_peer(
+                router,
+                Method::POST,
+                "/repos/team-app/api/compact",
+                Some(serde_json::json!({"gc": false})),
+                addr,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = call_with_peer(
+                router,
+                Method::DELETE,
+                "/api/repos/team-app?purge=true",
+                None,
+                addr,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            let (source, _, _) = create_source_git(harness._dir.path());
+            run_git(&source, &["bundle", "create", "app.bundle", "--all"]);
+            let bundle = std::fs::read(source.join("app.bundle")).unwrap();
+            let request = build_request(
+                Method::POST,
+                "/api/repos/team-app/import-bundle",
+                Some(Body::from(bundle)),
+                &[],
+                Some(addr),
+            );
+            let (status, _, _) = call(router, request).await;
+            assert_eq!(status, StatusCode::CREATED, "{scope}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_admin_cannot_manage_other_repositories_or_the_forge() {
+        let addr: SocketAddr = "100.64.0.5:4000".parse().unwrap();
+        let scoped = tailscale_peer(
+            None,
+            "operator",
+            vec![
+                grant(ForgeRole::Admin, &["team-*"], None),
+                grant(ForgeRole::ReadOnly, &["shared"], None),
+            ],
+        );
+        let harness = harness_with_auth(AuthMode::Tailscale {
+            resolver: Arc::new(MapResolver {
+                peers: HashMap::from([(addr.ip(), scoped)]),
+            }),
+            cap_key: DEFAULT_CAP_KEY.to_string(),
+        });
+        let router = &harness.router;
+        for (name, expected) in [
+            ("team-one", StatusCode::CREATED),
+            ("shared", StatusCode::FORBIDDEN),
+            ("other", StatusCode::FORBIDDEN),
+        ] {
+            let (status, _) = call_with_peer(
+                router,
+                Method::POST,
+                "/api/repos",
+                Some(serde_json::json!({"name": name})),
+                addr,
+            )
+            .await;
+            assert_eq!(status, expected, "{name}");
+        }
+        let (status, _) =
+            call_with_peer(router, Method::DELETE, "/api/repos/shared", None, addr).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) =
+            call_with_peer(router, Method::GET, "/api/github/setup", None, addr).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
     #[tokio::test]
     async fn tailscale_cap_map_controls_admin_workspace_readonly_and_repo_scope() {
         let mut peers = HashMap::new();
@@ -2832,6 +3908,16 @@ mod tests {
                 Some("scoped@example.com"),
                 "scoped-node",
                 vec![grant(ForgeRole::ReadOnly, &["other"], None)],
+            ),
+        );
+
+        let scoped_admin: SocketAddr = "100.64.0.5:4000".parse().unwrap();
+        peers.insert(
+            scoped_admin.ip(),
+            tailscale_peer(
+                None,
+                "operator",
+                vec![grant(ForgeRole::Admin, &["project"], None)],
             ),
         );
 
@@ -2875,7 +3961,13 @@ mod tests {
         }
 
         let (status, body) =
-            call_with_peer(router, Method::GET, "/api/whoami", None, admin).await;
+            call_with_peer(router, Method::GET, "/api/repos", None, scoped_admin).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: ListReposResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listed.repos.len(), 1);
+        assert_eq!(listed.repos[0].name, "project");
+
+        let (status, body) = call_with_peer(router, Method::GET, "/api/whoami", None, admin).await;
         assert_eq!(status, StatusCode::OK);
         let who: WhoAmIResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(who.identity, "admin@example.com");
@@ -2961,8 +4053,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let (status, body) =
-            call_with_peer(router, Method::GET, "/api/repos", None, scoped).await;
+        let (status, body) = call_with_peer(router, Method::GET, "/api/repos", None, scoped).await;
         assert_eq!(status, StatusCode::OK);
         let listed: ListReposResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(
@@ -2982,14 +4073,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let (status, _) = call_with_peer(
-            router,
-            Method::GET,
-            "/repos/other/api/heads",
-            None,
-            scoped,
-        )
-        .await;
+        let (status, _) =
+            call_with_peer(router, Method::GET, "/repos/other/api/heads", None, scoped).await;
         assert_eq!(status, StatusCode::OK);
     }
 
@@ -3001,9 +4086,7 @@ mod tests {
         assert_eq!(slots.len(), 2);
         assert_eq!(slots.evict_idle(), 0, "held engines are not idle");
 
-        let error = slots
-            .load("third".into(), || Ok(Arc::new(3)))
-            .unwrap_err();
+        let error = slots.load("third".into(), || Ok(Arc::new(3))).unwrap_err();
         assert!(LoadingSlots::<usize>::is_capacity_error(&error));
 
         drop(first);
@@ -3030,14 +4113,8 @@ mod tests {
     #[tokio::test]
     async fn openapi_document_is_served_and_covers_control_and_repository_routes() {
         let harness = harness();
-        let (status, body) = call_simple(
-            &harness.router,
-            Method::GET,
-            "/api/openapi.json",
-            None,
-            &[],
-        )
-        .await;
+        let (status, body) =
+            call_simple(&harness.router, Method::GET, "/api/openapi.json", None, &[]).await;
         assert_eq!(status, StatusCode::OK);
         let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(doc["openapi"], "3.1.0");
@@ -3258,8 +4335,7 @@ mod tests {
         );
         let snapshot: SnapshotResponse = serde_json::from_slice(&body).unwrap();
 
-        let (status, body) =
-            call_with_peer(router, Method::GET, "/api/whoami", None, ci).await;
+        let (status, body) = call_with_peer(router, Method::GET, "/api/whoami", None, ci).await;
         assert_eq!(status, StatusCode::OK);
         let who: WhoAmIResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(who.identity, "ci-node");
@@ -3347,17 +4423,39 @@ mod tests {
             vec!["config", "user.email", "bundle@example.com"],
             vec!["config", "commit.gpgsign", "false"],
         ] {
-            let status = Command::new("git").arg("-C").arg(&source).args(&args).status().unwrap();
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&source)
+                .args(&args)
+                .status()
+                .unwrap();
             assert!(status.success());
         }
         std::fs::write(source.join("file.txt"), b"hello bundle\n").unwrap();
-        assert!(Command::new("git").arg("-C").arg(&source).args(["add", "--all"]).status().unwrap().success());
-        assert!(Command::new("git").arg("-C").arg(&source).args(["commit", "--quiet", "-m", "init"]).status().unwrap().success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["add", "--all"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["commit", "--quiet", "-m", "init"])
+            .status()
+            .unwrap()
+            .success());
         let bundle_path = temp.path().join("src.bundle");
         assert!(Command::new("git")
             .arg("-C")
             .arg(&source)
-            .args(["bundle", "create", bundle_path.to_str().unwrap(), "--branches"])
+            .args([
+                "bundle",
+                "create",
+                bundle_path.to_str().unwrap(),
+                "--branches"
+            ])
             .status()
             .unwrap()
             .success());
@@ -3374,7 +4472,9 @@ mod tests {
                 }
                 let response = router.oneshot(builder.body(body).unwrap()).await.unwrap();
                 let status = response.status();
-                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
                 (status, bytes)
             }
         };
@@ -3400,9 +4500,13 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            !harness.forge.read_catalog().unwrap().0.repos.contains_key("bundle-app")
-        );
+        assert!(!harness
+            .forge
+            .read_catalog()
+            .unwrap()
+            .0
+            .repos
+            .contains_key("bundle-app"));
 
         // Admin import succeeds, duplicate returns 409.
         let (status, body) = call_bytes(
@@ -3412,7 +4516,12 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
         let (status, _) = call_bytes(
             Method::POST,
             "/api/repos/bundle-app/import-bundle",
@@ -3447,19 +4556,28 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
-        assert!(
-            !harness.forge.bucket.list_prefix("repos/soft-repo/").unwrap().is_empty()
-        );
+        assert!(!harness
+            .forge
+            .bucket
+            .list_prefix("repos/soft-repo/")
+            .unwrap()
+            .is_empty());
         let (status, _) =
             call_bytes(Method::DELETE, "/api/repos/soft-repo", Body::empty(), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(
-            !harness.forge.bucket.list_prefix("repos/soft-repo/").unwrap().is_empty()
-        );
+        assert!(!harness
+            .forge
+            .bucket
+            .list_prefix("repos/soft-repo/")
+            .unwrap()
+            .is_empty());
 
-        assert!(
-            !harness.forge.bucket.list_prefix("repos/bundle-app/").unwrap().is_empty()
-        );
+        assert!(!harness
+            .forge
+            .bucket
+            .list_prefix("repos/bundle-app/")
+            .unwrap()
+            .is_empty());
         let (status, _) = call_bytes(
             Method::DELETE,
             "/api/repos/bundle-app?purge=true",
@@ -3468,9 +4586,12 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(
-            harness.forge.bucket.list_prefix("repos/bundle-app/").unwrap().is_empty()
-        );
+        assert!(harness
+            .forge
+            .bucket
+            .list_prefix("repos/bundle-app/")
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -3631,13 +4752,11 @@ mod tests {
             AuthMode::None,
         )
         .unwrap()
-        .with_github_app_slot(Arc::new(
-            crate::github_mirror::GitHubAppSlot::for_test(
-                state_dir.clone(),
-                base_url.clone(),
-                base_url.clone(),
-            ),
-        ));
+        .with_github_app_slot(Arc::new(crate::github_mirror::GitHubAppSlot::for_test(
+            state_dir.clone(),
+            base_url.clone(),
+            base_url.clone(),
+        )));
         let harness = harness_with_forge(forge, dir, cache_root);
         let router = &harness.router;
 
@@ -3667,7 +4786,11 @@ mod tests {
             for (method, uri, body) in [
                 (Method::GET, "/api/github/setup", None),
                 (Method::GET, "/api/github/callback?code=abc&state=xyz", None),
-                (Method::GET, "/api/github/installed?installation_id=777", None),
+                (
+                    Method::GET,
+                    "/api/github/installed?installation_id=777",
+                    None,
+                ),
                 (Method::DELETE, "/api/github/app", None),
                 (
                     Method::POST,
@@ -3676,8 +4799,7 @@ mod tests {
                 ),
             ] {
                 let (status, _) =
-                    call_simple(router, method.clone(), uri, body, &[("x-tandem-as", actor)])
-                        .await;
+                    call_simple(router, method.clone(), uri, body, &[("x-tandem-as", actor)]).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} as {actor}");
             }
         }
@@ -3710,8 +4832,7 @@ mod tests {
         let manifest_start = html.find("name=\"manifest\" value=\"").unwrap() + 23;
         let manifest_end = html[manifest_start..].find('"').unwrap() + manifest_start;
         let manifest: serde_json::Value =
-            serde_json::from_str(&unescape_html_attr(&html[manifest_start..manifest_end]))
-                .unwrap();
+            serde_json::from_str(&unescape_html_attr(&html[manifest_start..manifest_end])).unwrap();
         assert_eq!(manifest["name"], "MyForge");
         assert_eq!(manifest["url"], "https://forge.example.test");
 
@@ -3767,8 +4888,7 @@ mod tests {
         assert!(installed_html.contains("td repo mirror set --server https://my-forge.ts.net --name &lt;name&gt; &lt;owner&gt;/&lt;repo&gt;"));
         assert_eq!(install_hits.load(Ordering::Acquire), 1);
 
-        let (status, body) =
-            call_simple(router, Method::GET, "/api/github/app", None, &[]).await;
+        let (status, body) = call_simple(router, Method::GET, "/api/github/app", None, &[]).await;
         assert_eq!(status, StatusCode::OK);
         let app: jj_tandem_protocol::forge::GitHubAppStatusResponse =
             serde_json::from_slice(&body).unwrap();
@@ -3781,11 +4901,9 @@ mod tests {
         assert_eq!(app.default_installation_id, Some(777));
 
         // Disconnect returns 204, then 404.
-        let (status, _) =
-            call_simple(router, Method::DELETE, "/api/github/app", None, &[]).await;
+        let (status, _) = call_simple(router, Method::DELETE, "/api/github/app", None, &[]).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, _) =
-            call_simple(router, Method::DELETE, "/api/github/app", None, &[]).await;
+        let (status, _) = call_simple(router, Method::DELETE, "/api/github/app", None, &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         // Env-managed slot returns 409 Conflict on setup, callback, and disconnect.
@@ -4044,6 +5162,31 @@ mod tests {
         .with_github_app(Some(auth));
         let harness = harness_with_forge(forge, dir, cache_root);
         let router = &harness.router;
+
+        // A soft-deleted repository still owns its bucket objects.
+        let key = "repos/retained/wal/entry";
+        let retained = b"retained data\0\xff";
+        harness.forge.bucket.put_immutable(key, retained).unwrap();
+        let (status, _) = call_simple(
+            router,
+            Method::POST,
+            "/api/repos/retained/import-github",
+            Some(serde_json::json!({"owner": "acme", "repo": "demo", "branch": "missing"})),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            harness.forge.bucket.get(key).unwrap().as_deref(),
+            Some(retained.as_slice())
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!harness
+            .forge
+            .read_catalog()
+            .unwrap()
+            .0
+            .repos
+            .contains_key("retained"));
 
         // Invalid owner / repo return 400.
         for payload in [

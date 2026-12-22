@@ -20,16 +20,17 @@ use jj_tandem_protocol::{
     forge::{
         CheckRun, CompactRequest, CompactResponse, CreateRepoRequest, DescribeRequest,
         DiffResponse, GitHubAppStatusResponse, GitHubMirrorResponse, ImportGitHubRequest,
-        ImportGitHubResponse, ImportLocalGitRequest, ImportLocalGitResponse,
-        LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse,
-        ListReposResponse, ListWorkspacesResponse, LogResponse, MirrorSyncRequest,
-        MirrorSyncResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
-        ReportCheckRequest, RepoSummary, SearchResponse, SetBookmarkRequest,
-        SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
-        StorageStatsResponse, TreeListResponse, WhoAmIResponse, WorkspaceSummary,
+        ImportGitHubResponse, ImportLocalGitRequest, ImportLocalGitResponse, LandConflictBody,
+        LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse, ListReposResponse,
+        ListWorkspacesResponse, LogResponse, MirrorSyncRequest, MirrorSyncResponse,
+        NewCommitRequest, PrefetchTreeRequest, RebaseRequest, RepoSummary, ReportCheckRequest,
+        SearchResponse, SetBookmarkRequest, SetGitHubMirrorRequest, SnapshotRequest,
+        SnapshotResponse, SquashRequest, StorageStatsResponse, TreeListResponse, WhoAmIResponse,
+        WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
     http::etag_for_version,
+    names::RepositoryName,
     wire,
 };
 
@@ -62,31 +63,32 @@ pub struct ConnectorTarget {
 
 impl ConnectorTarget {
     pub fn parse(endpoint: &str) -> Result<Self> {
-        if let Some((scheme, rest)) = endpoint.split_once("://") {
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                if rest.is_empty() {
-                    bail!("invalid endpoint: missing host:port in {endpoint:?}");
-                }
-                let trimmed = endpoint.trim_end_matches('/');
-                return Ok(Self {
-                    base_url: trimmed.to_string(),
-                    display: rest.trim_end_matches('/').to_string(),
-                });
-            }
-
+        let endpoint = endpoint.trim();
+        let (scheme, rest) = endpoint.split_once("://").unwrap_or(("http", endpoint));
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             bail!(
-                "unsupported tandem transport scheme {scheme:?}; tandem speaks HTTP, so use \
-                 host:port or an http:// URL"
+                "unsupported tandem transport scheme {scheme:?} in {endpoint:?}; tandem speaks \
+                 HTTP, so use host:port or an http(s):// URL"
             );
         }
-
-        if endpoint.is_empty() {
-            bail!("invalid endpoint: missing host:port");
+        let rest = rest.trim_end_matches('/');
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.is_empty() {
+            bail!("invalid endpoint: missing host:port in {endpoint:?}");
         }
-
+        // Both raw API paths and URL segments are appended to this base.
+        // A query or fragment would silently consume those paths.
+        let base_url = format!("{scheme}://{rest}");
+        if rest.contains(['?', '#', '\\'])
+            || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+            || authority.ends_with(':')
+            || reqwest::Url::parse(&base_url).is_err()
+        {
+            bail!("invalid tandem endpoint {endpoint:?}");
+        }
         Ok(Self {
-            base_url: format!("http://{}", endpoint.trim_end_matches('/')),
-            display: endpoint.to_string(),
+            base_url,
+            display: rest.to_string(),
         })
     }
 
@@ -368,6 +370,9 @@ impl TandemClient {
                 .path_segments_mut()
                 .map_err(|_| anyhow!("tandem base URL cannot take path segments"))?;
             for segment in segments {
+                if matches!(*segment, "" | "." | "..") {
+                    bail!("invalid forge URL path segment {segment:?}");
+                }
                 path.push(segment);
             }
         }
@@ -1197,8 +1202,7 @@ impl TandemClient {
 
     pub fn forge_report_check(&self, req: &ReportCheckRequest) -> Result<CheckRun> {
         let url = self.forge_url(&["api", "checks"], &[])?;
-        let response =
-            Self::check(self.send(self.http.post(url).json(req))?, "report check")?;
+        let response = Self::check(self.send(self.http.post(url).json(req))?, "report check")?;
         response.json().context("decode check response")
     }
 
@@ -1232,9 +1236,7 @@ impl TandemClient {
             self.send(self.http.get(self.url("/api/storage")))?,
             "storage stats",
         )?;
-        response
-            .json()
-            .context("decode storage stats response")
+        response.json().context("decode storage stats response")
     }
 
     pub fn forge_compact(&self, gc: bool) -> Result<CompactResponse> {
@@ -1395,6 +1397,7 @@ pub fn forge_create_repo(
     description: Option<&str>,
     as_identity: Option<&str>,
 ) -> Result<RepoSummary> {
+    let name = RepositoryName::parse(name)?;
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(Some(REQUEST_TIMEOUT))?;
     let body = CreateRepoRequest {
@@ -1422,6 +1425,7 @@ pub fn forge_delete_repo_with_purge(
     purge: bool,
     as_identity: Option<&str>,
 ) -> Result<()> {
+    let name = RepositoryName::parse(name)?;
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(Some(REQUEST_TIMEOUT))?;
     let mut url = format!("{}/api/repos/{name}", target.base_url());
@@ -1440,10 +1444,14 @@ pub fn forge_import_git_bundle(
     branch: Option<&str>,
     as_identity: Option<&str>,
 ) -> Result<ImportLocalGitResponse> {
+    let name = RepositoryName::parse(name)?;
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(Some(BUNDLE_TIMEOUT))?;
-    let mut url = reqwest::Url::parse(&format!("{}/api/repos/{name}/import-bundle", target.base_url()))
-        .with_context(|| format!("build import-bundle URL for {server_addr}"))?;
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/api/repos/{name}/import-bundle",
+        target.base_url()
+    ))
+    .with_context(|| format!("build import-bundle URL for {server_addr}"))?;
     if let Some(branch) = branch {
         url.query_pairs_mut().append_pair("branch", branch);
     }
@@ -1461,6 +1469,7 @@ pub fn forge_import_local_git(
     branch: Option<&str>,
     as_identity: Option<&str>,
 ) -> Result<ImportLocalGitResponse> {
+    let name = RepositoryName::parse(name)?;
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(Some(REQUEST_TIMEOUT))?;
     let body = ImportLocalGitRequest {
@@ -1491,9 +1500,7 @@ pub fn forge_github_app_status(
         as_identity,
     );
     let response = forge_check(request, server_addr, "github app status")?;
-    response
-        .json()
-        .context("decode github app status response")
+    response.json().context("decode github app status response")
 }
 
 pub fn forge_github_app_disconnect(server_addr: &str, as_identity: Option<&str>) -> Result<()> {
@@ -1515,6 +1522,7 @@ pub fn forge_import_github(
     req: &ImportGitHubRequest,
     as_identity: Option<&str>,
 ) -> Result<ImportGitHubResponse> {
+    let name = RepositoryName::parse(name)?;
     let target = ConnectorTarget::parse(server_addr)?;
     let http = build_http_client(Some(BUNDLE_TIMEOUT))?;
     let request = forge_request(
@@ -2355,6 +2363,23 @@ mod tests {
     }
 
     #[test]
+    fn connector_target_rejects_malformed_endpoints_offline() {
+        for endpoint in [
+            "https:///repo",
+            "host:invalid",
+            "host?query",
+            "host#fragment",
+            "bad host",
+            "host\\repo",
+        ] {
+            let err = ConnectorTarget::parse(endpoint).expect_err(endpoint);
+            assert!(err.to_string().contains(&format!("{endpoint:?}")), "{err}");
+        }
+        let target = ConnectorTarget::parse("[::1]:8080/").unwrap();
+        assert_eq!(target.base_url(), "http://[::1]:8080");
+    }
+
+    #[test]
     fn connector_target_rejects_unknown_transport_scheme() {
         let err = ConnectorTarget::parse("wss://example.com:443").expect_err("must reject wss");
         assert!(
@@ -2630,6 +2655,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_repository_names_fail_before_building_control_requests() {
+        let server = "127.0.0.1:1";
+        let name = "demo?purge=true";
+        for error in [
+            forge_delete_repo(server, name, None).unwrap_err(),
+            forge_import_git_bundle(server, name, vec![], None, None).unwrap_err(),
+            forge_import_local_git(server, name, ".", None, None).unwrap_err(),
+            forge_create_repo(server, name, None, None).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("repository name"), "{error}");
+        }
+    }
+
+    #[test]
     fn forge_delete_repo_reports_status_and_body_on_failure() {
         let server = ForgeServer::start(HashMap::from([(
             ("DELETE".to_string(), "/api/repos/project".to_string()),
@@ -2782,6 +2821,16 @@ mod tests {
     }
 
     #[test]
+    fn forge_urls_reject_segments_that_would_change_the_request_path() {
+        let client = forge_base_client("https://forge.example/repos/project");
+        for segment in [".", "..", ""] {
+            assert!(client
+                .forge_url(&["api", "bookmarks", segment, "main"], &[])
+                .is_err());
+        }
+    }
+
+    #[test]
     fn forge_url_preserves_a_repository_path_prefix() {
         let client = TandemClient {
             http: build_http_client(Some(REQUEST_TIMEOUT)).unwrap(),
@@ -2927,9 +2976,7 @@ mod tests {
             updated_at: 42,
             duration_ms: Some(120),
         };
-        let list = ListChecksResponse {
-            checks: vec![run],
-        };
+        let list = ListChecksResponse { checks: vec![run] };
         let server = ForgeServer::start(HashMap::from([
             (
                 ("GET".to_string(), "/api/info".to_string()),
@@ -3084,10 +3131,7 @@ mod tests {
             nvme_cache_evictions: 2,
         };
         let server = ForgeServer::start(HashMap::from([(
-            (
-                "GET".to_string(),
-                "/repos/monorepo/api/storage".to_string(),
-            ),
+            ("GET".to_string(), "/repos/monorepo/api/storage".to_string()),
             (200, serde_json::to_vec(&stats).unwrap()),
         )]));
         let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
@@ -3104,20 +3148,12 @@ mod tests {
     #[test]
     fn forge_storage_stats_reports_403_status_and_message() {
         let server = ForgeServer::start(HashMap::from([(
-            (
-                "GET".to_string(),
-                "/repos/monorepo/api/storage".to_string(),
-            ),
-            (
-                403,
-                br#"{"error":"storage stats are forbidden"}"#.to_vec(),
-            ),
+            ("GET".to_string(), "/repos/monorepo/api/storage".to_string()),
+            (403, br#"{"error":"storage stats are forbidden"}"#.to_vec()),
         )]));
         let client = forge_base_client(&format!("http://{}/repos/monorepo", server.addr));
 
-        let error = client
-            .forge_storage_stats()
-            .expect_err("403 storage stats");
+        let error = client.forge_storage_stats().expect_err("403 storage stats");
         let message = format!("{error:#}");
         assert!(message.contains("403"), "{message}");
         assert!(message.contains("storage stats are forbidden"), "{message}");
@@ -3236,7 +3272,10 @@ mod tests {
         let requests = server.take_requests();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].path, "/api/repos/demo/import-bundle?branch=main");
+        assert_eq!(
+            requests[0].path,
+            "/api/repos/demo/import-bundle?branch=main"
+        );
         assert_eq!(requests[1].method, "GET");
         assert_eq!(
             requests[1].path,

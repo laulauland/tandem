@@ -254,11 +254,7 @@ fn up_roundtrip_down() {
     common::assert_ok(&up_out, "tandem up");
 
     // Init workspace
-    let init = common::run_tandem_in(
-        &workspace_dir,
-        &["init", "--server", &addr, "."],
-        &home,
-    );
+    let init = common::run_tandem_in(&workspace_dir, &["init", "--server", &addr, "."], &home);
     common::assert_ok(&init, "tandem init");
 
     // Write a file

@@ -129,25 +129,23 @@ pub fn find_doc_page(route: &str) -> Option<&'static DocPage> {
     DOC_PAGES.iter().find(|page| page.route == key)
 }
 
-pub fn render_homepage(public_url: &str) -> String {
-    let normalized_url = public_url.trim_end_matches('/');
-    let effective_url = if normalized_url.is_empty() {
-        DEFAULT_DISPLAY_URL
+fn display_url(public_url: &str) -> &str {
+    let url = public_url.trim_end_matches('/');
+    if url.starts_with("https://") || url.starts_with("http://") {
+        url
     } else {
-        normalized_url
-    };
+        DEFAULT_DISPLAY_URL
+    }
+}
+
+pub fn render_homepage(public_url: &str) -> String {
+    let effective_url = display_url(public_url);
     include_str!("../assets/homepage.html")
         .replace("@@TANDEM_PUBLIC_URL@@", &escape_html(effective_url))
 }
 
 pub fn render_doc_page(page: &DocPage, public_url: &str) -> String {
-    let normalized_url = public_url.trim_end_matches('/');
-    let effective_url = if normalized_url.is_empty() {
-        DEFAULT_DISPLAY_URL
-    } else {
-        normalized_url
-    };
-
+    let effective_url = display_url(public_url);
     let rendered = render_markdown(page.markdown, page.repo_path, effective_url);
     let title = rendered
         .title
@@ -743,16 +741,20 @@ fn render_markdown(markdown: &str, repo_path: &str, public_url: &str) -> Rendere
 }
 
 fn parse_fenced_block(lines: &[&str], start: usize) -> (String, Option<String>, String, usize) {
-    let header = lines[start].trim().strip_prefix("```").unwrap_or("").trim();
-    let (lang, tab_label) = parse_fence_info(header);
+    let opening = lines[start].trim();
+    let info = opening.trim_start_matches('`');
+    let fence = &opening[..opening.len() - info.len()];
+    let (lang, tab_label) = parse_fence_info(info.trim());
     let mut i = start + 1;
     let mut code_lines = Vec::new();
-    while i < lines.len() && !lines[i].trim_start().starts_with("```") {
-        code_lines.push(lines[i]);
+    while i < lines.len() {
+        let line = lines[i];
         i += 1;
-    }
-    if i < lines.len() {
-        i += 1; // consume closing fence
+        let trimmed = line.trim();
+        if trimmed.starts_with(fence) && trimmed.trim_start_matches('`').is_empty() {
+            break;
+        }
+        code_lines.push(line);
     }
     (lang, tab_label, code_lines.join("\n"), i)
 }
@@ -1093,38 +1095,32 @@ fn rewrite_doc_link(repo_path: &str, raw_href: &str) -> String {
         || trimmed.starts_with("https://")
         || trimmed.starts_with("mailto:")
         || trimmed.starts_with('#')
-        || trimmed.starts_with('/')
+        || trimmed.starts_with('?')
+        || trimmed.starts_with("//")
     {
         return trimmed.to_string();
     }
 
-    let (path_part, fragment) = match trimmed.split_once('#') {
-        Some((p, f)) => (p, Some(f)),
-        None => (trimmed, None),
+    let (path, suffix) = trimmed.split_at(trimmed.find(['?', '#']).unwrap_or(trimmed.len()));
+    let base_dir = if path.starts_with('/') {
+        ""
+    } else {
+        Path::new(repo_path)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or("")
     };
-
-    let base_dir = Path::new(repo_path)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let normalized = normalize_repo_rel_path(&base_dir, path_part);
-
-    let mapped = match normalized.as_str() {
-        "README.md" => "/".to_string(),
-        "ARCHITECTURE.md" => "/architecture".to_string(),
-        "docs/README.md" => "/docs".to_string(),
-        "docs/self-hosting.md" => "/docs/self-hosting".to_string(),
-        "docs/ci.md" => "/docs/ci".to_string(),
-        "docs/operations.md" => "/docs/operations".to_string(),
-        "docs/images/README.md" => "/docs/agent-images".to_string(),
-        "packages/sdk-ts/README.md" => "/docs/sdk".to_string(),
-        other => format!("{GITHUB_BLOB_BASE}{other}"),
-    };
-
-    match fragment {
-        Some(frag) if !frag.is_empty() => format!("{mapped}#{frag}"),
-        _ => mapped,
+    let normalized = normalize_repo_rel_path(base_dir, path);
+    if normalized == "README.md" {
+        return format!("/{suffix}");
     }
+    if let Some(page) = DOC_PAGES.iter().find(|page| page.repo_path == normalized) {
+        return format!("{}{suffix}", page.route);
+    }
+    if path.starts_with('/') {
+        return trimmed.to_string();
+    }
+    format!("{GITHUB_BLOB_BASE}{normalized}{suffix}")
 }
 
 fn normalize_repo_rel_path(base_dir: &str, rel: &str) -> String {
@@ -1198,6 +1194,14 @@ mod tests {
     #[test]
     fn rewrites_internal_doc_links_to_on_site_routes() {
         assert_eq!(
+            rewrite_doc_link("docs/README.md", "ci.md?plain=1#runner"),
+            "/docs/ci?plain=1#runner"
+        );
+        assert_eq!(
+            rewrite_doc_link("docs/README.md", "/docs/images/README.md#build"),
+            "/docs/agent-images#build"
+        );
+        assert_eq!(
             rewrite_doc_link(
                 "docs/self-hosting.md",
                 "../ARCHITECTURE.md#deployment-shape"
@@ -1228,6 +1232,41 @@ mod tests {
             "/docs/sdk"
         );
         assert_eq!(rewrite_doc_link("docs/README.md", "../README.md"), "/");
+    }
+
+    #[test]
+    fn tabbed_examples_preserve_nested_fences_and_escape_labels_and_copy_text() {
+        let markdown = r#"````md tab="<one>"
+```sh
+    echo "<ok>"
+```
+````
+
+```sh tab="two"
+echo '&'
+```
+
+```sh
+echo separate
+```"#;
+        let html = render_markdown(markdown, "docs/ci.md", DEFAULT_DISPLAY_URL).html;
+        assert_eq!(html.matches("role=\"tablist\"").count(), 1);
+        assert_eq!(html.matches("role=\"tabpanel\"").count(), 2);
+        assert!(html.contains(">&lt;one&gt;</button>"));
+        assert!(html.contains("data-copy=\"```sh&#10;    echo &quot;&lt;ok&gt;&quot;&#10;```\""));
+        assert!(html.contains("data-panel-copy=\"echo &#39;&amp;&#39;\" hidden"));
+        assert!(html.contains("<pre><code>echo separate</code></pre>"));
+    }
+
+    #[test]
+    fn public_url_substitution_keeps_links_http_and_escapes_markup() {
+        let page = DocPage {
+            markdown: "[site](https://forge.tailnet.ts.net) <script> [bad](javascript:alert(1))",
+            ..DOC_PAGES[0]
+        };
+        let html = render_doc_page(&page, "javascript:alert(2)");
+        assert!(!html.contains("href=\"javascript:"));
+        assert!(html.contains("&lt;script&gt;"));
     }
 
     #[test]
@@ -1274,8 +1313,17 @@ mod tests {
         assert!(html.contains("td github setup --server https://forge.custom.ts.net"));
         assert!(html.contains("class=\"toc-branches\""));
         assert!(html.contains("class=\"code-block code-tabs\""));
-        for provider in ["AWS S3", "Cloudflare R2", "Tigris", "Backblaze B2", "S3-compat"] {
-            assert!(html.contains(provider), "missing S3 provider tab {provider}");
+        for provider in [
+            "AWS S3",
+            "Cloudflare R2",
+            "Tigris",
+            "Backblaze B2",
+            "S3-compat",
+        ] {
+            assert!(
+                html.contains(provider),
+                "missing S3 provider tab {provider}"
+            );
         }
     }
 

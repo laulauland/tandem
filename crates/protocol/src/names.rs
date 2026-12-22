@@ -6,10 +6,18 @@ const NAME_LENGTH_MIN: usize = 1;
 const NAME_LENGTH_MAX: usize = 64;
 
 /// A single-segment repository name.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct RepositoryName(String);
+
+impl TryFrom<String> for RepositoryName {
+    type Error = InvalidRepositoryName;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        validate_name(&name)?;
+        Ok(Self(name))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidRepositoryName(pub String);
@@ -58,15 +66,9 @@ fn validate_name(name: &str) -> Result<(), InvalidRepositoryName> {
     }
     let bytes = name.as_bytes();
     if !bytes.iter().all(|&byte| {
-        byte.is_ascii_lowercase()
-            || byte.is_ascii_digit()
-            || matches!(byte, b'.' | b'_' | b'-')
-    }) || !bytes
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        || !bytes
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    }) || !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
     {
         return Err(InvalidRepositoryName(format!(
             "invalid repository name {name:?}"
@@ -110,6 +112,17 @@ mod tests {
             assert_eq!(parsed.to_string(), name);
             assert_eq!(parsed.as_ref(), name);
         }
+    }
+
+    #[test]
+    fn deserialization_enforces_the_repository_name_grammar() {
+        assert!(serde_json::from_str::<RepositoryName>(r#""a/b""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<RepositoryName>(r#""a.b""#)
+                .unwrap()
+                .as_str(),
+            "a.b"
+        );
     }
 
     #[test]

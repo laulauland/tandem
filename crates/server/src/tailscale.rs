@@ -62,20 +62,18 @@ impl TailscaleSocketResolver {
     }
 
     async fn whois_inner(&self, peer: SocketAddr) -> Result<TailscalePeer> {
-        let mut stream = tokio::time::timeout(WHOIS_TIMEOUT, UnixStream::connect(&self.socket_path))
-            .await
-            .with_context(|| {
-                format!(
-                    "timed out connecting to tailscaled at {}",
-                    self.socket_path.display()
-                )
-            })?
-            .with_context(|| {
-                format!(
-                    "connect to tailscaled at {}",
-                    self.socket_path.display()
-                )
-            })?;
+        let mut stream =
+            tokio::time::timeout(WHOIS_TIMEOUT, UnixStream::connect(&self.socket_path))
+                .await
+                .with_context(|| {
+                    format!(
+                        "timed out connecting to tailscaled at {}",
+                        self.socket_path.display()
+                    )
+                })?
+                .with_context(|| {
+                    format!("connect to tailscaled at {}", self.socket_path.display())
+                })?;
 
         let addr = whois_addr_query_value(peer);
         let request = format!(
@@ -95,7 +93,7 @@ impl TailscaleSocketResolver {
         let body = parse_http_body(&response)?;
         let raw: RawWhoIs =
             serde_json::from_slice(&body).context("decode tailscaled whois response")?;
-        Ok(parse_whois(raw, &self.cap_key))
+        parse_whois(raw, &self.cap_key)
     }
 }
 
@@ -243,7 +241,7 @@ struct RawUserProfile {
     login_name: Option<String>,
 }
 
-fn parse_whois(raw: RawWhoIs, cap_key: &str) -> TailscalePeer {
+fn parse_whois(raw: RawWhoIs, cap_key: &str) -> Result<TailscalePeer> {
     let RawWhoIs {
         node,
         user_profile,
@@ -279,19 +277,22 @@ fn parse_whois(raw: RawWhoIs, cap_key: &str) -> TailscalePeer {
         for entry in entries {
             match serde_json::from_value::<ForgeGrant>(entry.clone()) {
                 Ok(grant) => grants.push(grant),
-                Err(error) => {
-                    tracing::warn!(%error, "ignoring malformed Tailscale forge capability grant");
+                Err(_) => {
+                    tracing::warn!("ignoring malformed Tailscale forge capability grant");
                 }
             }
         }
+        if grants.is_empty() {
+            bail!("Tailscale forge capability contains no valid grants");
+        }
     }
 
-    TailscalePeer {
+    Ok(TailscalePeer {
         login_name,
         node_name,
         tags,
         grants,
-    }
+    })
 }
 
 fn whois_addr_query_value(peer: SocketAddr) -> String {
@@ -304,12 +305,15 @@ fn whois_addr_query_value(peer: SocketAddr) -> String {
 }
 
 fn parse_http_body(bytes: &[u8]) -> Result<Vec<u8>> {
-    let (header_end, separator_len) = find_header_end(bytes)
-        .ok_or_else(|| anyhow::anyhow!("tailscaled whois response has no HTTP header terminator"))?;
+    let (header_end, separator_len) = find_header_end(bytes).ok_or_else(|| {
+        anyhow::anyhow!("tailscaled whois response has no HTTP header terminator")
+    })?;
     let header_text = std::str::from_utf8(&bytes[..header_end])
         .context("tailscaled whois response headers are not UTF-8")?;
     let mut lines = header_text.lines();
-    let status_line = lines.next().context("tailscaled whois response has no status line")?;
+    let status_line = lines
+        .next()
+        .context("tailscaled whois response has no status line")?;
     let mut status_parts = status_line.split_whitespace();
     let version = status_parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/") {
@@ -363,20 +367,16 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
             .windows(2)
             .position(|window| window == b"\r\n")
             .ok_or_else(|| anyhow::anyhow!("truncated chunk size line"))?;
-        let size_line = std::str::from_utf8(&data[..line_end])
-            .context("chunk size line is not UTF-8")?;
-        let size_hex = size_line
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim();
+        let size_line =
+            std::str::from_utf8(&data[..line_end]).context("chunk size line is not UTF-8")?;
+        let size_hex = size_line.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_hex, 16)
             .with_context(|| format!("invalid chunk size {size_hex:?}"))?;
         data = &data[line_end + 2..];
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        if size > data.len().saturating_sub(2) {
             bail!("truncated chunk body");
         }
         output.extend_from_slice(&data[..size]);
@@ -407,9 +407,7 @@ mod tests {
         }
     }
 
-    fn mock_tailscale(
-        respond: impl Fn(&str) -> String + Send + Sync + 'static,
-    ) -> MockTailscale {
+    fn mock_tailscale(respond: impl Fn(&str) -> String + Send + Sync + 'static) -> MockTailscale {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("tailscaled.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -528,8 +526,7 @@ mod tests {
             Some("$node"),
             "the raw grant keeps its $node marker; resolution expands it"
         );
-        let (authority, matched) =
-            resolve_peer_authority(&workspace, Some("monorepo")).unwrap();
+        let (authority, matched) = resolve_peer_authority(&workspace, Some("monorepo")).unwrap();
         assert_eq!(authority, Authority::Workspace("agent-7".to_string()));
         assert_eq!(matched.len(), 1);
         assert_eq!(resolve_peer_authority(&workspace, Some("other")), None);
@@ -598,6 +595,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unusable_explicit_capability_does_not_enable_login_defaults() {
+        for entries in [
+            serde_json::json!([]),
+            serde_json::json!([{"role": "invalid"}]),
+        ] {
+            let body = serde_json::json!({
+                "UserProfile": {"LoginName": "user@example.com"},
+                "CapMap": {DEFAULT_CAP_KEY: entries},
+            })
+            .to_string();
+            let mock = mock_tailscale(move |_| http_response(&body));
+            let result = mock.resolver.whois("100.64.0.10:0".parse().unwrap()).await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_chunk_is_rejected_without_overflow() {
+        let chunk = format!("{:x}\r\n", usize::MAX);
+        assert!(decode_chunked(chunk.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
     async fn zero_config_defaults_are_tag_and_login_based_and_fail_closed() {
         let mock = mock_tailscale(move |request| {
             let body = if request.contains("addr=100.64.1.1 ") {
@@ -617,7 +637,11 @@ mod tests {
         });
 
         let ci = resolve_peer_authority(
-            &mock.resolver.whois("100.64.1.1:0".parse().unwrap()).await.unwrap(),
+            &mock
+                .resolver
+                .whois("100.64.1.1:0".parse().unwrap())
+                .await
+                .unwrap(),
             Some("project"),
         )
         .unwrap();
@@ -632,7 +656,11 @@ mod tests {
             }]
         );
 
-        let agent_peer = mock.resolver.whois("100.64.1.2:0".parse().unwrap()).await.unwrap();
+        let agent_peer = mock
+            .resolver
+            .whois("100.64.1.2:0".parse().unwrap())
+            .await
+            .unwrap();
         let agent = resolve_peer_authority(&agent_peer, Some("project")).unwrap();
         assert_eq!(agent.0, Authority::Workspace("agent-box".to_string()));
         assert_eq!(
@@ -645,11 +673,19 @@ mod tests {
             }]
         );
 
-        let sandbox_peer = mock.resolver.whois("100.64.1.3:0".parse().unwrap()).await.unwrap();
+        let sandbox_peer = mock
+            .resolver
+            .whois("100.64.1.3:0".parse().unwrap())
+            .await
+            .unwrap();
         let sandbox = resolve_peer_authority(&sandbox_peer, Some("project")).unwrap();
         assert_eq!(sandbox.0, Authority::Workspace("sandbox-box".to_string()));
 
-        let human_peer = mock.resolver.whois("100.64.1.4:0".parse().unwrap()).await.unwrap();
+        let human_peer = mock
+            .resolver
+            .whois("100.64.1.4:0".parse().unwrap())
+            .await
+            .unwrap();
         let human = resolve_peer_authority(&human_peer, Some("project")).unwrap();
         assert_eq!(human.0, Authority::Admin);
         assert_eq!(
@@ -662,11 +698,22 @@ mod tests {
             }]
         );
 
-        let unknown_peer = mock.resolver.whois("100.64.1.5:0".parse().unwrap()).await.unwrap();
+        let unknown_peer = mock
+            .resolver
+            .whois("100.64.1.5:0".parse().unwrap())
+            .await
+            .unwrap();
         assert_eq!(resolve_peer_authority(&unknown_peer, Some("project")), None);
 
-        let anonymous_peer = mock.resolver.whois("100.64.1.6:0".parse().unwrap()).await.unwrap();
-        assert_eq!(resolve_peer_authority(&anonymous_peer, Some("project")), None);
+        let anonymous_peer = mock
+            .resolver
+            .whois("100.64.1.6:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_peer_authority(&anonymous_peer, Some("project")),
+            None
+        );
     }
 
     #[test]
@@ -746,8 +793,7 @@ mod tests {
             ],
         };
 
-        let (authority, matched) =
-            resolve_peer_authority(&peer, Some("can-report")).unwrap();
+        let (authority, matched) = resolve_peer_authority(&peer, Some("can-report")).unwrap();
         assert_eq!(authority, Authority::ReadOnly);
         assert_eq!(matched.len(), 1);
         assert!(matched[0].status_write);
@@ -761,8 +807,7 @@ mod tests {
         assert!(context.can_write_checks());
         assert!(context.to_whoami().can_write_checks);
 
-        let (authority, matched) =
-            resolve_peer_authority(&peer, Some("no-report")).unwrap();
+        let (authority, matched) = resolve_peer_authority(&peer, Some("no-report")).unwrap();
         assert_eq!(authority, Authority::ReadOnly);
         assert_eq!(matched.len(), 1);
         assert!(!matched[0].status_write);
@@ -808,7 +853,7 @@ mod tests {
             }"#,
         )
         .expect("decode null CapMap");
-        let peer = parse_whois(raw, DEFAULT_CAP_KEY);
+        let peer = parse_whois(raw, DEFAULT_CAP_KEY).unwrap();
         assert_eq!(peer.node_name, "gondor");
         assert_eq!(peer.login_name.as_deref(), Some("human@example.com"));
         assert!(peer.grants.is_empty());

@@ -38,10 +38,6 @@ say() {
     printf '%s\n' "$*"
 }
 
-warn() {
-    printf 'warning: %s\n' "$*" >&2
-}
-
 die() {
     printf 'error: %s\n' "$*" >&2
     exit 1
@@ -49,7 +45,7 @@ die() {
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [OPTIONS]
+Usage: install.sh [--user | --system | --prefix DIR] [--version TAG | --from-source]
 
 Install Tandem (`tandem` and `td`) on Linux or macOS.
 
@@ -65,30 +61,34 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --user)
-            MODE="user"
+        --user|--system)
+            [ -z "$MODE" ] || [ "$MODE" = "${1#--}" ] || die "--user and --system are mutually exclusive"
+            MODE="${1#--}"
             shift
             ;;
-        --system)
-            MODE="system"
+        --prefix|--prefix=*)
+            if [ "$1" = --prefix ]; then
+                shift
+                PREFIX="${1:-}"
+            else
+                PREFIX="${1#*=}"
+            fi
+            case "$PREFIX" in
+                ""|-*) die "--prefix requires a directory" ;;
+            esac
             shift
             ;;
-        --prefix)
-            [ $# -ge 2 ] || die "--prefix requires a directory"
-            PREFIX="$2"
-            shift 2
-            ;;
-        --prefix=*)
-            PREFIX="${1#*=}"
-            shift
-            ;;
-        --version)
-            [ $# -ge 2 ] || die "--version requires a release tag"
-            VERSION="$2"
-            shift 2
-            ;;
-        --version=*)
-            VERSION="${1#*=}"
+        --version|--version=*)
+            if [ "$1" = --version ]; then
+                shift
+                VERSION="${1:-}"
+            else
+                VERSION="${1#*=}"
+            fi
+            case "$VERSION" in
+                ""|-*|*[!a-zA-Z0-9._+-]*) die "--version requires a release tag (e.g. v0.4.0)" ;;
+                [0-9]*) VERSION="v${VERSION}" ;;
+            esac
             shift
             ;;
         --from-source)
@@ -104,6 +104,13 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ -n "$PREFIX" ] && [ -n "$MODE" ]; then
+    die "--prefix cannot be combined with --user or --system"
+fi
+if [ "$FROM_SOURCE" -eq 1 ] && [ -n "$VERSION" ]; then
+    die "--from-source builds latest main and cannot be combined with --version"
+fi
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
@@ -136,14 +143,15 @@ if [ -z "$PREFIX" ]; then
 fi
 
 if [ "$FROM_SOURCE" -eq 1 ] && [ "$IS_ROOT" -eq 1 ]; then
-    warn "running --from-source as root is not recommended; prefer running as an ordinary user with --system"
+    die "cannot run --from-source as root; run as an ordinary user with --system"
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tandem-install.XXXXXX")"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
 
 elevate_prefix() {
     # Decide whether installing into $PREFIX requires privilege elevation.
@@ -164,36 +172,35 @@ install_binaries() {
     src_tandem="$1"
     src_td="${2:-}"
 
+    set --
     if elevate_prefix; then
+        [ "$MODE" != user ] || die "${PREFIX} is not writable; pass --prefix DIR"
         if command -v sudo >/dev/null 2>&1; then
-            say "Installing into ${PREFIX} (sudo required only for copying binaries)..."
-            sudo install -d -m 0755 "$PREFIX"
-            sudo install -m 0755 "$src_tandem" "${PREFIX}/tandem"
-            if [ -n "$src_td" ] && [ -f "$src_td" ]; then
-                sudo install -m 0755 "$src_td" "${PREFIX}/td"
-            else
-                sudo ln -sf "${PREFIX}/tandem" "${PREFIX}/td"
-            fi
+            set -- sudo
         elif command -v doas >/dev/null 2>&1; then
-            say "Installing into ${PREFIX} (doas required only for copying binaries)..."
-            doas install -d -m 0755 "$PREFIX"
-            doas install -m 0755 "$src_tandem" "${PREFIX}/tandem"
-            if [ -n "$src_td" ] && [ -f "$src_td" ]; then
-                doas install -m 0755 "$src_td" "${PREFIX}/td"
-            else
-                doas ln -sf "${PREFIX}/tandem" "${PREFIX}/td"
-            fi
+            set -- doas
         else
             die "${PREFIX} is not writable and neither sudo nor doas is available; re-run with --user or --prefix DIR"
         fi
-    else
-        install -d -m 0755 "$PREFIX"
-        install -m 0755 "$src_tandem" "${PREFIX}/tandem"
-        if [ -n "$src_td" ] && [ -f "$src_td" ]; then
-            install -m 0755 "$src_td" "${PREFIX}/td"
-        else
-            ln -sf "${PREFIX}/tandem" "${PREFIX}/td"
+        say "Installing into ${PREFIX} ($1 required only for copying binaries)..."
+    fi
+
+    [ -d "$PREFIX" ] || "$@" install -d -m 0755 "$PREFIX"
+    for dest in "${PREFIX}/tandem" "${PREFIX}/td"; do
+        [ ! -d "$dest" ] || die "cannot replace directory $dest with an executable"
+    done
+    # Avoid following an old link when switching between a bottle and a build.
+    if [ -L "${PREFIX}/tandem" ]; then
+        "$@" rm -f "${PREFIX}/tandem"
+    fi
+    "$@" install -m 0755 "$src_tandem" "${PREFIX}/tandem"
+    if [ -n "$src_td" ] && [ -f "$src_td" ] && [ ! -L "$src_td" ]; then
+        if [ -L "${PREFIX}/td" ]; then
+            "$@" rm -f "${PREFIX}/td"
         fi
+        "$@" install -m 0755 "$src_td" "${PREFIX}/td"
+    else
+        "$@" ln -sf tandem "${PREFIX}/td"
     fi
 }
 
@@ -252,7 +259,11 @@ install_from_release() {
     bin_path="${TMP_DIR}/tandem/${ver}/bin/tandem"
     [ -f "$bin_path" ] || die "unexpected archive layout; missing tandem/${ver}/bin/tandem"
 
-    install_binaries "$bin_path" ""
+    if [ ! -x "$bin_path" ] || ! "$bin_path" --version >/dev/null 2>&1; then
+        die "downloaded binary cannot run on this host ($(uname -s)/$(uname -m)); build from source instead: curl -fsSL https://tandem.land/install.sh | sh -s -- --from-source"
+    fi
+
+    install_binaries "$bin_path" "${TMP_DIR}/tandem/${ver}/bin/td"
     INSTALLED_DESC="Tandem ${tag}"
 }
 
@@ -265,7 +276,7 @@ install_from_source() {
     git clone --depth 1 "$GITHUB_GIT" "$src_dir"
     (
         cd "$src_dir"
-        cargo build --locked --release -p jj-tandem --bins
+        cargo build --locked --release -p jj-tandem --bins --target-dir target
     )
 
     install_binaries "${src_dir}/target/release/tandem" "${src_dir}/target/release/td"

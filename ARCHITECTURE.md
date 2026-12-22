@@ -62,8 +62,10 @@ acknowledged; the bounded local NVMe cache only accelerates reads.
 
 On a cold start with an empty disk, the forge installs the latest checkpoint
 and replays only newer entries (or full history without a checkpoint).
-`td repo compact --gc` packs reachable data into fresh segments and checkpoints
-before sweeping unreferenced entries.
+[Automatic maintenance](docs/operations.md#storage-administration) runs hourly
+by default. Like a manual `td repo compact --gc`, it packs reachable data into
+fresh segments and makes the checkpoint manifest durable before sweeping
+unreferenced entries.
 
 ## Security model
 
@@ -86,6 +88,6 @@ local development only and accepts optional `X-Tandem-As` (`admin`, `readonly`,
 
 - Single active host per bucket prefix; no automatic failover or active-active mode.
 - External TLS termination (e.g. `tailscale serve` or reverse proxy).
-- Reclaim bucket space only with `td repo compact --gc`; do not apply external
-  bucket expiration or lifecycle rules.
+- Only Tandem GC may reclaim bucket space. External bucket expiration and
+  lifecycle rules can remove live objects.
 - Conflicts are surfaced for resolution rather than silently auto-merged.

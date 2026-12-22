@@ -11,7 +11,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             bottle_tag: arm64_sequoia
           - os: ubuntu-latest
@@ -26,13 +26,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - run: python3 scripts/check_workspace.py --version "${GITHUB_REF_NAME#v}"
-      - run: cargo build --release -p jj-tandem --bin tandem --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p jj-tandem --bin tandem --target ${{ matrix.target }}
       - name: Package bottle
         run: |
           VERSION=${GITHUB_REF_NAME#v}
           mkdir -p "tandem/${VERSION}/bin"
-          cp "target/${{ matrix.target }}/release/tandem" "tandem/${VERSION}/bin/"
+          cp "target/${{ matrix.target }}/release/tandem" "tandem/${VERSION}/bin/tandem"
+          ln -s tandem "tandem/${VERSION}/bin/td"
+          "tandem/${VERSION}/bin/tandem" --help > /dev/null
+          "tandem/${VERSION}/bin/td" --help > /dev/null
           tar czf "tandem-${VERSION}.${{ matrix.bottle_tag }}.bottle.tar.gz" "tandem/${VERSION}/"
       - uses: actions/upload-artifact@v4
         with:
@@ -72,16 +78,17 @@ jobs:
       - name: Update homebrew formula
         env:
           GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+        shell: bash
         run: |
           VERSION=${GITHUB_REF_NAME#v}
-          SOURCE_SHA=$(curl -sL "https://github.com/laulauland/tandem/archive/refs/tags/v${VERSION}.tar.gz" | shasum -a 256 | cut -d' ' -f1)
+          SOURCE_SHA=$(curl -fsSL "https://github.com/laulauland/tandem/archive/refs/tags/v${VERSION}.tar.gz" | shasum -a 256 | cut -d' ' -f1)
           ARM64_SHA=$(shasum -a 256 "tandem-${VERSION}.arm64_sequoia.bottle.tar.gz" | cut -d' ' -f1)
           LINUX_SHA=$(shasum -a 256 "tandem-${VERSION}.x86_64_linux.bottle.tar.gz" | cut -d' ' -f1)
           LINUX_ARM64_SHA=$(shasum -a 256 "tandem-${VERSION}.arm64_linux.bottle.tar.gz" | cut -d' ' -f1)
 
           cat > /tmp/tandem.rb << RUBY
           class Tandem < Formula
-            desc "jj workspaces over the network — one server, many agents, real files"
+            desc "Headless, self-hosted version control for agent swarms"
             homepage "https://github.com/laulauland/tandem"
             url "https://github.com/laulauland/tandem/archive/refs/tags/v${VERSION}.tar.gz"
             sha256 "${SOURCE_SHA}"
@@ -97,17 +104,15 @@ jobs:
             depends_on "rust" => :build
 
             def install
-              system "cargo", "install", *std_cargo_args(path: "crates/cli")
+              system "cargo", "install", "--bins", *std_cargo_args(path: "crates/cli")
             end
 
             test do
               assert_match "tandem", shell_output("#{bin}/tandem --help")
+              assert_match "tandem", shell_output("#{bin}/td --help")
             end
           end
           RUBY
-
-          # Remove leading whitespace from heredoc
-          sed -i 's/^          //' /tmp/tandem.rb
 
           EXISTING_SHA=$(gh api repos/laulauland/homebrew-tap/contents/Formula/tandem.rb --jq '.sha')
           gh api repos/laulauland/homebrew-tap/contents/Formula/tandem.rb \

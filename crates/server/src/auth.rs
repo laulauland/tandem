@@ -47,9 +47,7 @@ impl Authority {
     pub fn to_publish_authority(&self) -> Option<PublishAuthority> {
         match self {
             Authority::Admin => Some(PublishAuthority::Admin),
-            Authority::Workspace(workspace) => {
-                Some(PublishAuthority::Workspace(workspace.clone()))
-            }
+            Authority::Workspace(workspace) => Some(PublishAuthority::Workspace(workspace.clone())),
             Authority::ReadOnly => None,
         }
     }
@@ -97,10 +95,7 @@ impl AuthConfig {
                 socket_path,
                 cap_key,
             } => AuthMode::Tailscale {
-                resolver: Arc::new(TailscaleSocketResolver::new(
-                    socket_path,
-                    cap_key.clone(),
-                )),
+                resolver: Arc::new(TailscaleSocketResolver::new(socket_path, cap_key.clone())),
                 cap_key,
             },
             AuthConfig::None => AuthMode::None,
@@ -260,18 +255,21 @@ pub async fn authenticate_request(
             };
 
             if addr.ip().is_loopback() {
-                let forwarded = headers
-                    .get("x-forwarded-for")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.split(',').next())
-                    .and_then(|value| value.trim().parse::<IpAddr>().ok());
-                if let Some(ip) = forwarded.filter(|ip| !ip.is_loopback()) {
-                    return resolve_tailscale_peer(
-                        resolver.as_ref(),
-                        SocketAddr::new(ip, 0),
-                        repo,
-                    )
-                    .await;
+                if let Some(forwarded) = headers.get("x-forwarded-for") {
+                    let ip = forwarded
+                        .to_str()
+                        .ok()
+                        .and_then(|value| value.split(',').next())
+                        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+                        .filter(|ip| !ip.to_canonical().is_loopback())
+                        .ok_or_else(|| {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                "invalid forwarded peer address".to_string(),
+                            )
+                        })?;
+                    return resolve_tailscale_peer(resolver.as_ref(), SocketAddr::new(ip, 0), repo)
+                        .await;
                 }
 
                 if let Some(login) = nonempty_header(headers, "tailscale-user-login") {
@@ -299,15 +297,12 @@ async fn resolve_tailscale_peer(
     addr: SocketAddr,
     repo: Option<&str>,
 ) -> Result<PeerContext, (StatusCode, String)> {
-    let peer = resolver
-        .whois(addr)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::UNAUTHORIZED,
-                format!("tailscale whois failed: {error}"),
-            )
-        })?;
+    let peer = resolver.whois(addr).await.map_err(|error| {
+        (
+            StatusCode::UNAUTHORIZED,
+            format!("tailscale whois failed: {error}"),
+        )
+    })?;
 
     let Some((authority, grants)) = tailscale::resolve_peer_authority(&peer, repo) else {
         return Err((
@@ -442,7 +437,10 @@ mod tests {
             ],
         };
         let who = ctx.to_whoami();
-        assert_eq!(who.repos, vec!["project".to_string(), "monorepo".to_string()]);
+        assert_eq!(
+            who.repos,
+            vec!["project".to_string(), "monorepo".to_string()]
+        );
         assert_eq!(who.role, ForgeRole::Workspace);
         assert_eq!(who.workspace.as_deref(), Some("ws"));
         assert!(!who.can_write_checks);
@@ -514,7 +512,9 @@ mod tests {
     async fn auth_none_honors_only_documented_identity_header_values() {
         let mode = AuthMode::None;
         let headers = HeaderMap::new();
-        let admin = authenticate_request(&mode, None, &headers, None).await.unwrap();
+        let admin = authenticate_request(&mode, None, &headers, None)
+            .await
+            .unwrap();
         assert_eq!(admin.identity, "local");
         assert_eq!(admin.authority, Authority::Admin);
         assert_eq!(admin.auth_mode, "none");
@@ -609,6 +609,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_forwarded_peer_does_not_fall_back_to_login_admin() {
+        let mode = tailscale_mode(Arc::new(RecordingResolver::new(Err("unused".into()))));
+        for value in ["invalid", "127.0.0.1", "::1"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-for", value.parse().unwrap());
+            headers.insert("tailscale-user-login", "user@example.com".parse().unwrap());
+            let err = authenticate_request(
+                &mode,
+                Some("127.0.0.1:5000".parse().unwrap()),
+                &headers,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
     async fn tailscale_loopback_uses_forwarded_for_and_never_x_tandem_as() {
         let resolver = Arc::new(RecordingResolver::new(Ok(persona(vec![ForgeGrant {
             role: ForgeRole::ReadOnly,
@@ -618,10 +637,7 @@ mod tests {
         }]))));
         let mode = tailscale_mode(resolver.clone());
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            "100.64.0.7, 10.0.0.1".parse().unwrap(),
-        );
+        headers.insert("x-forwarded-for", "100.64.0.7, 10.0.0.1".parse().unwrap());
         headers.insert("x-tandem-as", "admin".parse().unwrap());
         let ctx = authenticate_request(
             &mode,
@@ -664,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_failures_are_missing_address_whois_and_denied() {
         let mode = tailscale_mode(Arc::new(RecordingResolver::new(Err(
-            "daemon unavailable".into(),
+            "daemon unavailable".into()
         ))));
         let headers = HeaderMap::new();
         let (status, message) = authenticate_request(&mode, None, &headers, None)
@@ -712,10 +728,7 @@ mod tests {
         }]))));
         let mode = tailscale_mode(resolver.clone());
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            "100.64.0.7, 10.0.0.1".parse().unwrap(),
-        );
+        headers.insert("x-forwarded-for", "100.64.0.7, 10.0.0.1".parse().unwrap());
         headers.insert("tailscale-user-login", "human@example.com".parse().unwrap());
         let ctx = authenticate_request(
             &mode,

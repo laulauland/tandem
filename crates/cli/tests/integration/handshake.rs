@@ -81,12 +81,11 @@ fn repository_load_shares_one_compatibility_handshake() {
 fn concurrent_repository_loads_keep_independent_sessions_and_fresh_heads() {
     let fx = ServerFixture::builder().log_to_file().start();
     let workspace = fx.init_workspace("workspace", Some("workspace"));
-    let settings =
-        jj_lib::settings::UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .unwrap();
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .unwrap();
     let factories = jj_tandem_client::tandem_factories();
     let path = workspace.join(".jj/repo/store");
     let before = fx.rpc_request_count("getInfo");
@@ -141,12 +140,11 @@ fn factory_sessions_separate_repository_paths_and_addresses() {
     let first = fx.init_workspace("first", Some("first"));
     let second = fx.init_workspace("second", Some("second"));
     let other = ServerFixture::builder().log_to_file().start();
-    let settings =
-        jj_lib::settings::UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .unwrap();
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .unwrap();
     let factories = jj_tandem_client::tandem_factories();
     let first_path = first.join(".jj/repo/store");
     let second_path = second.join(".jj/repo/store");

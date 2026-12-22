@@ -173,13 +173,24 @@
             <button
               type="button"
               class="copy-btn"
-              data-copy="tandem serve --auth tailscale --listen 127.0.0.1:13013 --repo /var/cache/tandem --bucket s3://your-bucket/tandem&#10;tailscale serve --bg http://127.0.0.1:13013"
+              data-copy="tandem serve --auth tailscale --listen 127.0.0.1:13013 --repo /var/cache/tandem --bucket s3://your-bucket/tandem"
             >Copy</button>
           </div>
           <pre><code><span class="shell-comment"># Set AWS_* credentials for S3/R2 in your environment (see Self-hosting):</span>
 <span class="shell-prompt">$ </span>tandem serve --auth tailscale --listen 127.0.0.1:13013 \
-    --repo /var/cache/tandem --bucket s3://your-bucket/tandem
-<span class="shell-prompt">$ </span>tailscale serve --bg http://127.0.0.1:13013</code></pre>
+    --repo /var/cache/tandem --bucket s3://your-bucket/tandem</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span class="code-label">Expose over Tailscale HTTPS (in a second terminal)</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="tailscale serve --bg http://127.0.0.1:13013"
+            >Copy</button>
+          </div>
+          <pre><code><span class="shell-prompt">$ </span>tailscale serve --bg http://127.0.0.1:13013</code></pre>
         </div>
 
         <div class="code-block">

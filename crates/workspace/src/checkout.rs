@@ -19,8 +19,10 @@ use prost::Message as _;
 use crate::workspace_init::parse_sparse_paths;
 
 /// What an ephemeral checkout wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CheckoutSummary {
+    pub change_id: String,
     pub commit_id: String,
     pub files_written: usize,
     pub symlinks_written: usize,
@@ -85,6 +87,7 @@ pub(crate) fn checkout_ephemeral_with_client(
         .with_context(|| format!("cannot create checkout directory {}", dest_dir.display()))?;
 
     let mut summary = CheckoutSummary {
+        change_id: tree.change_id,
         commit_id: tree.commit_id.clone(),
         files_written: 0,
         symlinks_written: 0,
@@ -110,9 +113,7 @@ pub(crate) fn checkout_ephemeral_with_client(
                     id_hex,
                     &mut summary.objects_fetched,
                 )?;
-                fs::write(&full_path, &bytes)
-                    .with_context(|| format!("cannot write {}", full_path.display()))?;
-                set_executable(&full_path, entry.executable)?;
+                write_file(&full_path, &bytes, entry.executable)?;
                 summary.files_written += 1;
             }
             TreeEntryKind::Symlink => {
@@ -144,15 +145,12 @@ pub(crate) fn checkout_ephemeral_with_client(
                 }
                 match client.forge_read_file(&tree.commit_id, &entry.path) {
                     Ok((_commit_id, _file_id, executable, bytes)) => {
-                        fs::write(&full_path, &bytes)
-                            .with_context(|| format!("cannot write {}", full_path.display()))?;
-                        set_executable(&full_path, executable)?;
+                        write_file(&full_path, &bytes, executable)?;
                     }
                     Err(_) => {
                         let marker =
                             format!("<<<<<<< conflict\n{}\n>>>>>>> conflict\n", entry.path);
-                        fs::write(&full_path, marker)
-                            .with_context(|| format!("cannot write {}", full_path.display()))?;
+                        write_file(&full_path, marker.as_bytes(), false)?;
                     }
                 }
                 summary.files_written += 1;
@@ -254,21 +252,44 @@ fn entry_destination(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
     if repo_path.is_root() {
         bail!("invalid tree entry path `{entry_path}`: path must name a file");
     }
-    Ok(dest_dir.join(repo_path.as_internal_file_string()))
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, executable: bool) -> Result<()> {
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("cannot set executable mode on {}", path.display()))?;
+    let mut path = dest_dir.to_path_buf();
+    for component in repo_path.as_internal_file_string().split('/') {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => {
+                bail!(
+                    "cannot check out `{entry_path}` through symlink {}",
+                    path.display()
+                )
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+            }
+            _ => {}
+        }
+        path.push(component);
     }
-    Ok(())
+    Ok(path)
 }
 
-#[cfg(not(unix))]
-fn set_executable(_path: &Path, _executable: bool) -> Result<()> {
+// Replace the directory entry, so a previous checkout's symlink is never
+// followed and an executable bit cannot leak into a later regular file.
+fn write_file(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o666 };
+        builder.permissions(fs::Permissions::from_mode(mode));
+    }
+    let mut file = builder
+        .tempfile_in(path.parent().expect("validated file path"))
+        .with_context(|| format!("cannot create temporary file for {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    file.persist(path)
+        .with_context(|| format!("cannot replace {}", path.display()))?;
     Ok(())
 }
 
@@ -304,6 +325,16 @@ mod tests {
     };
     use jj_tandem_protocol::hex::to_hex;
     use jj_tandem_protocol::wire::{self, FetchObjectItem};
+
+    #[test]
+    #[cfg(unix)]
+    fn entry_paths_cannot_traverse_directory_symlinks() {
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dest.path().join("src")).unwrap();
+        assert!(entry_destination(dest.path(), "src/lib.rs").is_err());
+        assert!(entry_destination(dest.path(), "src/sub/lib.rs").is_err());
+    }
 
     #[test]
     fn entry_paths_cannot_escape_the_destination() {
@@ -491,7 +522,7 @@ mod tests {
 
         let tree = TreeListResponse {
             commit_id: commit_hex.clone(),
-            change_id: change_hex,
+            change_id: change_hex.clone(),
             tree_id: tree_hex.clone(),
             entries: vec![
                 TreeEntry {
@@ -584,6 +615,7 @@ mod tests {
         let first_dest = tmp.path().join("first");
         let first = checkout_ephemeral_with_client(&client, &first_dest, "main", &[], false)
             .expect("first checkout");
+        assert_eq!(first.change_id, change_hex);
         assert_eq!(first.commit_id, commit_hex);
         assert_eq!(first.files_written, 2);
         assert_eq!(first.symlinks_written, 1);
@@ -617,8 +649,18 @@ mod tests {
         );
 
         let second_dest = tmp.path().join("second");
+        #[cfg(unix)]
+        let outside = tmp.path().join("outside");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(second_dest.join("src")).unwrap();
+            fs::write(&outside, b"preserve me").unwrap();
+            std::os::unix::fs::symlink(&outside, second_dest.join("src/hello.txt")).unwrap();
+        }
         let second = checkout_ephemeral_with_client(&client, &second_dest, "main", &[], false)
             .expect("second checkout");
+        #[cfg(unix)]
+        assert_eq!(fs::read(outside).unwrap(), b"preserve me");
         assert_eq!(second.files_written, 2);
         assert_eq!(second.symlinks_written, 1);
         assert_eq!(second.objects_fetched, 0);

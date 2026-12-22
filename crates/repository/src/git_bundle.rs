@@ -233,9 +233,10 @@ impl Repository {
                     match entry.value() {
                         TreeValue::File { id, .. } => {
                             if seen_files.insert(id.as_bytes().to_vec()) {
-                                let data = self
-                                    .get_object_sync("file", id.as_bytes())
-                                    .with_context(|| format!("read file {} for export", id.hex()))?;
+                                let data =
+                                    self.get_object_sync("file", id.as_bytes()).with_context(
+                                        || format!("read file {} for export", id.hex()),
+                                    )?;
                                 let mut cursor = Cursor::new(data);
                                 let written = pollster::block_on(
                                     export_backend.write_file(RepoPath::root(), &mut cursor),
@@ -312,10 +313,10 @@ impl Repository {
                 let commit_proto = protos::simple_store::Commit::decode(commit_bytes.as_slice())
                     .with_context(|| format!("decode commit {} for export", commit_id.hex()))?;
                 let commit_data = proto_convert::commit_from_proto(commit_proto);
-                let (written_id, _) =
-                    pollster::block_on(export_backend.write_commit(commit_data, None)).map_err(
-                        |e| anyhow!("write commit {} to export repo: {e}", commit_id.hex()),
-                    )?;
+                let (written_id, _) = pollster::block_on(
+                    export_backend.write_commit(commit_data, None),
+                )
+                .map_err(|e| anyhow!("write commit {} to export repo: {e}", commit_id.hex()))?;
                 anyhow::ensure!(
                     written_id == *commit_id,
                     "exported commit {} hashed as {}",
@@ -449,7 +450,10 @@ pub(crate) fn validate_git_branch_name(name: &str) -> Result<String> {
         }
     }
     for part in name.split('/') {
-        if part.is_empty() || part.starts_with('.') || part.ends_with('.') || part.ends_with(".lock")
+        if part.is_empty()
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || part.ends_with(".lock")
         {
             return invalid("contains an invalid path component");
         }
@@ -527,7 +531,10 @@ mod tests {
                 "+refs/heads/*:refs/heads/*",
             ],
         );
-        let listed = git_in(dest, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        let listed = git_in(
+            dest,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
         listed
             .lines()
             .filter(|line| !line.is_empty())
@@ -569,7 +576,12 @@ mod tests {
         let bundle_path = root.path().join("source.bundle");
         git_in(
             &source,
-            &["bundle", "create", bundle_path.to_str().unwrap(), "--branches"],
+            &[
+                "bundle",
+                "create",
+                bundle_path.to_str().unwrap(),
+                "--branches",
+            ],
         );
         let bundle_bytes = fs::read(&bundle_path).unwrap();
 
@@ -588,7 +600,10 @@ mod tests {
         .expect("import git bundle");
         assert!(summary.imported_bookmarks.contains(&"main".to_string()));
         assert!(summary.imported_bookmarks.contains(&"feature".to_string()));
-        assert_eq!(summary.head_commit_id.as_deref(), Some(initial_main_sha.as_str()));
+        assert_eq!(
+            summary.head_commit_id.as_deref(),
+            Some(initial_main_sha.as_str())
+        );
 
         let landed_bytes = b"landed via tandem\n".to_vec();
         let snap = repo
@@ -646,7 +661,10 @@ mod tests {
         assert_eq!(git_in(&unpacked, &["rev-parse", "main"]), landed_main_sha);
 
         git_in(&unpacked, &["checkout", "--quiet", "main"]);
-        assert_eq!(fs::read(unpacked.join("nested/data.bin")).unwrap(), nested_bytes);
+        assert_eq!(
+            fs::read(unpacked.join("nested/data.bin")).unwrap(),
+            nested_bytes
+        );
         assert_eq!(fs::read(unpacked.join("second.txt")).unwrap(), second_bytes);
         assert_eq!(fs::read(unpacked.join("tandem.txt")).unwrap(), landed_bytes);
         assert_eq!(fs::read(unpacked.join("run.sh")).unwrap(), script_bytes);

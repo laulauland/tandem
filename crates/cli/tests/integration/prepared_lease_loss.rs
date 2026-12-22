@@ -64,7 +64,7 @@ impl Host {
                     if request.uri().path() == "/api/workspaces/a/writer" {
                         if gate
                             .reject
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                             .is_ok()
                         {
                             let _ = claims.send(503);
@@ -130,12 +130,11 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
             "initialize workspace",
         );
     }
-    let settings =
-        jj_lib::settings::UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .unwrap();
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .unwrap();
     let mut options = DaemonOptions::new(&a);
     options.writer_ttl = Duration::from_secs(1);
     let mut daemon = Daemon::open(&settings, &options).unwrap();
@@ -245,13 +244,7 @@ fn lease_loss_during_descendant_rebase_aborts_and_same_daemon_retries() {
     let address = host.addr.clone();
     drop(host);
     std::fs::remove_dir_all(temporary.path().join("server")).unwrap();
-    let _recovered = Host::start(
-        temporary.path(),
-        &address,
-        gate,
-        entered_tx,
-        claims_tx,
-    );
+    let _recovered = Host::start(temporary.path(), &address, gate, entered_tx, claims_tx);
     let recovered = TandemClient::connect_with_cache(&address, &[], None, None).unwrap();
     assert_eq!(
         recovered.get_heads_state().unwrap().workspace_heads["a"],

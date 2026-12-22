@@ -338,11 +338,7 @@ fn client() -> Result<Client> {
         .timeout(Duration::from_secs(120))
         .build()?)
 }
-fn measure_idle(
-    host: &Host,
-    repositories: usize,
-    count: usize,
-) -> Result<Value> {
+fn measure_idle(host: &Host, repositories: usize, count: usize) -> Result<Value> {
     let before = host.rss()?;
     let cursor = host.log_cursor()?;
     let (tx, rx) = mpsc::channel();
@@ -597,11 +593,7 @@ fn small_writer(
         large: false,
     })
 }
-fn measure_active(
-    host: &mut Host,
-    root: &Path,
-    home: &Path,
-) -> Result<Vec<Value>> {
+fn measure_active(host: &mut Host, root: &Path, home: &Path) -> Result<Vec<Value>> {
     // Set process configuration before any worker starts; no process-wide test
     // knobs are changed while workers are live.
     std::env::set_var("HOME", home);

@@ -8,17 +8,13 @@ use crate::common;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
-use jj_tandem_client::{
-    FileChange, FileChangeAction, SnapshotRequest, TandemClient,
-};
+use jj_tandem_client::{FileChange, FileChangeAction, SnapshotRequest, TandemClient};
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::wire;
 use tempfile::TempDir;
 
-const API_MAIN: &[u8] =
-    b"fn main() {\n    println!(\"api service\");\n}\n";
-const API_CARGO: &[u8] =
-    b"[package]\nname = \"api\"\nversion = \"0.1.0\"\n";
+const API_MAIN: &[u8] = b"fn main() {\n    println!(\"api service\");\n}\n";
+const API_CARGO: &[u8] = b"[package]\nname = \"api\"\nversion = \"0.1.0\"\n";
 const WEB_APP: &[u8] =
     b"export const apiBase = \"/api\";\nexport const banner = \"tandem-web-needle-42\";\nconsole.log(banner);\n";
 const README: &[u8] = b"# monorepo\n\nfixture readme\n";
@@ -188,12 +184,7 @@ fn get_json(addr: &str, path: &str) -> serde_json::Value {
     response.json().expect("decode JSON response")
 }
 
-fn get_file_response(
-    addr: &str,
-    repo: &str,
-    path: &str,
-    rev: &str,
-) -> reqwest::blocking::Response {
+fn get_file_response(addr: &str, repo: &str, path: &str, rev: &str) -> reqwest::blocking::Response {
     let mut url = reqwest::Url::parse(&common::api_url(
         addr,
         &format!("/repos/{repo}/api/files/{path}"),
@@ -269,8 +260,7 @@ fn sparse_clone_materializes_only_requested_paths_with_exact_bytes() {
         "sparse clone must materialize exact main.rs bytes"
     );
     assert_eq!(
-        std::fs::read(clone_dir.join("services/api/Cargo.toml"))
-            .expect("services/api/Cargo.toml"),
+        std::fs::read(clone_dir.join("services/api/Cargo.toml")).expect("services/api/Cargo.toml"),
         API_CARGO,
         "sparse clone must materialize exact Cargo.toml bytes"
     );
@@ -430,9 +420,9 @@ fn server_search_finds_matches_outside_sparse_checkout() {
     let regex_json = parse_json(&regex_output, "td search --regex");
     let regex_matches = regex_json["matches"].as_array().expect("regex matches");
     assert!(
-        regex_matches.iter().any(|item| {
-            item["path"] == "services/web/app.ts" && item["lineNumber"] == 2
-        }),
+        regex_matches
+            .iter()
+            .any(|item| { item["path"] == "services/web/app.ts" && item["lineNumber"] == 2 }),
         "regex search did not find services/web/app.ts line 2: {regex_json}"
     );
 
@@ -467,11 +457,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
                     .expect("connect client");
                 let workspace = format!("agent-{index}");
                 let changes = vec![
-                    upsert_change(
-                        &client,
-                        "services/api/main.rs",
-                        &agent_main_bytes(index),
-                    ),
+                    upsert_change(&client, "services/api/main.rs", &agent_main_bytes(index)),
                     upsert_change(
                         &client,
                         &format!("services/api/agent-{index}.txt"),
@@ -489,9 +475,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
                             changes,
                         },
                     )
-                    .unwrap_or_else(|error| {
-                        panic!("snapshot {workspace}: {error:#}")
-                    });
+                    .unwrap_or_else(|error| panic!("snapshot {workspace}: {error:#}"));
                 assert_eq!(response.workspace, workspace);
                 assert_eq!(response.shard_version, 1);
                 (workspace, response.commit_id, response.change_id)
@@ -510,12 +494,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
         "sharded workspace snapshots must not move the global heads version"
     );
 
-    let listed = harness.run(&[
-        "workspaces",
-        "--server",
-        &harness.repo_url,
-        "--json",
-    ]);
+    let listed = harness.run(&["workspaces", "--server", &harness.repo_url, "--json"]);
     let listed = parse_json(&listed, "td workspaces --json");
     let workspaces = listed["workspaces"].as_array().expect("workspaces array");
     for (name, commit_id, change_id) in &snapshots {
@@ -533,8 +512,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
     let text = common::stdout_str(&text);
     for index in 1..=6 {
         assert!(
-            text.contains(&format!("agent-{index}\t"))
-                && text.contains("sharded=true"),
+            text.contains(&format!("agent-{index}\t")) && text.contains("sharded=true"),
             "text workspaces listing missing agent-{index} or sharded flag:\n{text}"
         );
     }
@@ -641,12 +619,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
     // Cold recovery after landing preserves exact landed bytes on main.
     harness.restart_cold();
     assert_eq!(
-        get_file_bytes(
-            harness.addr(),
-            "monorepo",
-            "services/api/main.rs",
-            "main",
-        ),
+        get_file_bytes(harness.addr(), "monorepo", "services/api/main.rs", "main",),
         agent_main_bytes(1),
         "cold restart must preserve landed main.rs bytes"
     );
@@ -660,12 +633,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
         agent_marker_bytes(1)
     );
     assert_eq!(
-        get_file_bytes(
-            harness.addr(),
-            "monorepo",
-            "services/web/app.ts",
-            "main",
-        ),
+        get_file_bytes(harness.addr(), "monorepo", "services/web/app.ts", "main",),
         WEB_APP
     );
 
@@ -697,12 +665,7 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
         "conflict refusal should mention the conflict:\n{conflict_stderr}"
     );
     assert_eq!(
-        get_file_bytes(
-            harness.addr(),
-            "monorepo",
-            "services/api/main.rs",
-            "main",
-        ),
+        get_file_bytes(harness.addr(), "monorepo", "services/api/main.rs", "main",),
         agent_main_bytes(1),
         "refused conflicting land must leave main holding agent-1's bytes"
     );

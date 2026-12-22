@@ -70,40 +70,12 @@ fn validate(request: &PreparedPublish) -> Result<()> {
             wire::KIND_TREE => {
                 let tree =
                     jj_tandem_jj::protos::simple_store::Tree::decode(object.data.as_slice())?;
-                let mut previous = None;
-                for entry in tree.entries {
-                    jj_lib::repo_path::RepoPathComponentBuf::new(entry.name.clone())?;
-                    if previous.as_ref().is_some_and(|name| name >= &entry.name) {
-                        bail!("unsorted tree");
-                    }
-                    previous = Some(entry.name);
-                    use jj_tandem_jj::protos::simple_store::tree_value::Value;
-                    match entry.value.and_then(|value| value.value) {
-                        Some(Value::TreeId(id) | Value::SymlinkId(id)) if id.len() == 20 => {}
-                        Some(Value::File(file)) if file.id.len() == 20 => {}
-                        _ => bail!("unsupported prepared tree entry"),
-                    }
-                }
+                jj_tandem_jj::proto_convert::validate_git_tree(&tree)?;
             }
             wire::KIND_COMMIT => {
                 let commit =
                     jj_tandem_jj::protos::simple_store::Commit::decode(object.data.as_slice())?;
-                if commit.parents.is_empty()
-                    || commit.parents.iter().any(|id| id.len() != 20)
-                    || commit.predecessors.iter().any(|id| id.len() != 20)
-                    || commit.change_id.len() != 16
-                    || commit.root_tree.is_empty()
-                    || commit.root_tree.len() % 2 == 0
-                    || commit.root_tree.iter().any(|id| id.len() != 20)
-                    || (!commit.conflict_labels.is_empty() && commit.conflict_labels.len() % 2 == 0)
-                    || commit
-                        .conflict_labels
-                        .iter()
-                        .any(|label| label.contains('\n'))
-                    || commit.secure_sig.is_some()
-                {
-                    bail!("unsupported prepared commit");
-                }
+                jj_tandem_jj::proto_convert::validate_git_commit(&commit)?;
             }
             _ => bail!("unsupported prepared object kind"),
         }

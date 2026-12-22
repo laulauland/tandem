@@ -29,8 +29,8 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::transaction::Transaction;
 use jj_tandem_protocol::forge::{
-    validate_workspace_name, CommitSummary, DiffFileEntry, DiffFileStatus, DiffResponse,
-    DescribeRequest, FileChange, FileChangeAction, ForgeEvent, LandRequest, LandResponse,
+    validate_workspace_name, CommitSummary, DescribeRequest, DiffFileEntry, DiffFileStatus,
+    DiffResponse, FileChange, FileChangeAction, ForgeEvent, LandRequest, LandResponse,
     ListBookmarksResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest,
     PrefetchTreeRequest, RebaseRequest, SearchMatch, SearchResponse, SnapshotRequest,
     SnapshotResponse, SquashRequest, TreeEntry, TreeEntryKind, TreeListResponse, WorkspaceSummary,
@@ -107,9 +107,7 @@ impl Repository {
     }
 
     fn commit_by_hex(&self, hex: &str) -> Result<Commit> {
-        let id = CommitId::new(
-            from_hex(hex).with_context(|| format!("decode commit id `{hex}`"))?,
-        );
+        let id = CommitId::new(from_hex(hex).with_context(|| format!("decode commit id `{hex}`"))?);
         self.store
             .get_commit(&id)
             .map_err(|e| anyhow!("read commit {}: {e}", id.hex()))
@@ -169,9 +167,8 @@ impl Repository {
 
     fn validate_sparse_paths(paths: &[String]) -> Result<()> {
         for path in paths {
-            RepoPathBuf::from_relative_path(Path::new(path)).map_err(|e| {
-                Self::invalid_request(format!("invalid sparse path `{path}`: {e}"))
-            })?;
+            RepoPathBuf::from_relative_path(Path::new(path))
+                .map_err(|e| Self::invalid_request(format!("invalid sparse path `{path}`: {e}")))?;
         }
         Ok(())
     }
@@ -179,9 +176,8 @@ impl Repository {
     fn parse_sparse_paths(paths: &[String]) -> Result<Vec<RepoPathBuf>> {
         let mut parsed = Vec::with_capacity(paths.len());
         for path in paths {
-            let repo_path = RepoPathBuf::from_relative_path(Path::new(path)).map_err(|e| {
-                Self::invalid_request(format!("invalid sparse path `{path}`: {e}"))
-            })?;
+            let repo_path = RepoPathBuf::from_relative_path(Path::new(path))
+                .map_err(|e| Self::invalid_request(format!("invalid sparse path `{path}`: {e}")))?;
             parsed.push(repo_path);
         }
         Ok(parsed)
@@ -264,10 +260,9 @@ impl Repository {
             committer,
             secure_sig: None,
         };
-        let (id, _stored) = pollster::block_on(
-            self.store.backend().write_commit(backend_commit, None),
-        )
-        .map_err(|e| anyhow!("write commit: {e}"))?;
+        let (id, _stored) =
+            pollster::block_on(self.store.backend().write_commit(backend_commit, None))
+                .map_err(|e| anyhow!("write commit: {e}"))?;
         self.store
             .get_commit(&id)
             .map_err(|e| anyhow!("read written commit {}: {e}", id.hex()))
@@ -284,8 +279,7 @@ impl Repository {
             (base, "source parents".to_string()),
             (source, "source".to_string()),
         ]);
-        pollster::block_on(MergedTree::merge(merge))
-            .map_err(|e| anyhow!("merge trees: {e}"))
+        pollster::block_on(MergedTree::merge(merge)).map_err(|e| anyhow!("merge trees: {e}"))
     }
 
     fn empty_tree(&self) -> MergedTree {
@@ -302,10 +296,13 @@ impl Repository {
     ) -> Result<MergedTree> {
         let mut builder = MergedTreeBuilder::new(base_tree);
         for change in changes {
-            let path = RepoPathBuf::from_relative_path(Path::new(&change.path))
-                .map_err(|e| Self::invalid_request(format!("invalid path `{}`: {e}", change.path)))?;
+            let path = RepoPathBuf::from_relative_path(Path::new(&change.path)).map_err(|e| {
+                Self::invalid_request(format!("invalid path `{}`: {e}", change.path))
+            })?;
             if path.is_root() {
-                return Err(Self::invalid_request("file path must not be the repository root"));
+                return Err(Self::invalid_request(
+                    "file path must not be the repository root",
+                ));
             }
             match change.action {
                 FileChangeAction::Upsert => {
@@ -323,14 +320,12 @@ impl Repository {
                             .with_context(|| format!("write file blob for `{}`", change.path))?;
                         (FileId::new(id), change.executable.unwrap_or(false))
                     } else if let Some(hex) = &change.file_id {
-                        let id = FileId::new(
-                            from_hex(hex).with_context(|| {
-                                Self::invalid_request(format!(
-                                    "invalid file id `{hex}` for `{}`",
-                                    change.path
-                                ))
-                            })?,
-                        );
+                        let id = FileId::new(from_hex(hex).with_context(|| {
+                            Self::invalid_request(format!(
+                                "invalid file id `{hex}` for `{}`",
+                                change.path
+                            ))
+                        })?);
                         // Validate that the referenced blob exists before
                         // recording it in a shard commit.
                         self.get_object_sync("file", id.as_bytes())
@@ -471,11 +466,11 @@ impl Repository {
         // Re-check under the per-workspace lock before doing durable work.
         let current = self.check_expected_shard_version(workspace, expected_version)?;
         let actual = current.as_ref().map_or(0, |shard| shard.shard_version);
+        let next_version = actual.checked_add(1).context("shard version exhausted")?;
         // The immutable shard bundle is written before the CAS'd workspace
         // pointer, so a crash can leave only an unreferenced shard behind.
         self.put_shard_entry(commit)?;
 
-        let next_version = actual + 1;
         let shard = WorkspaceShard {
             name: workspace.to_string(),
             shard_version: next_version,
@@ -491,25 +486,30 @@ impl Repository {
         let data = serde_json::to_vec_pretty(&shard).context("encode workspace shard metadata")?;
 
         if self.bucket_conditional_put {
-            let expected_etag = self
+            // The etag must describe the shard used to build this commit. A
+            // different server may have advanced the pointer since startup.
+            let (stored, expected_etag) = self
                 .bucket
                 .get_with_etag(&key)
                 .with_context(|| format!("read current workspace metadata {key}"))?
-                .map(|(_, etag)| etag);
-            match self.bucket.compare_and_put(&key, &data, expected_etag.as_deref()) {
+                .unzip();
+            let stored = stored.as_deref().map(serde_json::from_slice).transpose()?;
+            if stored != current {
+                return self.shard_conflict(workspace, actual, stored);
+            }
+            match self
+                .bucket
+                .compare_and_put(&key, &data, expected_etag.as_deref())
+            {
                 Ok(_) => {}
                 Err(jj_tandem_storage::CasError::Conflict) => {
-                    let actual = self
+                    let stored = self
                         .bucket
-                        .get(&key)
-                        .with_context(|| format!("reload workspace metadata {key}"))?
-                        .and_then(|bytes| serde_json::from_slice::<WorkspaceShard>(&bytes).ok())
-                        .map_or(0, |shard| shard.shard_version);
-                    return Err(anyhow::Error::new(ShardConflict {
-                        workspace: workspace.to_string(),
-                        expected: expected_version.unwrap_or(actual.saturating_sub(1)),
-                        actual,
-                    }));
+                        .get(&key)?
+                        .as_deref()
+                        .map(serde_json::from_slice)
+                        .transpose()?;
+                    return self.shard_conflict(workspace, actual, stored);
                 }
                 Err(jj_tandem_storage::CasError::Other(err)) => {
                     return Err(err.context(format!("write workspace metadata {key}")));
@@ -539,6 +539,27 @@ impl Repository {
             shard_version: next_version,
             has_conflict: commit.has_conflict(),
         })
+    }
+
+    fn shard_conflict(
+        &self,
+        workspace: &str,
+        expected: u64,
+        stored: Option<WorkspaceShard>,
+    ) -> Result<SnapshotResponse> {
+        let actual = stored.as_ref().map_or(0, |shard| shard.shard_version);
+        if let Some(shard) = stored {
+            self.recover_workspace_commit_chain(&shard.commit_id, &mut HashSet::new())?;
+            self.workspace_shards
+                .lock()
+                .map_err(|e| anyhow!("workspace shards lock: {e}"))?
+                .insert(workspace.to_string(), shard);
+        }
+        Err(anyhow::Error::new(ShardConflict {
+            workspace: workspace.to_string(),
+            expected,
+            actual,
+        }))
     }
 
     fn resolve_workspace_source(&self, workspace: &str) -> Result<(Commit, String, Vec<String>)> {
@@ -600,19 +621,18 @@ impl Repository {
                         continue;
                     }
                     let id = CommitId::new(
-                        from_hex(&hex).with_context(|| format!("decode shard commit id `{hex}`"))?,
+                        from_hex(&hex)
+                            .with_context(|| format!("decode shard commit id `{hex}`"))?,
                     );
                     if self.backend_has_commit(&id)? {
                         continue;
                     }
-                    let entry = self
-                        .read_shard_entry(&hex)?
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "workspace references commit {hex}, but its shard {} is missing",
-                                Self::shard_key(&hex)
-                            )
-                        })?;
+                    let entry = self.read_shard_entry(&hex)?.ok_or_else(|| {
+                        anyhow!(
+                            "workspace references commit {hex}, but its shard {} is missing",
+                            Self::shard_key(&hex)
+                        )
+                    })?;
                     let parents: Vec<String> =
                         entry.parents.iter().map(|parent| to_hex(parent)).collect();
                     entries.insert(hex.clone(), entry);
@@ -733,6 +753,15 @@ impl Repository {
                 .store
                 .get_commit(id)
                 .map_err(|e| anyhow!("read commit {}: {e}", id.hex()));
+        }
+
+        // An exact full commit ID must never be shadowed by a bookmark of the same name.
+        if trimmed.len() == self.store.root_commit_id().as_bytes().len() * 2
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if let Ok(commit) = self.commit_by_hex(trimmed) {
+                return Ok(commit);
+            }
         }
 
         // Local bookmarks win over hex prefixes and general revsets.
@@ -995,11 +1024,7 @@ impl Repository {
             stack.extend(children.into_iter().rev());
         }
 
-        Ok((
-            commit.id().hex(),
-            Self::tree_id_hex(&commit),
-            items,
-        ))
+        Ok((commit.id().hex(), Self::tree_id_hex(&commit), items))
     }
 
     fn tree_id_hex(commit: &Commit) -> String {
@@ -1041,7 +1066,8 @@ impl Repository {
         let mut entries = Vec::new();
         let mut stream = commit.tree().entries_matching(matcher);
         while let Some((path, value)) = pollster::block_on(stream.next()) {
-            let value = value.map_err(|e| anyhow!("read tree entry {}: {e}", path.as_internal_file_string()))?;
+            let value = value
+                .map_err(|e| anyhow!("read tree entry {}: {e}", path.as_internal_file_string()))?;
             if let Some(prefix) = &path_prefix {
                 if !path.starts_with(prefix) {
                     continue;
@@ -1049,9 +1075,9 @@ impl Repository {
             }
             let path_string = path.as_internal_file_string().to_string();
             let (kind, id, executable, conflict) = match value.into_resolved() {
-                Ok(Some(TreeValue::File {
-                    id, executable, ..
-                })) => (TreeEntryKind::File, Some(id.hex()), executable, false),
+                Ok(Some(TreeValue::File { id, executable, .. })) => {
+                    (TreeEntryKind::File, Some(id.hex()), executable, false)
+                }
                 Ok(Some(TreeValue::Symlink(id))) => {
                     (TreeEntryKind::Symlink, Some(id.hex()), false, false)
                 }
@@ -1081,14 +1107,14 @@ impl Repository {
         let repo_path = RepoPathBuf::from_relative_path(Path::new(path))
             .map_err(|e| Self::invalid_request(format!("invalid path `{path}`: {e}")))?;
         if repo_path.is_root() {
-            return Err(Self::invalid_request("file path must not be the repository root"));
+            return Err(Self::invalid_request(
+                "file path must not be the repository root",
+            ));
         }
         let value = pollster::block_on(commit.tree().path_value(&repo_path))
             .map_err(|e| anyhow!("read tree path `{path}`: {e}"))?;
         match value.into_resolved() {
-            Ok(Some(TreeValue::File {
-                id, executable, ..
-            })) => {
+            Ok(Some(TreeValue::File { id, executable, .. })) => {
                 let bytes = self
                     .get_object_sync("file", id.as_bytes())
                     .with_context(|| format!("read file `{path}`"))?;
@@ -1144,11 +1170,18 @@ impl Repository {
                     .store
                     .get_commit(&id)
                     .map_err(|e| anyhow!("read commit {}: {e}", id.hex()))?;
-                next = commit.parent_ids().first().cloned().filter(|p| p != &root_id);
+                next = commit
+                    .parent_ids()
+                    .first()
+                    .cloned()
+                    .filter(|p| p != &root_id);
                 commits.push(commit);
             }
         } else {
-            let revset = revset.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("all()");
+            let revset = revset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all()");
             let ids = self.evaluate_revset_ids(&head_repo, revset, Some(limit))?;
             let root_id = self.store.root_commit_id().clone();
             for id in ids {
@@ -1506,9 +1539,10 @@ impl Repository {
             return Err(Self::invalid_request("search query must not be empty"));
         }
         let regex = if is_regex {
-            Some(regex::Regex::new(query).map_err(|e| {
-                Self::invalid_request(format!("invalid regex `{query}`: {e}"))
-            })?)
+            Some(
+                regex::Regex::new(query)
+                    .map_err(|e| Self::invalid_request(format!("invalid regex `{query}`: {e}")))?,
+            )
         } else {
             None
         };
@@ -1629,9 +1663,7 @@ impl Repository {
             .workspaces
             .into_iter()
             .find(|workspace| workspace.name == name)
-            .ok_or_else(|| {
-                anyhow::Error::new(NotFound(format!("workspace `{name}` not found")))
-            })
+            .ok_or_else(|| anyhow::Error::new(NotFound(format!("workspace `{name}` not found"))))
     }
 
     pub fn list_bookmarks_sync(&self) -> Result<ListBookmarksResponse> {
@@ -1641,8 +1673,7 @@ impl Repository {
             if !target.is_present() {
                 continue;
             }
-            let mut commit_ids: Vec<String> =
-                target.present_adds().map(|id| id.hex()).collect();
+            let mut commit_ids: Vec<String> = target.present_adds().map(|id| id.hex()).collect();
             commit_ids.sort();
             commit_ids.dedup();
             bookmarks.push(jj_tandem_protocol::forge::BookmarkSummary {
@@ -1668,9 +1699,7 @@ impl Repository {
             Self::validate_sparse_paths(sparse_paths)?;
         }
         let lock = self.workspace_lock_arc(workspace)?;
-        let _guard = lock
-            .lock()
-            .map_err(|e| anyhow!("workspace lock: {e}"))?;
+        let _guard = lock.lock().map_err(|e| anyhow!("workspace lock: {e}"))?;
         let current = self.check_expected_shard_version(workspace, req.expected_version)?;
         Self::validate_sparse_paths(
             &current
@@ -1680,59 +1709,61 @@ impl Repository {
         )?;
 
         let signature = self.default_signature();
-        let (base_commit, parent_ids, change_id, description, author, committer, base_commit_id, sparse_paths) =
-            if let Some(shard) = &current {
-                let commit = self.commit_by_hex(&shard.commit_id)?;
-                let description = req
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| commit.description().to_string());
-                let sparse_paths = req
-                    .sparse_paths
-                    .clone()
-                    .unwrap_or_else(|| shard.sparse_paths.clone());
-                let base_commit_id = shard.base_commit_id.clone();
-                (
-                    commit.clone(),
-                    commit.parent_ids().to_vec(),
-                    commit.change_id().clone(),
-                    description,
-                    commit.author().clone(),
-                    signature,
-                    base_commit_id,
-                    sparse_paths,
-                )
-            } else {
-                let base = match req.base_rev.as_deref().map(str::trim) {
-                    Some(rev) if !rev.is_empty() => self.resolve_rev_to_commit(rev)?,
-                    _ => self.initial_base_commit()?,
-                };
-                let base_commit_id = base.id().hex();
-                let parent_ids = vec![base.id().clone()];
-                let description = req.description.clone().unwrap_or_default();
-                let change_id = self.new_change_id();
-                let sparse_paths = req.sparse_paths.clone().unwrap_or_default();
-                (
-                    base,
-                    parent_ids,
-                    change_id,
-                    description,
-                    signature.clone(),
-                    signature,
-                    base_commit_id,
-                    sparse_paths,
-                )
-            };
-
-        let tree = self.build_tree_with_changes(base_commit.tree(), &req.changes)?;
-        let commit = self.write_backend_commit(
+        let (
+            base_commit,
             parent_ids,
-            tree,
             change_id,
             description,
             author,
             committer,
-        )?;
+            base_commit_id,
+            sparse_paths,
+        ) = if let Some(shard) = &current {
+            let commit = self.commit_by_hex(&shard.commit_id)?;
+            let description = req
+                .description
+                .clone()
+                .unwrap_or_else(|| commit.description().to_string());
+            let sparse_paths = req
+                .sparse_paths
+                .clone()
+                .unwrap_or_else(|| shard.sparse_paths.clone());
+            let base_commit_id = shard.base_commit_id.clone();
+            (
+                commit.clone(),
+                commit.parent_ids().to_vec(),
+                commit.change_id().clone(),
+                description,
+                commit.author().clone(),
+                signature,
+                base_commit_id,
+                sparse_paths,
+            )
+        } else {
+            let base = match req.base_rev.as_deref().map(str::trim) {
+                Some(rev) if !rev.is_empty() => self.resolve_rev_to_commit(rev)?,
+                _ => self.initial_base_commit()?,
+            };
+            let base_commit_id = base.id().hex();
+            let parent_ids = vec![base.id().clone()];
+            let description = req.description.clone().unwrap_or_default();
+            let change_id = self.new_change_id();
+            let sparse_paths = req.sparse_paths.clone().unwrap_or_default();
+            (
+                base,
+                parent_ids,
+                change_id,
+                description,
+                signature.clone(),
+                signature,
+                base_commit_id,
+                sparse_paths,
+            )
+        };
+
+        let tree = self.build_tree_with_changes(base_commit.tree(), &req.changes)?;
+        let commit =
+            self.write_backend_commit(parent_ids, tree, change_id, description, author, committer)?;
         self.persist_workspace_commit(
             workspace,
             &commit,
@@ -1751,9 +1782,7 @@ impl Repository {
         Self::validate_workspace(workspace)?;
         Self::ensure_workspace_authority(authority, workspace)?;
         let lock = self.workspace_lock_arc(workspace)?;
-        let _guard = lock
-            .lock()
-            .map_err(|e| anyhow!("workspace lock: {e}"))?;
+        let _guard = lock.lock().map_err(|e| anyhow!("workspace lock: {e}"))?;
         self.check_expected_shard_version(workspace, req.expected_version)?;
 
         let (source_commit, base_commit_id, sparse_paths) =
@@ -1822,9 +1851,7 @@ impl Repository {
         Self::validate_workspace(workspace)?;
         Self::ensure_workspace_authority(authority, workspace)?;
         let lock = self.workspace_lock_arc(workspace)?;
-        let _guard = lock
-            .lock()
-            .map_err(|e| anyhow!("workspace lock: {e}"))?;
+        let _guard = lock.lock().map_err(|e| anyhow!("workspace lock: {e}"))?;
         self.check_expected_shard_version(workspace, req.expected_version)?;
         let (source_commit, base_commit_id, sparse_paths) =
             self.resolve_workspace_source(workspace)?;
@@ -1860,9 +1887,7 @@ impl Repository {
         Self::validate_workspace(workspace)?;
         Self::ensure_workspace_authority(authority, workspace)?;
         let lock = self.workspace_lock_arc(workspace)?;
-        let _guard = lock
-            .lock()
-            .map_err(|e| anyhow!("workspace lock: {e}"))?;
+        let _guard = lock.lock().map_err(|e| anyhow!("workspace lock: {e}"))?;
         self.check_expected_shard_version(workspace, req.expected_version)?;
         let (source_commit, base_commit_id, sparse_paths) =
             self.resolve_workspace_source(workspace)?;
@@ -1923,9 +1948,7 @@ impl Repository {
         Self::validate_workspace(workspace)?;
         Self::ensure_workspace_authority(authority, workspace)?;
         let lock = self.workspace_lock_arc(workspace)?;
-        let _guard = lock
-            .lock()
-            .map_err(|e| anyhow!("workspace lock: {e}"))?;
+        let _guard = lock.lock().map_err(|e| anyhow!("workspace lock: {e}"))?;
         self.check_expected_shard_version(workspace, req.expected_version)?;
         let destination = self.resolve_rev_to_commit(&req.destination)?;
         let (source_commit, base_commit_id, sparse_paths) =
@@ -1938,11 +1961,8 @@ impl Repository {
                 .tree(),
             None => self.empty_tree(),
         };
-        let new_tree = self.merge_trees_three_way(
-            destination.tree(),
-            source_base_tree,
-            source_commit.tree(),
-        )?;
+        let new_tree =
+            self.merge_trees_three_way(destination.tree(), source_base_tree, source_commit.tree())?;
         let signature = self.default_signature();
         let commit = self.write_backend_commit(
             vec![destination.id().clone()],
@@ -2062,17 +2082,16 @@ impl Repository {
         Ok(())
     }
 
-    fn publish_transaction_sync(
-        &self,
-        tx: Transaction,
-        description: &str,
-    ) -> Result<u64> {
+    fn publish_transaction_sync(&self, tx: Transaction, description: &str) -> Result<u64> {
         let unpublished = pollster::block_on(tx.write(description.to_string()))
             .map_err(|e| anyhow!("write transaction: {e}"))?;
         let new_op_id = unpublished.operation().id().clone();
         let new_hex = new_op_id.hex();
         let metadata = super::Repository::read_heads_metadata(self)?;
-        let next_version = metadata.version + 1;
+        let next_version = metadata
+            .version
+            .checked_add(1)
+            .context("heads version exhausted")?;
         let next_workspace_heads = metadata.workspace_heads.clone();
         let old_op_ids = unpublished.operation().parent_ids().to_vec();
         let prospective_heads = self.prospective_op_heads(&old_op_ids, &new_op_id)?;
@@ -2081,6 +2100,7 @@ impl Repository {
             .write_publish_wal_entry(&new_hex)
             .context("write WAL entry before acknowledging forge intent")?;
         if !self.publish_index(next_version, &prospective_heads, &next_workspace_heads)? {
+            self.index_conflict_result(metadata)?;
             return Err(anyhow!(
                 "bucket index changed concurrently while publishing forge intent; retry"
             ));
@@ -2092,8 +2112,7 @@ impl Repository {
         pollster::block_on(unpublished.publish())
             .map_err(|e| anyhow!("publish transaction operation: {e}"))?;
 
-        let reconciled = match self.reconcile_jj_op_heads(&next_workspace_heads, Some(&new_op_id))
-        {
+        let reconciled = match self.reconcile_jj_op_heads(&next_workspace_heads, Some(&new_op_id)) {
             Ok(heads) => heads,
             Err(err) => {
                 tracing::warn!(
@@ -2146,11 +2165,7 @@ impl Repository {
         Ok(())
     }
 
-    pub fn delete_bookmark_sync(
-        &self,
-        name: &str,
-        authority: &PublishAuthority,
-    ) -> Result<()> {
+    pub fn delete_bookmark_sync(&self, name: &str, authority: &PublishAuthority) -> Result<()> {
         Self::validate_bookmark_name(name)?;
         Self::ensure_bookmark_authority(authority, name)?;
         let _guard = self.acquire_lock("delete_bookmark")?;
@@ -2248,9 +2263,7 @@ impl Repository {
                         Some(parent_id) => self
                             .store
                             .get_commit(parent_id)
-                            .map_err(|e| {
-                                anyhow!("read source parent {}: {e}", parent_id.hex())
-                            })?
+                            .map_err(|e| anyhow!("read source parent {}: {e}", parent_id.hex()))?
                             .tree(),
                         None => self.empty_tree(),
                     };
@@ -2355,11 +2368,8 @@ mod tests {
     }
 
     fn test_settings() -> UserSettings {
-        UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .expect("test settings")
+        UserSettings::from_config_and_home_dir(jj_lib::config::StackedConfig::with_defaults(), None)
+            .expect("test settings")
     }
 
     fn bucket_spec(root: &Path) -> String {
@@ -2435,11 +2445,7 @@ mod tests {
         let settings = test_settings();
         let root = TestTempDir::new("concurrent");
         let spec = bucket_spec(root.path());
-        let repo = Arc::new(open_repo(
-            &settings,
-            root.path().join("repo"),
-            &spec,
-        ));
+        let repo = Arc::new(open_repo(&settings, root.path().join("repo"), &spec));
         let before_version = repo.get_heads_sync().expect("heads before").version;
 
         let handles: Vec<_> = (0..4)
@@ -2500,9 +2506,216 @@ mod tests {
             "per-workspace shards must not move the global heads version"
         );
         for workspace in workspaces {
-            let summary = repo.get_workspace_sync(&workspace).expect("workspace summary");
+            let summary = repo
+                .get_workspace_sync(&workspace)
+                .expect("workspace summary");
             assert!(summary.sharded);
             assert_eq!(summary.shard_version, Some(2));
+        }
+    }
+
+    #[test]
+    fn derived_head_conflict_does_not_authorize_overwriting_an_unseen_head() {
+        let settings = test_settings();
+        let root = TestTempDir::new("derived-conflict");
+        let spec = bucket_spec(root.path());
+        let first = open_repo(&settings, root.path().join("first"), &spec);
+        let admin = PublishAuthority::Admin;
+        let snap = first
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(Some(0), None, vec![upsert("file", b"saved")]),
+                &admin,
+            )
+            .unwrap();
+        let stale = open_repo(&settings, root.path().join("stale"), &spec);
+        let heads = stale.read_jj_op_heads().unwrap();
+        first
+            .set_bookmark_sync("first", &snap.commit_id, &admin)
+            .unwrap();
+        stale.publish_derived_heads(0, &heads, &heads, &BTreeMap::new());
+        assert!(stale
+            .set_bookmark_sync("second", &snap.commit_id, &admin)
+            .is_err());
+        assert_eq!(stale.read_file_sync("first", "file").unwrap().3, b"saved");
+    }
+
+    #[test]
+    fn failed_index_adoption_cannot_authorize_the_next_publish() {
+        let settings = test_settings();
+        let root = TestTempDir::new("index-adoption");
+        let spec = bucket_spec(root.path());
+        let first = open_repo(&settings, root.path().join("first"), &spec);
+        let admin = PublishAuthority::Admin;
+        let snap = first
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(Some(0), None, vec![upsert("file", b"saved")]),
+                &admin,
+            )
+            .unwrap();
+        let stale = open_repo(&settings, root.path().join("stale"), &spec);
+        first
+            .set_bookmark_sync("first", &snap.commit_id, &admin)
+            .unwrap();
+        let key = wal::wal_key(&first.read_jj_op_heads().unwrap()[0]);
+        let original = first.bucket.get(&key).unwrap().unwrap();
+        first.bucket.delete(&key).unwrap();
+        let retry = || stale.set_bookmark_sync("second", &snap.commit_id, &admin);
+        assert!(retry().is_err());
+        assert!(
+            retry().is_err(),
+            "never CAS using an unadopted index's etag"
+        );
+        first.bucket.put_immutable(&key, &original).unwrap();
+        assert!(retry().is_err());
+        retry().unwrap();
+        let cold = open_repo(&settings, root.path().join("cold"), &spec);
+        for rev in ["first", "second"] {
+            assert_eq!(cold.read_file_sync(rev, "file").unwrap().3, b"saved");
+        }
+    }
+
+    #[test]
+    fn stale_warm_repo_can_cross_a_compacted_wal_gap() {
+        let settings = test_settings();
+        let root = TestTempDir::new("warm-gap");
+        let spec = bucket_spec(root.path());
+        let writer = open_repo(&settings, root.path().join("writer"), &spec);
+        let cache = root.path().join("stale");
+        drop(open_repo(&settings, cache.clone(), &spec));
+        let admin = PublishAuthority::Admin;
+        let snap = writer
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(Some(0), None, vec![upsert("file", b"saved")]),
+                &admin,
+            )
+            .unwrap();
+        for name in ["first", "second"] {
+            writer
+                .set_bookmark_sync(name, &snap.commit_id, &admin)
+                .unwrap();
+        }
+        writer.compact_sync(true).unwrap();
+        writer
+            .set_bookmark_sync("third", &snap.commit_id, &admin)
+            .unwrap();
+        let warm = open_repo(&settings, cache, &spec);
+        assert_eq!(
+            warm.read_jj_op_heads().unwrap(),
+            writer.read_jj_op_heads().unwrap()
+        );
+        assert_eq!(warm.storage_stats_sync().unwrap().replayed_entries, 1);
+        assert_eq!(warm.read_file_sync("third", "file").unwrap().3, b"saved");
+    }
+
+    #[test]
+    fn exhausted_shard_version_does_not_wrap_or_panic() {
+        let root = TestTempDir::new("shard-version");
+        let spec = bucket_spec(root.path());
+        let repo = open_repo(&test_settings(), root.path().join("first"), &spec);
+        let save = || {
+            repo.snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(None, None, vec![upsert("file", b"saved")]),
+                &PublishAuthority::Admin,
+            )
+        };
+        save().unwrap();
+        repo.workspace_shards
+            .lock()
+            .unwrap()
+            .get_mut("ws")
+            .unwrap()
+            .shard_version = u64::MAX;
+        assert!(save()
+            .unwrap_err()
+            .to_string()
+            .contains("version exhausted"));
+    }
+
+    #[test]
+    fn exhausted_heads_version_does_not_wrap_or_panic() {
+        let root = TestTempDir::new("heads-version");
+        let spec = bucket_spec(root.path());
+        let repo = open_repo(&test_settings(), root.path().join("first"), &spec);
+        let admin = PublishAuthority::Admin;
+        let snap = repo
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(Some(0), None, vec![upsert("file", b"saved")]),
+                &admin,
+            )
+            .unwrap();
+        let mut metadata = repo.read_heads_metadata().unwrap();
+        metadata.version = u64::MAX;
+        repo.write_heads_metadata(&metadata).unwrap();
+        let head = from_hex(&repo.read_jj_op_heads().unwrap()[0]).unwrap();
+        let err = repo
+            .update_op_heads_sync(Vec::new(), head, u64::MAX, None, &admin)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("version exhausted"));
+        let err = repo
+            .set_bookmark_sync("main", &snap.commit_id, &admin)
+            .unwrap_err();
+        assert!(err.to_string().contains("version exhausted"));
+    }
+
+    #[test]
+    fn stale_shard_writer_cannot_borrow_the_winners_etag() {
+        let settings = test_settings();
+        let root = TestTempDir::new("shard-cas");
+        let spec = bucket_spec(root.path());
+        let first = open_repo(&settings, root.path().join("first"), &spec);
+        let stale = open_repo(&settings, root.path().join("stale"), &spec);
+        let snapshot = |repo: &Repository, bytes: &[u8]| {
+            repo.snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(Some(0), None, vec![upsert("file", bytes)]),
+                &PublishAuthority::Admin,
+            )
+        };
+        snapshot(&first, b"winner").unwrap();
+        let err = snapshot(&stale, b"stale").expect_err("stale shard base");
+        let conflict = err.downcast_ref::<ShardConflict>().unwrap();
+        assert_eq!((conflict.expected, conflict.actual), (0, 1));
+        assert_eq!(
+            stale.read_file_sync("workspace:ws", "file").unwrap().3,
+            b"winner"
+        );
+        let cold = open_repo(&settings, root.path().join("cold"), &spec);
+        assert_eq!(
+            cold.read_file_sync("workspace:ws", "file").unwrap().3,
+            b"winner"
+        );
+    }
+
+    #[test]
+    fn forge_index_conflict_allows_retry_and_preserves_the_other_bookmark() {
+        let settings = test_settings();
+        let root = TestTempDir::new("forge-cas");
+        let spec = bucket_spec(root.path());
+        let first = open_repo(&settings, root.path().join("first"), &spec);
+        let admin = PublishAuthority::Admin;
+        let snap = first
+            .snapshot_workspace_sync(
+                "ws",
+                &snapshot_request(Some(0), None, vec![upsert("file", b"shared")]),
+                &admin,
+            )
+            .unwrap();
+        let stale = open_repo(&settings, root.path().join("stale"), &spec);
+        first
+            .set_bookmark_sync("first", &snap.commit_id, &admin)
+            .unwrap();
+        let retry = || stale.set_bookmark_sync("second", &snap.commit_id, &admin);
+        assert!(retry().is_err());
+        retry().expect("retry with adopted bucket index");
+        let cold = open_repo(&settings, root.path().join("cold"), &spec);
+        for rev in ["first", "second"] {
+            assert_eq!(cold.read_file_sync(rev, "file").unwrap().3, b"shared");
         }
     }
 
@@ -2617,7 +2830,11 @@ mod tests {
             .list_tree_sync("workspace:ws", None, &[])
             .expect("list tree");
         assert_eq!(tree.commit_id, first.commit_id);
-        let paths: Vec<&str> = tree.entries.iter().map(|entry| entry.path.as_str()).collect();
+        let paths: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
         assert_eq!(
             paths,
             vec![
@@ -2650,10 +2867,7 @@ mod tests {
             .iter()
             .map(|entry| entry.path.as_str())
             .collect();
-        assert_eq!(
-            sparse_paths,
-            vec!["src/link", "src/main.rs", "src/run.sh"]
-        );
+        assert_eq!(sparse_paths, vec!["src/link", "src/main.rs", "src/run.sh"]);
         let prefixed_tree = repo
             .list_tree_sync("workspace:ws", Some("docs"), &[])
             .expect("list prefixed tree");
@@ -2662,10 +2876,7 @@ mod tests {
             .iter()
             .map(|entry| entry.path.as_str())
             .collect();
-        assert_eq!(
-            prefixed_paths,
-            vec!["docs/ignored.txt", "docs/readme.txt"]
-        );
+        assert_eq!(prefixed_paths, vec!["docs/ignored.txt", "docs/readme.txt"]);
 
         // read_file_sync.
         let (commit_id, file_id, executable, bytes) = repo
@@ -2702,7 +2913,10 @@ mod tests {
                     Some(2),
                     None,
                     vec![
-                        upsert("src/main.rs", b"fn main() {\n    println!(\"needle one\");\n    // changed\n}\n"),
+                        upsert(
+                            "src/main.rs",
+                            b"fn main() {\n    println!(\"needle one\");\n    // changed\n}\n",
+                        ),
                         upsert("docs/readme.txt", updated_readme),
                         delete("docs/ignored.txt"),
                         upsert("added.txt", b"brand new\n"),
@@ -2726,9 +2940,7 @@ mod tests {
         assert_eq!(&descriptions[..2], &["commit two", "snapshot one"]);
         assert_eq!(log.commits[0].commit_id, third.commit_id);
         assert_eq!(log.commits[1].commit_id, first.commit_id);
-        let log_limited = repo
-            .log_sync(Some("workspace:ws"), 1)
-            .expect("limited log");
+        let log_limited = repo.log_sync(Some("workspace:ws"), 1).expect("limited log");
         assert_eq!(log_limited.commits.len(), 1);
         assert!(log_limited.commits[0]
             .workspaces
@@ -2823,13 +3035,11 @@ mod tests {
                 && item.data.as_deref()
                     == Some(&b"fn main() {\n    println!(\"needle one\");\n    // changed\n}\n"[..])
         }));
-        assert!(items.iter().any(|item| {
-            item.kind == wire::KIND_FILE && item.id == from_hex(&run_id).unwrap()
-        }));
         assert!(items
             .iter()
-            .any(|item| item.kind == wire::KIND_SYMLINK
-                && item.id == from_hex(link.id.as_deref().unwrap()).unwrap()));
+            .any(|item| { item.kind == wire::KIND_FILE && item.id == from_hex(&run_id).unwrap() }));
+        assert!(items.iter().any(|item| item.kind == wire::KIND_SYMLINK
+            && item.id == from_hex(link.id.as_deref().unwrap()).unwrap()));
         assert!(!items.iter().any(|item| {
             item.kind == wire::KIND_FILE && item.data.as_deref() == Some(updated_readme.as_slice())
         }));
@@ -2842,10 +3052,7 @@ mod tests {
             .prefetch_tree_sync(&PrefetchTreeRequest {
                 rev: "workspace:ws".to_string(),
                 sparse_paths: vec!["src".to_string()],
-                have_ids: vec![
-                    third.commit_id.clone(),
-                    link.id.clone().unwrap(),
-                ],
+                have_ids: vec![third.commit_id.clone(), link.id.clone().unwrap()],
             })
             .expect("prefetch with have ids");
         assert!(!skipped.1.is_empty());
@@ -2878,11 +3085,7 @@ mod tests {
         let one = repo
             .snapshot_workspace_sync(
                 "ws",
-                &snapshot_request(
-                    Some(0),
-                    Some("one"),
-                    vec![upsert("a.txt", b"alpha\n")],
-                ),
+                &snapshot_request(Some(0), Some("one"), vec![upsert("a.txt", b"alpha\n")]),
                 &ws_auth,
             )
             .expect("ws snapshot one");
@@ -2915,7 +3118,10 @@ mod tests {
                 .unwrap()
                 .parent_ids()[0]
                 .hex(),
-            repo.resolve_rev_to_commit("workspace:other").unwrap().id().hex()
+            repo.resolve_rev_to_commit("workspace:other")
+                .unwrap()
+                .id()
+                .hex()
         );
 
         let two = repo
@@ -2933,11 +3139,7 @@ mod tests {
         assert_eq!(two.shard_version, 3);
         repo.snapshot_workspace_sync(
             "ws",
-            &snapshot_request(
-                Some(3),
-                None,
-                vec![upsert("b.txt", b"beta\n")],
-            ),
+            &snapshot_request(Some(3), None, vec![upsert("b.txt", b"beta\n")]),
             &ws_auth,
         )
         .expect("ws snapshot two");
@@ -2958,7 +3160,10 @@ mod tests {
             .expect("log after describe");
         assert_eq!(log.commits[0].description, "described");
         assert_eq!(log.commits[0].change_id, two.change_id);
-        assert_eq!(repo.read_file_sync("workspace:ws", "b.txt").unwrap().3, b"beta\n");
+        assert_eq!(
+            repo.read_file_sync("workspace:ws", "b.txt").unwrap().3,
+            b"beta\n"
+        );
 
         let squashed = repo
             .squash_workspace_sync(
@@ -2988,9 +3193,18 @@ mod tests {
         );
         assert_eq!(
             squashed_commit.parent_ids()[0].hex(),
-            repo.resolve_rev_to_commit("workspace:other").unwrap().id().hex()
+            repo.resolve_rev_to_commit("workspace:other")
+                .unwrap()
+                .id()
+                .hex()
         );
-        assert_ne!(squashed_commit.id().hex(), repo.resolve_rev_to_commit("workspace:other").unwrap().id().hex());
+        assert_ne!(
+            squashed_commit.id().hex(),
+            repo.resolve_rev_to_commit("workspace:other")
+                .unwrap()
+                .id()
+                .hex()
+        );
     }
 
     #[test]
@@ -3063,7 +3277,9 @@ mod tests {
         );
         cold.delete_bookmark_sync("ws/task-1", &PublishAuthority::Admin)
             .expect("delete bookmark");
-        let after_delete = cold.list_bookmarks_sync().expect("list bookmarks after delete");
+        let after_delete = cold
+            .list_bookmarks_sync()
+            .expect("list bookmarks after delete");
         assert!(!after_delete
             .bookmarks
             .iter()
@@ -3089,7 +3305,10 @@ mod tests {
                 &snapshot_request(
                     Some(0),
                     Some("base"),
-                    vec![upsert("main.txt", b"base\n"), upsert("shared.txt", b"shared\n")],
+                    vec![
+                        upsert("main.txt", b"base\n"),
+                        upsert("shared.txt", b"shared\n"),
+                    ],
                 ),
                 &admin,
             )
@@ -3159,7 +3378,10 @@ mod tests {
                 &admin,
             )
             .expect("clean land");
-        assert_eq!(clean_land.previous_commit_id, Some(base_resp.commit_id.clone()));
+        assert_eq!(
+            clean_land.previous_commit_id,
+            Some(base_resp.commit_id.clone())
+        );
         assert_ne!(clean_land.landed_commit_id, clean_resp.commit_id);
         assert!(!clean_land.has_conflict);
         assert!(clean_land.conflicted_paths.is_empty());
@@ -3194,11 +3416,7 @@ mod tests {
         .expect("conflict workspace initial snapshot");
         repo.snapshot_workspace_sync(
             "conflict-ws",
-            &snapshot_request(
-                Some(1),
-                None,
-                vec![upsert("main.txt", b"conflicting\n")],
-            ),
+            &snapshot_request(Some(1), None, vec![upsert("main.txt", b"conflicting\n")]),
             &admin,
         )
         .expect("conflict snapshot");
@@ -3276,6 +3494,39 @@ mod tests {
         assert_eq!(
             cold.resolve_rev_to_commit("main").unwrap().id().hex(),
             cold_land.landed_commit_id
+        );
+    }
+
+    #[test]
+    fn full_commit_id_takes_precedence_over_bookmark_with_same_name() {
+        let root = TestTempDir::new("full-commit-id-precedence");
+        let spec = bucket_spec(root.path());
+        let settings = test_settings();
+        let repo = open_repo(&settings, root.path().join("cache"), &spec);
+        let admin = PublishAuthority::Admin;
+
+        let commit_a = repo
+            .snapshot_workspace_sync(
+                "ws-a",
+                &snapshot_request(Some(0), Some("commit a"), vec![upsert("a.txt", b"alpha")]),
+                &admin,
+            )
+            .unwrap();
+        let commit_b = repo
+            .snapshot_workspace_sync(
+                "ws-b",
+                &snapshot_request(Some(0), Some("commit b"), vec![upsert("b.txt", b"beta")]),
+                &admin,
+            )
+            .unwrap();
+
+        repo.set_bookmark_sync(&commit_a.commit_id, &commit_b.commit_id, &admin)
+            .unwrap();
+        let resolved = repo.resolve_rev_to_commit(&commit_a.commit_id).unwrap();
+        assert_eq!(resolved.id().hex(), commit_a.commit_id);
+        assert_eq!(
+            repo.read_file_sync(&commit_a.commit_id, "a.txt").unwrap().3,
+            b"alpha"
         );
     }
 }

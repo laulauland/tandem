@@ -32,16 +32,16 @@ mod daemon_lifecycle;
 mod file_batching;
 #[path = "integration/fixture_readiness.rs"]
 mod fixture_readiness;
+#[path = "integration/forge_lifecycle.rs"]
+mod forge_lifecycle;
+#[path = "integration/forge_v2.rs"]
+mod forge_v2;
 #[path = "integration/git_round_trip.rs"]
 mod git_round_trip;
 #[path = "integration/github_mirror.rs"]
 mod github_mirror;
 #[path = "integration/handshake.rs"]
 mod handshake;
-#[path = "integration/forge_lifecycle.rs"]
-mod forge_lifecycle;
-#[path = "integration/forge_v2.rs"]
-mod forge_v2;
 #[path = "integration/http_api.rs"]
 mod http_api;
 #[path = "integration/log_streaming.rs"]

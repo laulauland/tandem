@@ -70,21 +70,25 @@ To scope CI runners to specific repositories explicitly, add a
 ## Report and query CI checks
 
 Report check lifecycle transitions (`queued`, `running`, `passed`, `failed`,
-`cancelled`) against any revision or agent workspace:
+`cancelled`) against any revision or agent workspace. Resolve the revision once
+and use the returned IDs for the whole run. These examples use `jq` to read the
+IDs from JSON.
 
 ```bash
-td checks report \
+RUN=$(td checks report \
   --server https://forge.tailnet.ts.net/monorepo \
   --name unit \
   --status running \
-  --rev workspace:agent-api
+  --rev workspace:agent-api --json)
+CHANGE_ID=$(jq -er '.changeId' <<< "$RUN")
+COMMIT_ID=$(jq -er '.commitId' <<< "$RUN")
 
-# After tests finish:
+# After testing "$COMMIT_ID":
 td checks report \
   --server https://forge.tailnet.ts.net/monorepo \
   --name unit \
   --status passed \
-  --rev workspace:agent-api \
+  --change-id "$CHANGE_ID" --commit-id "$COMMIT_ID" \
   --summary "142 tests passed" \
   --duration-ms 4820 \
   --url https://ci.example.net/runs/412
@@ -100,6 +104,9 @@ td checks list --server https://forge.tailnet.ts.net/monorepo --rev main --json
 
 ## Integrate with CI pipelines
 
+The Bash runner measures whole seconds and converts them to milliseconds for
+the check report.
+
 ```bash tab="Tailnet runner"
 #!/usr/bin/env bash
 set -euo pipefail
@@ -108,20 +115,26 @@ SERVER="https://forge.tailnet.ts.net/monorepo"
 REV="${1:-workspace:agent-api}"
 CHECK="unit-api"
 
-td checks report --server "$SERVER" --name "$CHECK" --status running --rev "$REV"
+RUN=$(td checks report --server "$SERVER" --name "$CHECK" --status running --rev "$REV" --json)
+CHANGE_ID=$(jq -er '.changeId' <<< "$RUN")
+COMMIT_ID=$(jq -er '.commitId' <<< "$RUN")
 
 rm -rf ./ci-work
-td checkout "$SERVER" ./ci-work --rev "$REV" --sparse services/api
+CHECKOUT=$(td checkout "$SERVER" ./ci-work --rev "$COMMIT_ID" --sparse services/api --json)
+if [ "$(jq -er '.commitId' <<< "$CHECKOUT")" != "$COMMIT_ID" ] || [ "$(jq -er '.changeId' <<< "$CHECKOUT")" != "$CHANGE_ID" ]; then
+  echo "error: checkout resolved a different commit than $COMMIT_ID" >&2
+  exit 1
+fi
 
-start_ms=$(date +%s%3N)
+start=$SECONDS
 if (cd ./ci-work/services/api && cargo test); then
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( (SECONDS - start) * 1000 ))
   td checks report --server "$SERVER" --name "$CHECK" --status passed \
-    --rev "$REV" --duration-ms "$elapsed"
+    --change-id "$CHANGE_ID" --commit-id "$COMMIT_ID" --duration-ms "$elapsed"
 else
-  elapsed=$(( $(date +%s%3N) - start_ms ))
+  elapsed=$(( (SECONDS - start) * 1000 ))
   td checks report --server "$SERVER" --name "$CHECK" --status failed \
-    --rev "$REV" --duration-ms "$elapsed"
+    --change-id "$CHANGE_ID" --commit-id "$COMMIT_ID" --duration-ms "$elapsed"
   exit 1
 fi
 ```
@@ -156,11 +169,15 @@ jobs:
           TANDEM_REPO: https://forge.tailnet.ts.net/monorepo
           REV: ${{ inputs.rev }}
         run: |
-          td checkout "$TANDEM_REPO" ./work --rev "$REV" --sparse services/api
+          CHECKOUT=$(td checkout "$TANDEM_REPO" ./work --rev "$REV" --sparse services/api --json)
+          CHANGE_ID=$(jq -er '.changeId' <<< "$CHECKOUT")
+          COMMIT_ID=$(jq -er '.commitId' <<< "$CHECKOUT")
           if (cd ./work/services/api && cargo test); then
-            td checks report --server "$TANDEM_REPO" --name api-tests --status passed --rev "$REV"
+            td checks report --server "$TANDEM_REPO" --name api-tests --status passed \
+              --change-id "$CHANGE_ID" --commit-id "$COMMIT_ID"
           else
-            td checks report --server "$TANDEM_REPO" --name api-tests --status failed --rev "$REV"
+            td checks report --server "$TANDEM_REPO" --name api-tests --status failed \
+              --change-id "$CHANGE_ID" --commit-id "$COMMIT_ID"
             exit 1
           fi
 ```
@@ -180,7 +197,8 @@ for await (const event of repo.events()) {
       commitId: event.commitId,
       status: "queued",
     });
-    // Trigger your runner with `td checkout ... --rev workspace:${event.workspace} --sparse ...`
+    // Trigger your runner with `td checkout ... --rev ${event.commitId} --sparse ... --json`
+    // and verify the returned commitId and changeId match the event before reporting results.
   }
 }
 ```

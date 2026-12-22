@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::storage_v2::KIND_OPERATION;
 use super::{
     decode_operation_with_id, decode_view_with_id, from_hex, head_ids_for_wire, to_hex,
     write_bytes_if_missing, HeadsMetadata, Repository, UpdateResult, RAW_GIT_COMMIT_MAGIC,
@@ -102,10 +103,8 @@ pub(super) struct BootReplay {
     pub entries: u64,
     /// How long the whole recovery took.
     pub millis: u64,
-    /// Whether the local repo was materialized from a Storage v2 checkpoint.
+    /// Whether startup installed a Storage v2 checkpoint catalog.
     pub checkpoint_loaded: bool,
-    /// The checkpoint id loaded at startup, if any.
-    pub checkpoint_id: Option<String>,
 }
 
 /// How much decoded WAL the replay may hold between reading an entry and
@@ -194,11 +193,22 @@ impl DurableOps {
 /// content rather than to request count.
 pub(super) struct PendingBlobs {
     records: Vec<wal::WalRecord>,
-    staged: HashSet<Vec<u8>>,
+    staged: HashSet<(u8, Vec<u8>)>,
     bytes: usize,
     encoded_bytes: usize,
     encoded_limit: usize,
     host_budget: Arc<StagingBudget>,
+}
+
+fn record_kind_key(kind: wal::RecordKind) -> u8 {
+    match kind {
+        wal::RecordKind::File => 1,
+        wal::RecordKind::Symlink => 2,
+        wal::RecordKind::Tree => 3,
+        wal::RecordKind::Commit => 4,
+        wal::RecordKind::View => 5,
+        wal::RecordKind::Operation => 6,
+    }
 }
 
 pub const HOST_STAGING_MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -220,7 +230,7 @@ impl Default for StagingBudget {
 impl StagingBudget {
     fn reserve(&self, bytes: usize) -> Result<()> {
         self.bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|next| *next <= self.limit)
@@ -315,7 +325,8 @@ impl PendingBlobs {
 
     /// Accept a newly written object. Fails once the buffer is over its cap.
     pub(super) fn stage(&mut self, record: wal::WalRecord) -> Result<()> {
-        if self.staged.contains(&record.id) {
+        let key = (record_kind_key(record.kind), record.id.clone());
+        if self.staged.contains(&key) {
             return Ok(());
         }
         let encoded_bytes = 1usize
@@ -341,7 +352,8 @@ impl PendingBlobs {
     }
 
     fn accept(&mut self, record: wal::WalRecord) {
-        if !self.staged.insert(record.id.clone()) {
+        let key = (record_kind_key(record.kind), record.id.clone());
+        if !self.staged.insert(key) {
             return;
         }
         let before = self.bytes;
@@ -375,7 +387,8 @@ impl PendingBlobs {
 
     fn committed(&mut self, records: &[wal::WalRecord]) {
         for record in records {
-            if object_kind_for_record(record.kind).is_some() && self.staged.remove(&record.id) {
+            let key = (record_kind_key(record.kind), record.id.clone());
+            if object_kind_for_record(record.kind).is_some() && self.staged.remove(&key) {
                 self.bytes -= record.data.len();
                 self.encoded_bytes -= 1 + 4 + record.id.len() + 4 + record.data.len();
                 self.host_budget.release(record.data.len());
@@ -807,9 +820,8 @@ impl Repository {
                     version,
                     "index CAS conflict while mirroring reconciled heads"
                 );
-                if let Err(err) = self.reload_index() {
-                    tracing::warn!(error = %err, "could not reload the index object");
-                }
+                // Keep the old etag. The next publish must conflict and adopt
+                // the winner's heads before it can replace the index.
             }
             Err(err) => {
                 tracing::warn!(version, error = %err, "could not mirror reconciled heads to the index");
@@ -843,7 +855,8 @@ impl Repository {
         let mut version = metadata.version;
         let mut workspace_heads = metadata.workspace_heads;
 
-        if let Some(index) = self.reload_index()? {
+        if let Some((bytes, etag)) = self.bucket.get_with_etag(wal::INDEX_KEY)? {
+            let index = wal::IndexObject::decode(&bytes)?;
             if index.version > version {
                 // If the adoption fails, do not take the version: reporting the
                 // stale one costs another retry, and losing a head costs the
@@ -864,6 +877,8 @@ impl Repository {
                     "adopted the bucket index after a conflict"
                 );
             }
+            // Never authorize a retry against heads we failed to materialize.
+            self.set_index_etag(Some(etag))?;
         }
 
         let heads = self.read_jj_op_heads()?;
@@ -990,23 +1005,60 @@ impl Repository {
         self.op_store_path.join("operations").join(op_hex).exists()
     }
 
-    /// Read one operation's WAL entry out of the bucket.
-    fn fetch_wal_entry(&self, op_hex: &str) -> Result<wal::WalEntry> {
-        let key = wal::wal_key(op_hex);
+    // Compacted ancestors need no local files. DemandPagedOpStore serves
+    // them from the catalog, but verify both identities before stopping replay.
+    fn operation_is_replay_boundary(&self, op_hex: &str) -> Result<bool> {
+        if self.operation_is_local(op_hex) {
+            return Ok(true);
+        }
+        let id = from_hex(op_hex)?;
+        if !self.catalog.contains(KIND_OPERATION, &id) {
+            return Ok(false);
+        }
         let bytes = self
+            .catalog
+            .fetch(KIND_OPERATION, &id)?
+            .with_context(|| format!("checkpoint is missing operation {op_hex}"))?;
+        let (actual, operation) = decode_operation_with_id(&bytes)
+            .with_context(|| format!("decode checkpoint operation {op_hex}"))?;
+        anyhow::ensure!(actual == id, "checkpoint operation does not match {op_hex}");
+        let view_id = operation.view_id.as_bytes();
+        if view_id.iter().any(|&byte| byte != 0) {
+            let (actual, _) = decode_view_with_id(&self.get_view_sync(view_id)?)
+                .with_context(|| format!("decode view for checkpoint operation {op_hex}"))?;
+            anyhow::ensure!(
+                actual == view_id,
+                "checkpoint view does not match operation {op_hex}"
+            );
+        }
+        Ok(true)
+    }
+
+    pub(super) fn read_wal_entry(&self, key: &str, op_hex: &str) -> Result<Option<wal::WalEntry>> {
+        let Some(bytes) = self
             .bucket
-            .get(&key)
+            .get(key)
             .with_context(|| format!("read WAL entry {key}"))?
-            .ok_or_else(|| {
-                anyhow!(
-                    "WAL entry {key} is missing from the bucket, so the operation history has a \
-                     gap the local repo cannot be rebuilt across"
-                )
-            })?;
-        tracing::debug!(op_id = %op_hex, bytes = bytes.len(), "replaying a WAL entry");
+        else {
+            return Ok(None);
+        };
+        tracing::debug!(op_id = %op_hex, bytes = bytes.len(), "reading a WAL entry");
         let entry =
             wal::WalEntry::decode(&bytes).with_context(|| format!("decode WAL entry {key}"))?;
         validate_wal_entry(op_hex, &entry).with_context(|| format!("validate WAL entry {key}"))?;
+        Ok(Some(entry))
+    }
+
+    /// Read one operation's WAL entry out of the bucket.
+    fn fetch_wal_entry(&self, op_hex: &str) -> Result<wal::WalEntry> {
+        let key = wal::wal_key(op_hex);
+        let entry = self.read_wal_entry(&key, op_hex)?.ok_or_else(|| {
+            anyhow!(
+                "WAL entry {key} is missing from the bucket, so the operation history has a \
+                 gap the local repo cannot be rebuilt across"
+            )
+        })?;
+        tracing::debug!(op_id = %op_hex, "replaying a WAL entry");
         Ok(entry)
     }
 
@@ -1043,7 +1095,7 @@ impl Repository {
                     if is_root_operation_hex(&hex) || !seen.insert(hex.clone()) {
                         continue;
                     }
-                    if hex != head_hex && self.operation_is_local(&hex) {
+                    if hex != head_hex && self.operation_is_replay_boundary(&hex)? {
                         continue;
                     }
                     let entry = self
@@ -1163,7 +1215,15 @@ impl Repository {
         Ok(replayed)
     }
 
-    /// Drop the operation this boot's own repo init minted.
+    fn has_unretired_bootstrap_heads(&self) -> Result<bool> {
+        Ok(!self
+            .bootstrap_op_heads
+            .lock()
+            .map_err(|e| anyhow!("bootstrap heads lock: {e}"))?
+            .is_empty())
+    }
+
+    /// Drop the operation local repo init minted, even on an earlier boot.
     ///
     /// Materializing on an empty disk starts by creating a colocated repo, and
     /// creating one mints an "initialize repo" operation whose id is new every
@@ -1175,12 +1235,12 @@ impl Repository {
     /// audit trail invariant 7 rests on — would carry an entry that never
     /// happened.
     ///
-    /// Only heads this process minted at init are ever retired, and only once
+    /// Only heads recorded at init are ever retired, and only once
     /// the bucket's own heads are on disk to take their place. A head that came
     /// from anywhere else is another writer's, and dropping one of those is
     /// last-writer-wins, against invariant 6.
     fn retire_bootstrap_heads(&self, index: &wal::IndexObject) -> Result<()> {
-        let mut bootstrap_op_heads = self
+        let bootstrap_op_heads = self
             .bootstrap_op_heads
             .lock()
             .map_err(|e| anyhow!("bootstrap heads lock: {e}"))?;
@@ -1193,8 +1253,9 @@ impl Repository {
             .filter(|hex| !named.contains(hex.as_str()))
             .map(|hex| from_hex(hex).map(OperationId::new))
             .collect::<Result<Vec<_>>>()?;
+        drop(bootstrap_op_heads);
         if stale.is_empty() {
-            return Ok(());
+            return self.clear_bootstrap_heads();
         }
 
         // Retiring a head takes a head to retire it in favour of, and it has to
@@ -1216,6 +1277,14 @@ impl Repository {
             retired = stale.len(),
             "retired the operations this boot's repo init minted"
         );
+        self.clear_bootstrap_heads()
+    }
+
+    pub(super) fn clear_bootstrap_heads(&self) -> Result<()> {
+        let mut bootstrap_op_heads = self
+            .bootstrap_op_heads
+            .lock()
+            .map_err(|e| anyhow!("bootstrap heads lock: {e}"))?;
         match std::fs::remove_file(self.tandem_dir.join("bootstrap-heads.json")) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1244,27 +1313,27 @@ impl Repository {
     pub(super) fn recover_from_bucket(&self) -> Result<()> {
         let started = Instant::now();
         let mut local = self.read_heads_metadata()?;
-        let index = self.reload_index()?;
         let mut replay = BootReplay::default();
 
-        let mut restored_checkpoint = false;
-        if self.bootstrapped {
-            if let Some(manifest_bytes) = self
-                .bucket
-                .get(super::storage_v2::MANIFEST_KEY)
-                .context("read Storage v2 manifest")?
-            {
-                let manifest = super::storage_v2::StorageManifest::decode(&manifest_bytes)?;
-                self.restore_from_checkpoint(&manifest)?;
-                replay.checkpoint_loaded = true;
-                replay.checkpoint_id = Some(manifest.checkpoint_id.clone());
+        if let Some(manifest_bytes) = self
+            .bucket
+            .get(super::storage_v2::MANIFEST_KEY)
+            .context("read Storage v2 manifest")?
+        {
+            let manifest = super::storage_v2::StorageManifest::decode(&manifest_bytes)?;
+            let payload = self.load_checkpoint_catalog(&manifest)?;
+            replay.checkpoint_loaded = true;
+            // A stale disk may be behind the oldest remaining WAL entry.
+            // Never rewind a warm repo that already reached this checkpoint.
+            let incomplete_bootstrap = self.bootstrapped || self.has_unretired_bootstrap_heads()?;
+            if incomplete_bootstrap || payload.version > local.version {
+                self.restore_from_checkpoint(&payload)?;
                 local = self.read_heads_metadata()?;
-                restored_checkpoint = true;
             }
         }
 
-        let Some(index) = index else {
-            if !restored_checkpoint {
+        let Some(index) = self.reload_index()? else {
+            if !replay.checkpoint_loaded {
                 // Fresh bucket. Seed it from local state so the first publish has
                 // something to compare against.
                 self.seed_bucket_from_local(&local)?;
@@ -1275,7 +1344,8 @@ impl Repository {
             return Ok(());
         };
 
-        if index.version > local.version || (self.bootstrapped && !restored_checkpoint) {
+        let incomplete_bootstrap = self.bootstrapped || self.has_unretired_bootstrap_heads()?;
+        if index.version > local.version || (incomplete_bootstrap && !replay.checkpoint_loaded) {
             // A repo that was just created has no history at all, so its
             // version-0 metadata says nothing about what the bucket holds: the
             // comparison that guards a warm boot would read an empty disk as
@@ -1351,11 +1421,14 @@ impl Repository {
 
         if !self.republish_local_heads(local)? {
             tracing::warn!("could not seed the bucket index; another writer got there first");
-            self.reload_index()?;
+            if let Some(index) = self.reload_index()? {
+                self.adopt_index(&index)?;
+            }
         } else {
             for publish in pending_publishes {
                 publish.mark_index_committed()?;
             }
+            self.clear_bootstrap_heads()?;
         }
         Ok(())
     }
@@ -1875,7 +1948,10 @@ mod tests {
         pending.committed(&published);
         assert_eq!(pending.bytes, 5);
         assert_eq!(pending.records, vec![blob(2, 5)]);
-        assert_eq!(pending.staged, HashSet::from([vec![2]]));
+        assert_eq!(
+            pending.staged,
+            HashSet::from([(record_kind_key(wal::RecordKind::File), vec![2])])
+        );
     }
 
     /// A cold boot walks the whole history, and a WAL entry carries content.

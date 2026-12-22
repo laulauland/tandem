@@ -3054,7 +3054,6 @@ dependencies = [
  "jj-tandem-storage",
  "libc",
  "prost",
- "rand 0.9.5",
  "reqwest",
  "ring",
  "serde",

@@ -223,7 +223,7 @@ pub fn init_tandem_workspace(
 }
 
 /// Validate sparse paths before any local file or network work happens.
-pub(crate) fn parse_sparse_paths(sparse_paths: &[String]) -> Result<Vec<RepoPathBuf>> {
+pub fn parse_sparse_paths(sparse_paths: &[String]) -> Result<Vec<RepoPathBuf>> {
     let mut parsed = Vec::with_capacity(sparse_paths.len());
     for raw in sparse_paths {
         if raw.is_empty() {

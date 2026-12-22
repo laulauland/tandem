@@ -212,7 +212,7 @@ impl FaultPoints {
 
     pub(super) fn take_replay_apply_failure(&self) -> bool {
         self.replay_apply_failures
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -225,7 +225,7 @@ impl FaultPoints {
 
     pub(super) fn take_index_write_failure(&self) -> bool {
         self.index_write_failures
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_sub(1)
             })
             .is_ok()

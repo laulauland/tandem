@@ -30,8 +30,10 @@ def validate(metadata, expected_version=None):
     if set(published) != set(DEPENDENCIES):
         raise ValueError("publishable package set differs from the approved workspace boundaries")
     cli = packages["jj-tandem"]
-    if not any(t["name"] == "tandem" and "bin" in t["kind"] for t in cli["targets"]):
-        raise ValueError("jj-tandem must own the tandem binary")
+    binaries = {t["name"] for t in cli["targets"] if "bin" in t["kind"]}
+    for name in ("tandem", "td"):
+        if name not in binaries:
+            raise ValueError(f"jj-tandem must own the {name} binary")
     version = expected_version or cli["version"]
     if not version.startswith("0."):
         raise ValueError("Tandem remains pre-1.0")

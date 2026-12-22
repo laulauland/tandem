@@ -30,11 +30,9 @@ active hosts against the same bucket:
 4. Keep the old host fenced until the replacement accepts and recovers a new
    publish. Apply the same gate before rollback.
 
-Before admitting clients, create and access-test a dedicated S3 bucket (no
-external lifecycle or expiration rules; reclaim space only with `td repo compact
---gc`), run `tandem serve --auth tailscale` (use `--auth none` only for isolated
-loopback testing), and configure `tandem.dev/cap/forge` grants. Do not place a
-dev filesystem bucket inside the server repo.
+Before admitting clients, test access to the dedicated S3 bucket, run the
+forge with Tailscale authentication, and configure `tandem.dev/cap/forge`
+grants. Keep development filesystem buckets outside the server repo.
 
 ## Workspace access
 
@@ -77,14 +75,18 @@ Check `td repo status` or `GET /api/storage` before and after maintenance. Tune
 the NVMe cache via `TANDEM_NVME_CACHE_MAX_BYTES` (bytes, default 2 GiB) in the
 service environment with headroom for other disk users.
 
-Run `td repo compact` (admin) or `POST /api/compact` to pack reachable objects
-into a compressed segment, write a checkpoint, and update the checkpoint
-manifest. Add `--gc` (`{"gc": true}`) to sweep stale segments, checkpoints, and
-WAL entries after the new manifest is durable. Compaction is safe while serving;
-prefer a low-traffic window and verify `checkpointLoaded` and `replayedEntries`
-on the next cold restart. Set `TANDEM_COMPACT_INTERVAL_SECS` (or
-`--compact-interval-secs`) for automatic background compaction with `--gc` on
-repositories with new publishes, WAL entries, or unpacked shards (`0` disables).
+By default the forge checks hourly (3600 seconds) for repositories with new
+publishes, WAL entries, or unpacked shards and runs compaction with garbage
+collection (GC) where needed. Set `TANDEM_COMPACT_INTERVAL_SECS` or
+`--compact-interval-secs` to change the interval in seconds. Set it to `0` to
+disable automatic maintenance. Restart the service after changing its environment.
+
+For manual maintenance, run `td repo compact` (admin) or `POST /api/compact`
+to pack reachable objects into a compressed segment, write a checkpoint, and
+update the checkpoint manifest. Add `--gc` (`{"gc": true}`) to sweep superseded
+checkpoints and covered WAL entries after the new manifest is durable.
+Compaction is safe while serving. Prefer a low-traffic window and verify
+`checkpointLoaded` and `replayedEntries` on the next cold restart.
 Never delete bucket objects or apply lifecycle rules outside this protocol.
 
 - `td repo import`: uploads a local Git bundle by default (`--server-local` for
@@ -105,10 +107,10 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
 Replicate or version the bucket. A consistent recovery point requires the head
 index, checkpoint manifest with its active checkpoint, live segments, newer WAL
 entries, and workspace shard metadata/bundles together. Because WAL writes
-precede index updates, prefer versioning/snapshots or pause publishes and
-compaction during manual copies. Mark-before-sweep GC removes stale objects
-only after publishing the new manifest, keeping older versioned snapshots
-consistent.
+precede index updates, prefer versioning or snapshots. For manual copies,
+stop the forge to pause publishes and automatic compaction. Mark-before-sweep
+GC removes stale objects only after publishing the new manifest, keeping older
+versioned snapshots consistent.
 
 Back up `/etc/tandem/host.env`, `/var/lib/tandem` (`github-app.pem` and
 `github-app.json`, or `/etc/tandem/github-app.pem` if using the env override),
@@ -135,8 +137,8 @@ checkpoint), and idempotent. Confirm with `GET /api/storage`.
 
 ## Respond to suspected bucket damage
 
-Stop writers first; do not delete, rename, compact, or overwrite objects while
-diagnosing. Snapshot or version the affected prefix and keep server logs and
+Stop the forge and all other writers first. Do not delete, rename, compact,
+or overwrite objects while diagnosing. Snapshot or version the affected prefix and keep server logs and
 the local materialization.
 
 - A missing index loses the authoritative head set even if WAL entries remain.

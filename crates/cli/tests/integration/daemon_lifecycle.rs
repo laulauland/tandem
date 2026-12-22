@@ -96,20 +96,10 @@ fn a_signal_does_not_undo_the_work_before_it() {
     std::fs::create_dir_all(&workspace_dir).unwrap();
 
     let addr = common::free_addr();
-    let mut server = common::spawn_server_with_args_and_env(
-        &server_repo,
-        &addr,
-        &[],
-        &[],
-        &home,
-    );
+    let mut server = common::spawn_server_with_args_and_env(&server_repo, &addr, &[], &[], &home);
     common::wait_for_server(&addr, &mut server);
 
-    let init = common::run_tandem_in(
-        &workspace_dir,
-        &["init", "--server", &addr, "."],
-        &home,
-    );
+    let init = common::run_tandem_in(&workspace_dir, &["init", "--server", &addr, "."], &home);
     common::assert_ok(&init, "tandem init");
 
     std::fs::write(workspace_dir.join("test.txt"), b"shutdown test\n").unwrap();
@@ -137,13 +127,7 @@ fn a_signal_does_not_undo_the_work_before_it() {
     );
 
     // Restart and ask again: what was acknowledged is still there.
-    let mut server = common::spawn_server_with_args_and_env(
-        &server_repo,
-        &addr,
-        &[],
-        &[],
-        &home,
-    );
+    let mut server = common::spawn_server_with_args_and_env(&server_repo, &addr, &[], &[], &home);
     common::wait_for_server(&addr, &mut server);
     let _ = common::run_tandem_in(&workspace_dir, &["workspace", "update-stale"], &home);
     let cat = common::run_tandem_in(

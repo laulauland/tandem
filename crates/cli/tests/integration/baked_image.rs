@@ -141,13 +141,7 @@ fn clone_named_workspace_with(
     let dir = fx.dir(dir_name);
     let out = common::run_tandem_in_with_env(
         &dir,
-        &[
-            "clone",
-            &fx.addr,
-            ".",
-            "--workspace",
-            workspace,
-        ],
+        &["clone", &fx.addr, ".", "--workspace", workspace],
         env,
         &fx.home,
     );

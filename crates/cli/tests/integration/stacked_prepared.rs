@@ -45,7 +45,7 @@ impl Host {
                     if request.method() == axum::http::Method::POST
                         && matches!(request.uri().path(), "/api/publish" | "/api/heads")
                         && gate
-                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                             .is_ok()
                     {
                         tokio::time::timeout(Duration::from_secs(15), barrier.wait())
@@ -108,12 +108,11 @@ fn overlap(rebase: bool, _a_first: bool) {
     let home = common::isolated_home(temporary.path());
     let host = Host::start(temporary.path());
     let admin = TandemClient::connect_with_cache(&host.addr, &[], None, None).unwrap();
-    let settings =
-        jj_lib::settings::UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .unwrap();
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .unwrap();
     let mut roots = Vec::new();
     for name in ["a", "b"] {
         let root = temporary.path().join(name);

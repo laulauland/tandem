@@ -40,7 +40,6 @@ clap = { version = "4", features = ["derive", "env"] }
 jj-cli = { version = "0.48.0", default-features = false, features = ["git"] }
 notify = "8"
 pollster = "0.4"
-rand = "0.9"
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "registry"] }
 url = "2"

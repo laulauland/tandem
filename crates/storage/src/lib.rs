@@ -455,15 +455,23 @@ fn collect_fs_keys(dir: &Path, root: &Path, keys: &mut Vec<String>) -> Result<()
         };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == ".tandem-bucket-lock" || name.contains(".tmp-") {
-            continue;
-        }
+        // Match only the temporary suffix emitted by write_atomic. Workspace
+        // names may contain ".tmp-" anywhere in the stem.
+        let temporary = name
+            .rsplit_once(".tmp-")
+            .and_then(|(_, suffix)| suffix.split_once('-'))
+            .is_some_and(|(pid, serial)| {
+                pid.parse::<u32>().is_ok() && serial.parse::<u64>().is_ok()
+            });
         let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(anyhow!("inspect {}: {err}", path.display())),
         };
+        if name == ".tandem-bucket-lock" || (!file_type.is_dir() && temporary) {
+            continue;
+        }
         if file_type.is_dir() {
             collect_fs_keys(&path, root, keys)?;
         } else {
@@ -499,17 +507,16 @@ fn validate_key(key: &str) -> Result<()> {
     if key.is_empty() {
         bail!("empty bucket key");
     }
-    if key.starts_with('/') || key.contains("..") || key.contains('\\') {
+    if key.contains(['\\', '\0']) || key.split('/').any(|part| matches!(part, "" | "." | "..")) {
         bail!("unsafe bucket key: {key}");
     }
     Ok(())
 }
 
 fn validate_prefix(prefix: &str) -> Result<()> {
-    if !prefix.is_empty()
-        && (prefix.starts_with('/') || prefix.contains("..") || prefix.contains('\\'))
-    {
-        bail!("unsafe bucket prefix: {prefix}");
+    if !prefix.is_empty() {
+        validate_key(prefix.strip_suffix('/').unwrap_or(prefix))
+            .with_context(|| format!("unsafe bucket prefix: {prefix}"))?;
     }
     Ok(())
 }
@@ -1087,6 +1094,42 @@ mod tests {
         assert!(store.get("../escape").is_err());
         assert!(store.get("/absolute").is_err());
         assert!(store.get("").is_err());
+    }
+
+    #[test]
+    fn bucket_paths_distinguish_embedded_dots_from_path_components() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsObjectStore::open(tmp.path()).unwrap();
+        // "trailing." is a valid workspace name.
+        let key = "workspaces/trailing..json";
+        store.put_immutable(key, b"saved").unwrap();
+        assert_eq!(store.list_prefix("workspaces/trailing..").unwrap(), [key]);
+        assert_eq!(store.get(key).unwrap().unwrap(), b"saved");
+        for alias in ["workspaces/./a", "workspaces//a", "workspaces/../a", "a/"] {
+            assert!(store.get(alias).is_err(), "{alias}");
+        }
+    }
+
+    #[test]
+    fn filesystem_lists_workspace_keys_containing_temp_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsObjectStore::open(tmp.path()).unwrap();
+        let key = "workspaces/build.tmp-12-34.json";
+        store.put_overwrite(key, b"saved").unwrap();
+        assert_eq!(store.list_prefix("workspaces/").unwrap(), [key]);
+    }
+
+    #[test]
+    fn filesystem_lists_repository_directories_with_temporary_suffixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsObjectStore::open(tmp.path()).unwrap();
+        let key = "repos/build.tmp-12-34/index";
+        store.put_overwrite(key, b"saved").unwrap();
+        store
+            .put_overwrite("repos/build/foo.tmp-12-34", b"temporary")
+            .unwrap();
+        assert_eq!(store.list_prefix("repos/build.tmp-12-34/").unwrap(), [key]);
+        assert_eq!(store.list_prefix("repos/").unwrap(), [key]);
     }
 
     #[test]

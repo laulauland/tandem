@@ -7,6 +7,7 @@ After=network-online.target tailscaled.service
 Type=simple
 User=tandem
 Group=tandem
+Environment=HOME=/var/cache/tandem
 EnvironmentFile=/etc/tandem/host.env
 CacheDirectory=tandem
 CacheDirectoryMode=0700

@@ -14,5 +14,5 @@ pub use watch::run_watch;
 
 pub use workspace_init::{
     clone_tandem_workspace, clone_tandem_workspace_with_options, init_tandem_workspace,
-    user_settings_from_environment, CloneOptions, WorkspaceOrigin,
+    parse_sparse_paths, user_settings_from_environment, CloneOptions, WorkspaceOrigin,
 };

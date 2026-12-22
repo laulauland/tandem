@@ -173,9 +173,9 @@ fn import_object(
             .block_on()?
             .to_bytes(),
         wire::KIND_TREE => {
-            let tree = proto_convert::tree_from_proto(jj_tandem_jj::protos::simple_store::Tree::decode(
-                data.as_slice(),
-            )?);
+            let tree = proto_convert::tree_from_proto(
+                jj_tandem_jj::protos::simple_store::Tree::decode(data.as_slice())?,
+            );
             for entry in tree.entries() {
                 match entry.value() {
                     TreeValue::Tree(id) => {
@@ -226,9 +226,10 @@ fn import_operation(
     for parent in &operation.parents {
         import_operation(client, repo, parent.as_bytes(), seen)?;
     }
-    let view = proto_convert::view_from_proto(jj_tandem_jj::protos::simple_op_store::View::decode(
-        client.get_view(operation.view_id.as_bytes())?.as_slice(),
-    )?)?;
+    let view =
+        proto_convert::view_from_proto(jj_tandem_jj::protos::simple_op_store::View::decode(
+            client.get_view(operation.view_id.as_bytes())?.as_slice(),
+        )?)?;
     for commit in view.head_ids.iter().chain(view.wc_commit_ids.values()) {
         import_object(client, repo, wire::KIND_COMMIT, commit.as_bytes(), seen)?;
     }
@@ -256,9 +257,10 @@ pub fn read_edited_file(client: &TandemClient, commit: &CommitId) -> Result<Vec<
     )?;
     let mut tree_id = commit.root_tree[0].clone();
     for component in ["dir", "edited.txt"] {
-        let tree = proto_convert::tree_from_proto(jj_tandem_jj::protos::simple_store::Tree::decode(
-            client.get_object(wire::KIND_TREE, &tree_id)?.as_slice(),
-        )?);
+        let tree =
+            proto_convert::tree_from_proto(jj_tandem_jj::protos::simple_store::Tree::decode(
+                client.get_object(wire::KIND_TREE, &tree_id)?.as_slice(),
+            )?);
         let value = tree
             .entries()
             .find(|e| e.name().as_internal_str() == component)
@@ -308,10 +310,11 @@ pub fn verify_published(
             )?,
         )?;
         if &id == wanted {
-            let view =
-                proto_convert::view_from_proto(jj_tandem_jj::protos::simple_op_store::View::decode(
+            let view = proto_convert::view_from_proto(
+                jj_tandem_jj::protos::simple_op_store::View::decode(
                     client.get_view(operation.view_id.as_bytes())?.as_slice(),
-                )?)?;
+                )?,
+            )?;
             ensure!(
                 view.wc_commit_ids.get(&WorkspaceNameBuf::from(name)) == Some(commit),
                 "published view identifies a different commit"

@@ -14,12 +14,11 @@ fn repeated_snapshots_scan_a_ten_thousand_file_tree_without_losing_the_final_edi
         )
         .unwrap();
     }
-    let settings =
-        jj_lib::settings::UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .unwrap();
+    let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+        jj_lib::config::StackedConfig::with_defaults(),
+        None,
+    )
+    .unwrap();
     let mut daemon = jj_tandem_workspace::Daemon::open(
         &settings,
         &jj_tandem_workspace::DaemonOptions::new(&workspace),

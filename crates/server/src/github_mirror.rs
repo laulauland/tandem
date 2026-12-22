@@ -7,15 +7,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use jj_tandem_protocol::forge::{
-    validate_github_owner, GitHubAppSource, GitHubAppStatusResponse,
-};
+use jj_tandem_protocol::forge::{validate_github_owner, GitHubAppSource, GitHubAppStatusResponse};
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_repository::InvalidRequest;
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -490,10 +489,7 @@ impl GitHubAppAuth {
         let auth_header = format!("AUTHORIZATION: basic {basic_b64}");
 
         let mut command = Command::new("git");
-        command
-            .arg("--git-dir")
-            .arg(git_dir)
-            .arg("push");
+        command.arg("--git-dir").arg(git_dir).arg("push");
         if force {
             command.arg("--force");
         }
@@ -596,6 +592,7 @@ pub struct GitHubAppSlot {
     api_base: String,
     web_base: String,
     loaded: RwLock<Option<LoadedGitHubApp>>,
+    disconnect_generation: AtomicU64,
     pending_manifests: Mutex<HashMap<String, PendingManifest>>,
     client: reqwest::Client,
 }
@@ -638,6 +635,7 @@ impl GitHubAppSlot {
                 source: GitHubAppSource::Env,
                 metadata,
             })),
+            disconnect_generation: AtomicU64::new(0),
             pending_manifests: Mutex::new(HashMap::new()),
             client: build_http_client_infallible(),
         }
@@ -658,6 +656,7 @@ impl GitHubAppSlot {
             api_base: api_base.trim_end_matches('/').to_string(),
             web_base: web_base.trim_end_matches('/').to_string(),
             loaded: RwLock::new(None),
+            disconnect_generation: AtomicU64::new(0),
             pending_manifests: Mutex::new(HashMap::new()),
             client: build_http_client_infallible(),
         }
@@ -693,6 +692,7 @@ impl GitHubAppSlot {
                     source: GitHubAppSource::Env,
                     metadata,
                 })),
+                disconnect_generation: AtomicU64::new(0),
                 pending_manifests: Mutex::new(HashMap::new()),
                 client,
             });
@@ -739,6 +739,7 @@ impl GitHubAppSlot {
             api_base,
             web_base,
             loaded: RwLock::new(loaded),
+            disconnect_generation: AtomicU64::new(0),
             pending_manifests: Mutex::new(HashMap::new()),
             client,
         })
@@ -812,9 +813,7 @@ impl GitHubAppSlot {
             ));
         }
 
-        let org = org
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+        let org = org.map(str::trim).filter(|value| !value.is_empty());
         if let Some(org_name) = org {
             validate_github_owner(org_name).map_err(invalid_request)?;
         }
@@ -910,7 +909,12 @@ impl GitHubAppSlot {
             return Err(invalid_request("manifest callback state is required"));
         }
 
-        {
+        let start_gen = {
+            // Serialize state consumption with disconnect, without holding locks across HTTP.
+            let _loaded = self
+                .loaded
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
             let mut pending = self
                 .pending_manifests
                 .lock()
@@ -922,7 +926,8 @@ impl GitHubAppSlot {
                     "manifest callback state is invalid, expired, or already used",
                 ));
             }
-        }
+            self.disconnect_generation.load(Ordering::Acquire)
+        };
 
         let url = format!("{}/app-manifests/{code}/conversions", self.api_base);
         let response = self
@@ -981,14 +986,19 @@ impl GitHubAppSlot {
             default_installation_id: None,
             configured_at: now_unix_secs(),
         };
-        let meta_bytes = serde_json::to_vec_pretty(&metadata)
-            .context("encode GitHub App metadata")?;
+        let meta_bytes =
+            serde_json::to_vec_pretty(&metadata).context("encode GitHub App metadata")?;
 
         {
             let mut loaded = self
                 .loaded
                 .write()
                 .unwrap_or_else(|error| error.into_inner());
+            if self.disconnect_generation.load(Ordering::Acquire) != start_gen {
+                return Err(invalid_request(
+                    "GitHub App was disconnected while setup was in progress; restart setup",
+                ));
+            }
             if loaded
                 .as_ref()
                 .is_some_and(|entry| entry.source == GitHubAppSource::Env)
@@ -1026,9 +1036,7 @@ impl GitHubAppSlot {
 
         let auth = self
             .current()
-            .ok_or_else(|| {
-                invalid_request("GitHub App is not configured; complete setup first")
-            })?;
+            .ok_or_else(|| invalid_request("GitHub App is not configured; complete setup first"))?;
 
         let jwt = auth.mint_jwt()?;
         let url = format!("{}/app/installations/{installation_id}", self.api_base);
@@ -1089,15 +1097,14 @@ impl GitHubAppSlot {
                 updated_meta.default_installation_id = Some(installation_id);
                 let meta_bytes = serde_json::to_vec_pretty(&updated_meta)
                     .context("encode GitHub App metadata")?;
-                write_secret_file_atomic(
-                    &self.state_dir.join(GITHUB_APP_META_FILE),
-                    &meta_bytes,
-                )?;
+                write_secret_file_atomic(&self.state_dir.join(GITHUB_APP_META_FILE), &meta_bytes)?;
                 entry.metadata = updated_meta;
             } else {
                 entry.metadata.default_installation_id = Some(installation_id);
             }
-            entry.auth.set_default_installation_id(Some(installation_id));
+            entry
+                .auth
+                .set_default_installation_id(Some(installation_id));
         }
 
         Ok(self.status(None))
@@ -1118,6 +1125,11 @@ impl GitHubAppSlot {
             ));
         }
 
+        self.disconnect_generation.fetch_add(1, Ordering::AcqRel);
+        self.pending_manifests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         for file_name in [GITHUB_APP_PEM_FILE, GITHUB_APP_META_FILE] {
             let path = self.state_dir.join(file_name);
             match std::fs::remove_file(&path) {
@@ -1285,21 +1297,25 @@ fn mirror_error(message: String) -> anyhow::Error {
     anyhow::Error::new(MirrorPushError(message))
 }
 
-async fn read_error_body(response: reqwest::Response, secrets: &[&str]) -> String {
-    let Ok(bytes) = response.bytes().await else {
-        return String::new();
-    };
-    let slice = if bytes.len() > MAX_ERROR_BODY_BYTES {
-        &bytes[..MAX_ERROR_BODY_BYTES]
-    } else {
-        &bytes[..]
-    };
-    let text = String::from_utf8_lossy(slice);
+async fn read_error_body(mut response: reqwest::Response, secrets: &[&str]) -> String {
+    // Never truncate an echoed credential before redacting it. Omit oversized
+    // diagnostics entirely and keep the HTTP status in the caller's error.
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_ERROR_BODY_BYTES - bytes.len() => {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return String::new(),
+        }
+    }
+    let text = redact_secrets(&String::from_utf8_lossy(&bytes), secrets);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         String::new()
     } else {
-        format!(": {}", redact_secrets(trimmed, secrets))
+        format!(": {trimmed}")
     }
 }
 
@@ -1489,7 +1505,9 @@ mod tests {
 
         let err = GitHubAppConfig::from_lookup(|key| match key {
             "TANDEM_GITHUB_APP_ID" => Some("42".to_string()),
-            "TANDEM_GITHUB_APP_PRIVATE_KEY_PATH" => Some("/tmp/does-not-exist-tandem-key.pem".to_string()),
+            "TANDEM_GITHUB_APP_PRIVATE_KEY_PATH" => {
+                Some("/tmp/does-not-exist-tandem-key.pem".to_string())
+            }
             _ => None,
         })
         .unwrap_err();
@@ -1539,6 +1557,16 @@ mod tests {
             let jwt = auth.mint_jwt().expect("mint jwt");
             verify_jwt(&jwt, auth.public_key_der(), 98765);
         }
+    }
+
+    #[tokio::test]
+    async fn error_body_limit_does_not_expose_a_partial_credential() {
+        let marker = "boundary-marker";
+        let prefix = "x".repeat(MAX_ERROR_BODY_BYTES - 8);
+        let response = axum::http::Response::new(format!("{prefix}{marker}"));
+        let detail = read_error_body(response.into(), &[marker]).await;
+        assert!(!detail.contains("boundary"));
+        assert!(detail.len() <= MAX_ERROR_BODY_BYTES + 2);
     }
 
     #[test]
@@ -1652,8 +1680,8 @@ mod tests {
         let n = state.token_hits.fetch_add(1, Ordering::AcqRel) + 1;
         let token = format!("ghs_mock_secret_token_{n}_abcdef");
         *state.last_token.lock().unwrap() = Some(token.clone());
-        let expires_at = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3600))
-            .to_string();
+        let expires_at =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3600)).to_string();
         (
             StatusCode::CREATED,
             Json(serde_json::json!({
@@ -1745,7 +1773,10 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         (
-            [(header::CONTENT_TYPE, "application/x-git-receive-pack-result")],
+            [(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            )],
             output.stdout,
         )
             .into_response()
@@ -1851,10 +1882,7 @@ mod tests {
                 "/app/installations/{installation_id}/access_tokens",
                 post(mock_create_token),
             )
-            .route(
-                "/{owner}/{repo_git}/info/refs",
-                get(mock_git_info_refs),
-            )
+            .route("/{owner}/{repo_git}/info/refs", get(mock_git_info_refs))
             .route(
                 "/{owner}/{repo_git}/git-receive-pack",
                 post(mock_git_receive_pack),
@@ -2066,8 +2094,55 @@ mod tests {
         Json(serde_json::json!({ "id": installation_id })).into_response()
     }
 
+    #[tokio::test]
+    async fn disconnect_invalidates_in_flight_manifest_conversion() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let (pem, _) = generate_rsa_pems();
+        let (started, mut requests) = tokio::sync::mpsc::channel(1);
+        let router = Router::new().route(
+            "/app-manifests/{code}/conversions",
+            post(move || {
+                let started = started.clone();
+                let pem = pem.clone();
+                async move {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    started.send(release).await.unwrap();
+                    wait.await.unwrap();
+                    Json(serde_json::json!({"id": 123, "pem": pem}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let slot = GitHubAppSlot::with_bases(state_dir.clone(), base_url.clone(), base_url);
+        let (action, _) = slot
+            .begin_manifest("https://forge.ts.net", None, None)
+            .unwrap();
+        let state = action.split_once("state=").unwrap().1;
+        let conversion = slot.complete_manifest_callback("valid-code", state);
+        tokio::pin!(conversion);
+        let release = tokio::select! {
+            result = &mut conversion => panic!("conversion returned before disconnect: {result:?}"),
+            request = requests.recv() => request.unwrap(),
+        };
+        assert!(!slot.disconnect().unwrap());
+        release.send(()).unwrap();
+        assert!(conversion
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("disconnected"));
+        assert!(!slot.status(None).configured);
+        assert!(!state_dir.join(GITHUB_APP_PEM_FILE).exists());
+        assert!(!state_dir.join(GITHUB_APP_META_FILE).exists());
+        server.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn manifest_lifecycle_persists_0600_files_verifies_installation_reloads_and_disconnects() {
+    async fn manifest_lifecycle_persists_0600_files_verifies_installation_reloads_and_disconnects()
+    {
         let temp = tempfile::tempdir().unwrap();
         let state_dir = temp.path().join("state");
         let (pkcs8_pem, _) = generate_rsa_pems();
@@ -2118,7 +2193,9 @@ mod tests {
                 Some("  My!App@Name-With-More-Than-Thirty-Four-Chars  "),
             )
             .unwrap();
-        assert!(action_url.starts_with(&format!("{base_url}/organizations/acme/settings/apps/new?state=")));
+        assert!(action_url.starts_with(&format!(
+            "{base_url}/organizations/acme/settings/apps/new?state="
+        )));
         let state = action_url.split("state=").nth(1).unwrap().to_string();
         assert_eq!(state.len(), 32);
         let name = manifest["name"].as_str().unwrap();
@@ -2127,9 +2204,18 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-')));
         assert_eq!(manifest["url"], "https://forge.ts.net");
-        assert_eq!(manifest["redirect_url"], "https://forge.ts.net/api/github/callback");
-        assert_eq!(manifest["setup_url"], "https://forge.ts.net/api/github/installed");
-        assert_eq!(manifest["hook_attributes"]["url"], "https://forge.ts.net/api/github/webhook");
+        assert_eq!(
+            manifest["redirect_url"],
+            "https://forge.ts.net/api/github/callback"
+        );
+        assert_eq!(
+            manifest["setup_url"],
+            "https://forge.ts.net/api/github/installed"
+        );
+        assert_eq!(
+            manifest["hook_attributes"]["url"],
+            "https://forge.ts.net/api/github/webhook"
+        );
         assert_eq!(manifest["hook_attributes"]["active"], false);
         assert_eq!(manifest["public"], false);
         assert_eq!(manifest["default_permissions"]["contents"], "write");
@@ -2216,7 +2302,10 @@ mod tests {
         // Verify installation via JWT and persist default_installation_id.
         let installed = slot.record_installation(9911).await.unwrap();
         assert_eq!(installed.default_installation_id, Some(9911));
-        assert_eq!(slot.current().unwrap().default_installation_id(), Some(9911));
+        assert_eq!(
+            slot.current().unwrap().default_installation_id(),
+            Some(9911)
+        );
         assert_eq!(mock_state.install_verify_hits.load(Ordering::Acquire), 1);
         #[cfg(unix)]
         {
@@ -2228,13 +2317,13 @@ mod tests {
         }
 
         // Reload in a fresh slot from state_dir.
-        let reloaded = GitHubAppSlot::from_lookup_and_state_dir(state_dir.clone(), |key| match key
-        {
-            "TANDEM_GITHUB_API_BASE" => Some(base_url.clone()),
-            "TANDEM_GITHUB_WEB_BASE" => Some(base_url.clone()),
-            _ => None,
-        })
-        .unwrap();
+        let reloaded =
+            GitHubAppSlot::from_lookup_and_state_dir(state_dir.clone(), |key| match key {
+                "TANDEM_GITHUB_API_BASE" => Some(base_url.clone()),
+                "TANDEM_GITHUB_WEB_BASE" => Some(base_url.clone()),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(reloaded.source(), GitHubAppSource::Manifest);
         let reloaded_status = reloaded.status(Some("https://forge.ts.net/api/github/setup".into()));
         assert!(reloaded_status.configured);
@@ -2244,6 +2333,11 @@ mod tests {
         let jwt = reloaded.current().unwrap().mint_jwt().unwrap();
         verify_jwt(&jwt, &mock_state.public_key_der, 8844);
 
+        let (pending, _) = reloaded
+            .begin_manifest("https://forge.ts.net", None, None)
+            .unwrap();
+        let pending_state = pending.split_once("state=").unwrap().1;
+
         // Disconnect removes persisted files and clears memory.
         assert!(reloaded.disconnect().unwrap());
         assert_eq!(reloaded.source(), GitHubAppSource::None);
@@ -2251,6 +2345,13 @@ mod tests {
         assert!(!pem_path.exists());
         assert!(!meta_path.exists());
         assert!(!reloaded.disconnect().unwrap());
+
+        let error = reloaded
+            .complete_manifest_callback("valid-manifest-code", pending_state)
+            .await
+            .unwrap_err();
+        assert!(error.downcast_ref::<InvalidRequest>().is_some());
+        assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 1);
 
         mock_server.abort();
     }
@@ -2358,12 +2459,11 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("cloned.git");
-        let err = tokio::task::spawn_blocking(move || {
-            auth.clone_bare_sync("acme", "demo", token, &dest)
-        })
-        .await
-        .unwrap()
-        .unwrap_err();
+        let err =
+            tokio::task::spawn_blocking(move || auth.clone_bare_sync("acme", "demo", token, &dest))
+                .await
+                .unwrap()
+                .unwrap_err();
         assert!(err.downcast_ref::<MirrorPushError>().is_some());
         let message = format!("{err:#}");
         assert!(message.contains("[REDACTED]"));

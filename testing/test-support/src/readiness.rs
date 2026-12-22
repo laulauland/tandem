@@ -18,11 +18,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Send one HTTP/1.0 request on `stream` and return the status code, or `None`
 /// when the peer does not answer like an HTTP server at all.
-fn probe_status(
-    mut stream: std::net::TcpStream,
-    addr: &str,
-    path: &str,
-) -> Option<u16> {
+fn probe_status(mut stream: std::net::TcpStream, addr: &str, path: &str) -> Option<u16> {
     use std::io::{Read, Write};
 
     if stream.set_write_timeout(Some(PROBE_TIMEOUT)).is_err()
@@ -79,10 +75,7 @@ fn probe_status(
 /// `ForgeServer::new` — where the repository is created — says `200`. In the
 /// tokenless local mode there is no per-server credential left to tell two
 /// servers apart, so the endpoint and status are the whole handshake.
-pub fn answers_the_tandem_protocol(
-    stream: std::net::TcpStream,
-    addr: &str,
-) -> bool {
+pub fn answers_the_tandem_protocol(stream: std::net::TcpStream, addr: &str) -> bool {
     match probe_status(stream, addr, "/api/info") {
         Some(200) => true,
         Some(_) => match std::net::TcpStream::connect(addr) {

@@ -124,7 +124,8 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                     "e44f9810b723634225bd41ba6142b41b0e4ad430"
                 );
                 let local = jj_tandem_jj::protos::simple_store::Commit::decode(data.as_slice())?;
-                let remote = jj_tandem_jj::protos::simple_store::Commit::decode(normalized.as_slice())?;
+                let remote =
+                    jj_tandem_jj::protos::simple_store::Commit::decode(normalized.as_slice())?;
                 assert_eq!(remote.predecessors, local.predecessors);
                 let mut expected = local.clone();
                 expected

@@ -189,7 +189,16 @@ fn two_agents_files_bookmarks_and_a_git_clone() {
     // ── Git round-trip: push to bare remote, clone, verify ────────────
     let bare_remote = tmp.join("bare-remote.git");
     common::assert_ok(
-        &common::run_git_in(&tmp, &["init", "--bare", bare_remote.to_str().unwrap()]),
+        &common::run_git_in(
+            &tmp,
+            &[
+                "init",
+                "--bare",
+                "-b",
+                "main",
+                bare_remote.to_str().unwrap(),
+            ],
+        ),
         "git init --bare",
     );
     common::assert_ok(

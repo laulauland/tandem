@@ -20,13 +20,7 @@ pub fn clone_workspace(fx: &ServerFixture, dir_name: &str, workspace: &str) -> (
     let dir = fx.dir(dir_name);
     let out = common::run_tandem_in(
         &dir,
-        &[
-            "clone",
-            &fx.addr,
-            ".",
-            "--workspace",
-            workspace,
-        ],
+        &["clone", &fx.addr, ".", "--workspace", workspace],
         &fx.home,
     );
     common::assert_ok(&out, &format!("clone {workspace} into {dir_name}"));
@@ -226,13 +220,7 @@ fn kill_a_clone_halfway(fx: &ServerFixture, dir_name: &str, workspace: &str) {
     let dead = fx.dir(dir_name);
     let killed = common::run_tandem_in_with_env(
         &dead,
-        &[
-            "clone",
-            &fx.addr,
-            ".",
-            "--workspace",
-            workspace,
-        ],
+        &["clone", &fx.addr, ".", "--workspace", workspace],
         &[
             ("TANDEM_TEST_ABORT_AFTER_WORKSPACE_INIT", "1"),
             ("JJ_OP_TIMESTAMP", SKEWED_CLOCK),
@@ -465,13 +453,7 @@ fn a_clone_fills_the_cache_it_is_pointed_at() {
     let dir = fx.dir("cloned");
     let out = common::run_tandem_in_with_env(
         &dir,
-        &[
-            "clone",
-            &fx.addr,
-            ".",
-            "--workspace",
-            "agent-a",
-        ],
+        &["clone", &fx.addr, ".", "--workspace", "agent-a"],
         &[("TANDEM_CACHE_DIR", cache.to_str().unwrap())],
         &home,
     );

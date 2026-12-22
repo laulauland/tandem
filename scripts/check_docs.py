@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import glob
+import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
@@ -66,13 +67,20 @@ REPO_PATH_START = re.compile(
 )
 
 
+def source_files() -> Iterator[Path]:
+    # Actions and source archives have no jj workspace. Prune build outputs
+    # before descending so local builds don't affect the result.
+    ignored = {".git", ".jj", ".fp", ".venv", "target", "node_modules", "opensrc"}
+    for directory, dirs, names in os.walk(ROOT):
+        dirs[:] = [name for name in dirs if name not in ignored]
+        for name in names:
+            path = Path(directory) / name
+            if not path.is_symlink() and path.is_file():
+                yield path
+
+
 def markdown_files() -> list[Path]:
-    ignored = {".git", ".jj", "target"}
-    return sorted(
-        path
-        for path in ROOT.rglob("*.md")
-        if not any(part in ignored for part in path.relative_to(ROOT).parts)
-    )
+    return sorted(path for path in source_files() if path.suffix == ".md")
 
 
 def local_target(raw: str) -> str | None:
@@ -124,15 +132,8 @@ def check_inline_paths(errors: list[str]) -> None:
                 )
 
 
-def tracked_files() -> list[Path]:
-    output = subprocess.run(
-        ["jj", "file", "list"], cwd=ROOT, check=True, text=True, capture_output=True
-    ).stdout
-    return [ROOT / line for line in output.splitlines() if line]
-
-
 def check_retired_paths(errors: list[str]) -> None:
-    for path in tracked_files():
+    for path in source_files():
         if path.resolve() == Path(__file__).resolve():
             continue
         if path.suffix not in {".md", ".rs", ".toml", ".yaml", ".yml", ".sh", ".py"}:

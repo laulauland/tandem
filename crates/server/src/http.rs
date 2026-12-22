@@ -36,12 +36,12 @@ use tracing::Instrument as _;
 
 use super::Server;
 use jj_tandem_protocol::forge::{
-    CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, GitHubMirrorResponse,
-    LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse,
-    ListWorkspacesResponse, LogResponse, MirrorSyncRequest, MirrorSyncResponse, NewCommitRequest,
-    PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, SearchResponse, SetBookmarkRequest,
-    SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest, StorageStatsResponse,
-    TreeListResponse, WorkspaceSummary,
+    CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, ForgeRole,
+    GitHubMirrorResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
+    ListChecksResponse, ListWorkspacesResponse, LogResponse, MirrorSyncRequest, MirrorSyncResponse,
+    NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, SearchResponse,
+    SetBookmarkRequest, SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
+    StorageStatsResponse, TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
@@ -161,30 +161,22 @@ async fn require_authority(
                     .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
                     .map(|info| info.0)
             });
-        crate::auth::authenticate_request(
-            &server.auth_mode,
-            peer_addr,
-            request.headers(),
-            None,
-        )
-        .await
-        .map_err(|(status, message)| {
-            tracing::debug!(
-                path = %request.uri().path(),
-                status = status.as_u16(),
-                "refused an unauthenticated request"
-            );
-            ApiError::new(status, message)
-        })?
+        crate::auth::authenticate_request(&server.auth_mode, peer_addr, request.headers(), None)
+            .await
+            .map_err(|(status, message)| {
+                tracing::debug!(
+                    path = %request.uri().path(),
+                    status = status.as_u16(),
+                    "refused an unauthenticated request"
+                );
+                ApiError::new(status, message)
+            })?
     };
     let authority = context.authority.clone();
 
     let path = request.uri().path();
     let method = request.method();
-    if method == axum::http::Method::POST
-        && path == "/api/checks"
-        && !context.can_write_checks()
-    {
+    if method == axum::http::Method::POST && path == "/api/checks" && !context.can_write_checks() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "this identity cannot report CI checks",
@@ -192,9 +184,8 @@ async fn require_authority(
     }
     let readonly_post_allowed = method == axum::http::Method::POST
         && matches!(path, "/api/objects:fetch" | "/api/trees:prefetch");
-    let readonly_check_allowed = method == axum::http::Method::POST
-        && path == "/api/checks"
-        && context.can_write_checks();
+    let readonly_check_allowed =
+        method == axum::http::Method::POST && path == "/api/checks" && context.can_write_checks();
     if method != axum::http::Method::GET
         && method != axum::http::Method::HEAD
         && !readonly_post_allowed
@@ -244,7 +235,12 @@ async fn require_authority(
     } else {
         None
     };
-    if let Some(body_permit) = body_permit {
+    let lease_guard = if request.uri().path() == "/api/events" {
+        None
+    } else {
+        request.extensions().get::<RepoLeaseGuard>().cloned()
+    };
+    if body_permit.is_some() || lease_guard.is_some() {
         if is_writer_control {
             let (parts, body) = request.into_parts();
             let bytes = axum::body::to_bytes(body, CONTROL_BODY_MAX_BYTES)
@@ -258,12 +254,13 @@ async fn require_authority(
             request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
         }
         // A disconnected caller cancels this middleware future, but Tokio
-        // detaches the task. Its decoded body and admission charge therefore
-        // live together until all downstream work has actually finished.
+        // detaches the task. Its decoded body, admission charge, and repo
+        // lease guard therefore live together until all downstream work ends.
         let span = tracing::Span::current();
         tokio::spawn(
             async move {
                 let _body_permit = body_permit;
+                let _lease_guard = lease_guard;
                 next.run(request).await
             }
             .instrument(span),
@@ -274,6 +271,12 @@ async fn require_authority(
         Ok(next.run(request).await)
     }
 }
+
+/// Opaque per-repository lease guard attached by `ForgeServer` so in-flight
+/// handlers keep the repository fenced from deletion even if the client
+/// disconnects or an extractor consumes `Request`.
+#[derive(Clone)]
+pub(crate) struct RepoLeaseGuard(pub(crate) Arc<dyn std::any::Any + Send + Sync>);
 
 fn requires_body_permit(method: &axum::http::Method) -> bool {
     matches!(
@@ -752,10 +755,7 @@ async fn publish_prepared(
         ));
     }
     authority.to_publish_authority().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "read-only authority cannot publish",
-        )
+        ApiError::new(StatusCode::FORBIDDEN, "read-only authority cannot publish")
     })?;
     tracing::debug!(
         rpc_method = "publishPrepared",
@@ -793,10 +793,7 @@ async fn update_heads(
     let expected_version = expected_version_from_if_match(&headers)?;
     let authority = authority_of(&extensions)?.clone();
     let publish_authority = authority.to_publish_authority().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "read-only authority cannot publish",
-        )
+        ApiError::new(StatusCode::FORBIDDEN, "read-only authority cannot publish")
     })?;
 
     // The workspace a publish attributes itself to has to be the one the
@@ -980,17 +977,10 @@ async fn claim_writer_role(
 
 // ─── Handlers: forge objects, queries, and intents ───────────────────────────
 
-fn publish_authority_of(
-    extensions: &axum::http::Extensions,
-) -> ApiResult<super::PublishAuthority> {
+fn publish_authority_of(extensions: &axum::http::Extensions) -> ApiResult<super::PublishAuthority> {
     authority_of(extensions)?
         .to_publish_authority()
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::FORBIDDEN,
-                "read-only authority cannot publish",
-            )
-        })
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "read-only authority cannot publish"))
 }
 
 fn publish_authority_for_workspace(
@@ -1004,12 +994,9 @@ fn publish_authority_for_workspace(
             format!("this identity does not speak for workspace {workspace_id}"),
         ));
     }
-    authority.to_publish_authority().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "read-only authority cannot publish",
-        )
-    })
+    authority
+        .to_publish_authority()
+        .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "read-only authority cannot publish"))
 }
 
 async fn fetch_objects_batch(
@@ -1034,11 +1021,10 @@ async fn prefetch_tree(
     State(server): State<Arc<Server>>,
     Json(request): Json<PrefetchTreeRequest>,
 ) -> ApiResult<Response> {
-    let (commit_id, tree_id, items) = blocking(&server, move |server| {
-        server.prefetch_tree_sync(&request)
-    })
-    .await
-    .map_err(ApiError::from_forge)?;
+    let (commit_id, tree_id, items) =
+        blocking(&server, move |server| server.prefetch_tree_sync(&request))
+            .await
+            .map_err(ApiError::from_forge)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -1146,11 +1132,10 @@ async fn get_file(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "@".to_string());
     let path = path.trim_start_matches('/').to_string();
-    let (commit_id, file_id, executable, data) = blocking(&server, move |server| {
-        server.read_file_sync(&rev, &path)
-    })
-    .await
-    .map_err(ApiError::from_forge)?;
+    let (commit_id, file_id, executable, data) =
+        blocking(&server, move |server| server.read_file_sync(&rev, &path))
+            .await
+            .map_err(ApiError::from_forge)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -1341,11 +1326,9 @@ async fn land_change(
     Json(request): Json<LandRequest>,
 ) -> ApiResult<Json<LandResponse>> {
     let authority = publish_authority_of(&extensions)?;
-    let response = blocking(&server, move |server| {
-        server.land_sync(request, &authority)
-    })
-    .await
-    .map_err(ApiError::from_forge)?;
+    let response = blocking(&server, move |server| server.land_sync(request, &authority))
+        .await
+        .map_err(ApiError::from_forge)?;
     server.notify_mirror_changed();
     Ok(Json(response))
 }
@@ -1489,20 +1472,35 @@ async fn get_github_mirror(
     Ok(Json(response))
 }
 
+fn require_forge_admin(extensions: &axum::http::Extensions, action: &str) -> ApiResult<()> {
+    if extensions
+        .get::<crate::auth::PeerContext>()
+        .is_some_and(|context| {
+            context.grants.iter().any(|grant| {
+                grant.role == ForgeRole::Admin && grant.repos.iter().any(|pattern| pattern == "*")
+            })
+        })
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("forge admin authority is required to {action}"),
+        ))
+    }
+}
+
 async fn put_github_mirror(
     State(server): State<Arc<Server>>,
     extensions: axum::http::Extensions,
     Json(request): Json<SetGitHubMirrorRequest>,
 ) -> ApiResult<Json<GitHubMirrorResponse>> {
-    if !authority_of(&extensions)?.is_admin() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "admin authority is required to configure the GitHub mirror",
-        ));
-    }
-    let response = blocking(&server, move |server| server.set_github_mirror_sync(request))
-        .await
-        .map_err(ApiError::from_forge)?;
+    require_forge_admin(&extensions, "configure the GitHub mirror")?;
+    let response = blocking(&server, move |server| {
+        server.set_github_mirror_sync(request)
+    })
+    .await
+    .map_err(ApiError::from_forge)?;
     server.notify_mirror_changed();
     Ok(Json(response))
 }
@@ -1511,12 +1509,7 @@ async fn delete_github_mirror(
     State(server): State<Arc<Server>>,
     extensions: axum::http::Extensions,
 ) -> ApiResult<StatusCode> {
-    if !authority_of(&extensions)?.is_admin() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "admin authority is required to delete the GitHub mirror",
-        ));
-    }
+    require_forge_admin(&extensions, "delete the GitHub mirror")?;
     let deleted = blocking(&server, |server| server.delete_github_mirror_sync())
         .await
         .map_err(ApiError::from_forge)?;
@@ -1535,12 +1528,7 @@ async fn sync_github_mirror(
     extensions: axum::http::Extensions,
     body: Bytes,
 ) -> ApiResult<Json<MirrorSyncResponse>> {
-    if !authority_of(&extensions)?.is_admin() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "admin authority is required to sync the GitHub mirror",
-        ));
-    }
+    require_forge_admin(&extensions, "sync the GitHub mirror")?;
     let request: MirrorSyncRequest = if body.iter().all(|byte| byte.is_ascii_whitespace()) {
         MirrorSyncRequest::default()
     } else {
@@ -1563,8 +1551,8 @@ async fn events(
     State(server): State<Arc<Server>>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     tracing::info!(rpc_method = "events", "watcher subscribed");
-    let stream =
-        BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(|event| async move {
+    let stream = BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(
+        |event| async move {
             let event = event.ok()?;
             let (name, data) = match event {
                 ForgeEvent::HeadsUpdated { version } => {
@@ -1582,7 +1570,8 @@ async fn events(
                 }
             };
             Some(Ok(Event::default().event(name).data(data)))
-        });
+        },
+    );
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
@@ -2049,6 +2038,133 @@ mod admission_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_post_and_delete_retain_repo_lease_guard_while_sse_releases_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let fault = jj_tandem_repository::FaultPoints::inert();
+        let server = Arc::new(
+            super::super::Server::new_with_faults_and_budget(
+                directory.path().to_path_buf(),
+                None,
+                crate::auth::AuthMode::None,
+                fault.clone(),
+                Arc::new(jj_tandem_repository::StagingBudget::default()),
+                Arc::new(tokio::sync::Semaphore::new(4)),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                Arc::new(tokio::sync::Semaphore::new(4)),
+            )
+            .unwrap(),
+        );
+        let real_router = router(Arc::clone(&server));
+
+        // 1. POST /api/objects/file (Bytes extractor consumes Request).
+        let post_token = Arc::new(());
+        fault.hold_next_object_write();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mut post_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/objects/file")
+            .body(axum::body::Body::from_stream(futures::stream::once(
+                async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                    Ok::<_, Infallible>(Bytes::from_static(b"leased-body"))
+                },
+            )))
+            .unwrap();
+        post_req.extensions_mut().insert(RepoLeaseGuard(
+            Arc::clone(&post_token) as Arc<dyn std::any::Any + Send + Sync>
+        ));
+        let mut post_task = tokio::spawn({
+            let router = real_router.clone();
+            async move { router.oneshot(post_req).await }
+        });
+        entered_rx.await.unwrap();
+        post_task.abort();
+        let _ = (&mut post_task).await;
+        assert!(
+            Arc::strong_count(&post_token) > 1,
+            "client cancel dropped RepoLeaseGuard before POST worker finished"
+        );
+        let _ = release_tx.send(());
+        fault.release_object_write();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&post_token) > 1 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 2. DELETE route through require_authority (bypasses body_permit).
+        let del_token = Arc::new(());
+        let (del_entered_tx, del_entered_rx) = tokio::sync::oneshot::channel();
+        let (del_release_tx, del_release_rx) = tokio::sync::oneshot::channel();
+        let del_entered = Arc::new(tokio::sync::Mutex::new(Some(del_entered_tx)));
+        let del_release = Arc::new(tokio::sync::Mutex::new(Some(del_release_rx)));
+        let del_router = axum::Router::new()
+            .route(
+                "/api/bookmarks/slow",
+                axum::routing::delete(move || {
+                    let del_entered = Arc::clone(&del_entered);
+                    let del_release = Arc::clone(&del_release);
+                    async move {
+                        if let Some(tx) = del_entered.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = del_release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&server),
+                require_authority,
+            ));
+        let mut del_req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/bookmarks/slow")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        del_req.extensions_mut().insert(RepoLeaseGuard(
+            Arc::clone(&del_token) as Arc<dyn std::any::Any + Send + Sync>
+        ));
+        let mut del_task = tokio::spawn(async move { del_router.oneshot(del_req).await });
+        del_entered_rx.await.unwrap();
+        del_task.abort();
+        let _ = (&mut del_task).await;
+        assert!(
+            Arc::strong_count(&del_token) > 1,
+            "client cancel dropped RepoLeaseGuard before DELETE handler finished"
+        );
+        let _ = del_release_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&del_token) > 1 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 3. GET /api/events excludes RepoLeaseGuard so SSE never blocks deletion.
+        let sse_token = Arc::new(());
+        let mut sse_req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/events")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        sse_req.extensions_mut().insert(RepoLeaseGuard(
+            Arc::clone(&sse_token) as Arc<dyn std::any::Any + Send + Sync>
+        ));
+        let sse_resp = real_router.oneshot(sse_req).await.unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            Arc::strong_count(&sse_token),
+            1,
+            "SSE response must not retain RepoLeaseGuard"
+        );
+        drop(sse_resp);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn queued_publishes_do_not_monopolize_body_permits_across_repositories() {
         let bodies = Arc::new(tokio::sync::Semaphore::new(4));
         let publishes = Arc::new(tokio::sync::Semaphore::new(4));
@@ -2108,7 +2224,6 @@ mod admission_tests {
     }
 }
 
-
 #[cfg(test)]
 mod auth_tests {
     use super::*;
@@ -2153,7 +2268,12 @@ mod auth_tests {
         }
         let sse = app
             .clone()
-            .oneshot(request(Method::GET, "/api/events", Body::empty(), Some("readonly")))
+            .oneshot(request(
+                Method::GET,
+                "/api/events",
+                Body::empty(),
+                Some("readonly"),
+            ))
             .await
             .unwrap();
         assert_eq!(sse.status(), StatusCode::OK);
@@ -2565,14 +2685,8 @@ mod forge_v2_tests {
         seed_default_workspace(&app).await;
 
         for actor in [None, Some("admin"), Some("readonly")] {
-            let (status, _, bytes) = call(
-                &app,
-                Method::GET,
-                "/api/storage",
-                Body::empty(),
-                actor,
-            )
-            .await;
+            let (status, _, bytes) =
+                call(&app, Method::GET, "/api/storage", Body::empty(), actor).await;
             assert_eq!(
                 status,
                 StatusCode::OK,
@@ -2711,17 +2825,14 @@ mod forge_v2_tests {
 
         for (uri, body) in [
             ("/api/workspaces/agent-a/snapshot", serde_json::json!({})),
-            ("/api/land", serde_json::json!({"source": "workspace:default"})),
+            (
+                "/api/land",
+                serde_json::json!({"source": "workspace:default"}),
+            ),
             ("/api/bookmarks/main", serde_json::json!({"rev": "@"})),
         ] {
-            let (status, _, _) = call(
-                &app,
-                Method::POST,
-                uri,
-                json_body(body),
-                Some("readonly"),
-            )
-            .await;
+            let (status, _, _) =
+                call(&app, Method::POST, uri, json_body(body), Some("readonly")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "POST {uri}");
         }
     }
@@ -2886,7 +2997,10 @@ mod forge_v2_tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(&bytes[..], b"hello\n");
         assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_OCTETS);
-        assert_eq!(headers[wire::HEADER_COMMIT_ID], landed.landed_commit_id.as_str());
+        assert_eq!(
+            headers[wire::HEADER_COMMIT_ID],
+            landed.landed_commit_id.as_str()
+        );
         assert!(headers.contains_key(wire::HEADER_FILE_ID));
         assert_eq!(headers[wire::HEADER_EXECUTABLE], "false");
     }

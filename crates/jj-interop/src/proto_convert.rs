@@ -28,6 +28,23 @@ pub fn tree_to_proto(tree: &Tree) -> crate::protos::simple_store::Tree {
     proto
 }
 
+/// Check untrusted Git-backed tree uploads before constructing jj's sorted tree.
+pub fn validate_git_tree(tree: &crate::protos::simple_store::Tree) -> anyhow::Result<()> {
+    use crate::protos::simple_store::tree_value::Value;
+    let mut previous = None;
+    for entry in &tree.entries {
+        let name = jj_lib::repo_path::RepoPathComponent::new(&entry.name)?;
+        anyhow::ensure!(previous.is_none_or(|prev| prev < name), "unsorted tree");
+        previous = Some(name);
+        match entry.value.as_ref().and_then(|value| value.value.as_ref()) {
+            Some(Value::TreeId(id) | Value::SymlinkId(id)) if id.len() == 20 => {}
+            Some(Value::File(file)) if file.id.len() == 20 => {}
+            _ => anyhow::bail!("unsupported Git tree entry"),
+        }
+    }
+    Ok(())
+}
+
 pub fn tree_from_proto(proto: crate::protos::simple_store::Tree) -> Tree {
     let entries = proto
         .entries
@@ -114,6 +131,27 @@ pub fn commit_to_proto(commit: &Commit) -> crate::protos::simple_store::Commit {
     proto.author = Some(signature_to_proto(&commit.author));
     proto.committer = Some(signature_to_proto(&commit.committer));
     proto
+}
+
+/// Validate the Git upload shape before constructing merges or writing a commit.
+pub fn validate_git_commit(commit: &crate::protos::simple_store::Commit) -> anyhow::Result<()> {
+    if commit.parents.is_empty()
+        || commit.parents.iter().any(|id| id.len() != 20)
+        || commit.predecessors.iter().any(|id| id.len() != 20)
+        || commit.change_id.len() != 16
+        || commit.root_tree.len().is_multiple_of(2)
+        || commit.root_tree.iter().any(|id| id.len() != 20)
+        || (!commit.conflict_labels.is_empty()
+            && commit.conflict_labels.len() != commit.root_tree.len())
+        || commit
+            .conflict_labels
+            .iter()
+            .any(|label| label.contains('\n'))
+        || commit.secure_sig.is_some()
+    {
+        anyhow::bail!("unsupported Git commit");
+    }
+    Ok(())
 }
 
 pub fn commit_from_proto(mut proto: crate::protos::simple_store::Commit) -> Commit {
@@ -461,7 +499,9 @@ fn ref_target_to_proto(value: &RefTarget) -> Option<crate::protos::simple_op_sto
         adds: value.adds().map(term_to_proto).collect(),
     };
     Some(crate::protos::simple_op_store::RefTarget {
-        value: Some(crate::protos::simple_op_store::ref_target::Value::Conflict(conflict_proto)),
+        value: Some(crate::protos::simple_op_store::ref_target::Value::Conflict(
+            conflict_proto,
+        )),
     })
 }
 
@@ -491,10 +531,9 @@ fn ref_target_from_proto(
                     conflict.adds.len() == conflict.removes.len() + 1,
                     "ref target conflict must have one more add than removes"
                 );
-                let term_from_proto =
-                    |term: crate::protos::simple_op_store::ref_conflict::Term| {
-                        term.value.map(CommitId::new)
-                    };
+                let term_from_proto = |term: crate::protos::simple_op_store::ref_conflict::Term| {
+                    term.value.map(CommitId::new)
+                };
                 let removes = conflict.removes.into_iter().map(term_from_proto);
                 let adds = conflict.adds.into_iter().map(term_from_proto);
                 Merge::from_removes_adds(removes, adds)
@@ -743,8 +782,7 @@ mod tests {
         let native_operation =
             std::fs::read(directory.path().join("operations").join(operation_id.hex())).unwrap();
         let decoded = operation_from_proto(
-            crate::protos::simple_op_store::Operation::decode(native_operation.as_slice())
-                .unwrap(),
+            crate::protos::simple_op_store::Operation::decode(native_operation.as_slice()).unwrap(),
         )
         .unwrap();
         assert_eq!(decoded, operation);
@@ -773,15 +811,16 @@ mod tests {
                 copy_id: CopyId::new(vec![0; 16]),
             },
         )]);
-        let tree_id = backend.write_tree(RepoPath::root(), &tree).block_on().unwrap();
-        let native_tree = std::fs::read(directory.path().join("trees").join(tree_id.hex())).unwrap();
+        let tree_id = backend
+            .write_tree(RepoPath::root(), &tree)
+            .block_on()
+            .unwrap();
+        let native_tree =
+            std::fs::read(directory.path().join("trees").join(tree_id.hex())).unwrap();
         assert_eq!(tree_to_proto(&tree).encode_to_vec(), native_tree);
 
         let commit = Commit {
-            parents: vec![
-                CommitId::new(vec![1; 20]),
-                CommitId::new(vec![2; 20]),
-            ],
+            parents: vec![CommitId::new(vec![1; 20]), CommitId::new(vec![2; 20])],
             predecessors: vec![CommitId::new(vec![3; 20])],
             root_tree: Merge::resolved(tree_id.clone()),
             conflict_labels: Merge::resolved(String::new()),
@@ -810,13 +849,8 @@ mod tests {
             .write_commit(commit.clone(), None)
             .block_on()
             .unwrap();
-        let native_commit = std::fs::read(
-            directory
-                .path()
-                .join("commits")
-                .join(commit_id.hex()),
-        )
-        .unwrap();
+        let native_commit =
+            std::fs::read(directory.path().join("commits").join(commit_id.hex())).unwrap();
         assert_eq!(expected_proto.encode_to_vec(), native_commit);
         assert_eq!(
             commit_from_proto(

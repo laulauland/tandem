@@ -190,6 +190,11 @@ impl WalEntry {
             bail!("WAL v2 entry exceeds maximum uncompressed size");
         }
         let compressed = &bytes[V2_HEADER_LEN..];
+        // Bulk decompression accepts concatenated frames, including empty
+        // frames that do not change the decoded length or checksum.
+        if zstd::zstd_safe::find_frame_compressed_size(compressed) != Ok(compressed.len()) {
+            bail!("WAL v2 entry must contain exactly one complete zstd frame");
+        }
         let raw = zstd::bulk::decompress(compressed, raw_len).context("decompress WAL entry")?;
         if raw.len() != raw_len {
             bail!("WAL v2 uncompressed length mismatch");

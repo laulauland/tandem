@@ -131,21 +131,27 @@ function appendQuery(url: string, query?: QueryParams): string {
   return serialized.length > 0 ? `${url}?${serialized}` : url;
 }
 
-function encodePathSegments(value: string): string {
-  return value
-    .split("/")
-    .filter((segment) => segment.length > 0)
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
+function encodePathSegment(value: string): string {
+  if (value === "" || value === "." || value === "..") {
+    throw new TypeError("Invalid API path segment");
+  }
+  return encodeURIComponent(value);
 }
 
-function isAbortError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "name" in error &&
-    (error as { name?: unknown }).name === "AbortError"
-  );
+function encodePathSegments(value: string): string {
+  return value.split("/").map(encodePathSegment).join("/");
+}
+
+async function readJson<T>(response: Response): Promise<T> {
+  const text = await response.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new TandemApiError(
+      `Expected a JSON response (HTTP ${response.status})`,
+      response.status,
+    );
+  }
 }
 
 function parseBooleanHeader(value: string | null): boolean {
@@ -170,6 +176,9 @@ class ApiTransport {
     asIdentity: string | undefined,
     fetchImpl: typeof globalThis.fetch,
   ) {
+    if (/[?#]/.test(baseUrl)) {
+      throw new TypeError("baseUrl cannot contain a query or fragment");
+    }
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     const trimmedIdentity = asIdentity?.trim();
     this.asIdentity =
@@ -252,14 +261,7 @@ class ApiTransport {
     if (!response.ok) {
       await this.fail(response);
     }
-    if (response.status === 204) {
-      return undefined as T;
-    }
-    const text = await response.text();
-    if (text.length === 0) {
-      return undefined as T;
-    }
-    return JSON.parse(text) as T;
+    return readJson<T>(response);
   }
 
   async requestVoid(
@@ -410,7 +412,7 @@ export class TandemClient {
   ): Promise<void> {
     await this.transport.requestVoid(
       "DELETE",
-      `/api/repos/${encodeURIComponent(name)}`,
+      `/api/repos/${encodePathSegment(name)}`,
       { query: options.purge ? { purge: true } : undefined },
     );
   }
@@ -421,7 +423,7 @@ export class TandemClient {
   ): Promise<ImportLocalGitResponse> {
     return this.transport.request<ImportLocalGitResponse>(
       "POST",
-      `/api/repos/${encodeURIComponent(name)}/import-local`,
+      `/api/repos/${encodePathSegment(name)}/import-local`,
       { body: req },
     );
   }
@@ -432,7 +434,7 @@ export class TandemClient {
     options: { branch?: string } = {},
   ): Promise<ImportLocalGitResponse> {
     const url = appendQuery(
-      `${this.transport.baseUrl}/api/repos/${encodeURIComponent(name)}/import-bundle`,
+      `${this.transport.baseUrl}/api/repos/${encodePathSegment(name)}/import-bundle`,
       { branch: options.branch },
     );
     const body = new Uint8Array(bundle);
@@ -445,7 +447,7 @@ export class TandemClient {
     if (!response.ok) {
       await this.transport.failResponse(response);
     }
-    return (await response.json()) as ImportLocalGitResponse;
+    return readJson<ImportLocalGitResponse>(response);
   }
 
   importGithub(
@@ -454,7 +456,7 @@ export class TandemClient {
   ): Promise<ImportGitHubResponse> {
     return this.transport.request<ImportGitHubResponse>(
       "POST",
-      `/api/repos/${encodeURIComponent(name)}/import-github`,
+      `/api/repos/${encodePathSegment(name)}/import-github`,
       { body: req },
     );
   }
@@ -483,7 +485,7 @@ export class TandemClient {
     }
     return new RepoClient(
       this.transport.withBase(
-        `${this.transport.baseUrl}/repos/${encodeURIComponent(name)}`,
+        `${this.transport.baseUrl}/repos/${encodePathSegment(name)}`,
       ),
     );
   }
@@ -573,7 +575,7 @@ export class RepoClient {
   workspace(name: string): Promise<WorkspaceSummary> {
     return this.transport.request<WorkspaceSummary>(
       "GET",
-      `/api/workspaces/${encodeURIComponent(name)}`,
+      `/api/workspaces/${encodePathSegment(name)}`,
     );
   }
 
@@ -583,7 +585,7 @@ export class RepoClient {
   ): Promise<SnapshotResponse> {
     return this.transport.request<SnapshotResponse>(
       "POST",
-      `/api/workspaces/${encodeURIComponent(workspace)}/snapshot`,
+      `/api/workspaces/${encodePathSegment(workspace)}/snapshot`,
       { body: req },
     );
   }
@@ -594,7 +596,7 @@ export class RepoClient {
   ): Promise<SnapshotResponse> {
     return this.transport.request<SnapshotResponse>(
       "POST",
-      `/api/workspaces/${encodeURIComponent(workspace)}/new`,
+      `/api/workspaces/${encodePathSegment(workspace)}/new`,
       { body: req },
     );
   }
@@ -605,7 +607,7 @@ export class RepoClient {
   ): Promise<SnapshotResponse> {
     return this.transport.request<SnapshotResponse>(
       "POST",
-      `/api/workspaces/${encodeURIComponent(workspace)}/describe`,
+      `/api/workspaces/${encodePathSegment(workspace)}/describe`,
       { body: req },
     );
   }
@@ -616,7 +618,7 @@ export class RepoClient {
   ): Promise<SnapshotResponse> {
     return this.transport.request<SnapshotResponse>(
       "POST",
-      `/api/workspaces/${encodeURIComponent(workspace)}/squash`,
+      `/api/workspaces/${encodePathSegment(workspace)}/squash`,
       { body: req },
     );
   }
@@ -627,7 +629,7 @@ export class RepoClient {
   ): Promise<SnapshotResponse> {
     return this.transport.request<SnapshotResponse>(
       "POST",
-      `/api/workspaces/${encodeURIComponent(workspace)}/rebase`,
+      `/api/workspaces/${encodePathSegment(workspace)}/rebase`,
       { body: req },
     );
   }
@@ -746,7 +748,7 @@ export class RepoClient {
     try {
       response = await this.transport.openEventStream(signal);
     } catch (error) {
-      if (signal?.aborted || isAbortError(error)) {
+      if (signal?.aborted) {
         return;
       }
       throw error;
@@ -757,13 +759,6 @@ export class RepoClient {
     if (response.body === null) {
       return;
     }
-    try {
-      yield* parseSseStream(response.body, signal);
-    } catch (error) {
-      if (signal?.aborted || isAbortError(error)) {
-        return;
-      }
-      throw error;
-    }
+    yield* parseSseStream(response.body, signal);
   }
 }

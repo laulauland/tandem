@@ -784,7 +784,10 @@ mod tests {
         };
         let json = serde_json::to_value(&disabled).unwrap();
         assert!(json.get("statusWrite").is_none());
-        assert_eq!(serde_json::from_value::<ForgeGrant>(json).unwrap(), disabled);
+        assert_eq!(
+            serde_json::from_value::<ForgeGrant>(json).unwrap(),
+            disabled
+        );
 
         let enabled: ForgeGrant =
             serde_json::from_str(r#"{"role":"workspace","statusWrite":true}"#).unwrap();
@@ -1252,10 +1255,7 @@ mod tests {
             (CheckStatus::Cancelled, "\"cancelled\""),
         ] {
             assert_eq!(serde_json::to_string(&status).unwrap(), text);
-            assert_eq!(
-                serde_json::from_str::<CheckStatus>(text).unwrap(),
-                status
-            );
+            assert_eq!(serde_json::from_str::<CheckStatus>(text).unwrap(), status);
         }
     }
 
@@ -1464,7 +1464,15 @@ mod tests {
         for valid in ["a", "tandem", "my.repo_1-2", &"r".repeat(100)] {
             assert!(validate_github_repo(valid).is_ok(), "repo {valid}");
         }
-        for invalid in ["", ".", "..", "repo.git", "a/b", "bad name", &"r".repeat(101)] {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "repo.git",
+            "a/b",
+            "bad name",
+            &"r".repeat(101),
+        ] {
             assert!(validate_github_repo(invalid).is_err(), "repo {invalid}");
         }
     }
@@ -1592,16 +1600,17 @@ mod tests {
             slug: Some("tandem-forge".to_string()),
             name: Some("Tandem Forge".to_string()),
             html_url: Some("https://github.com/apps/tandem-forge".to_string()),
-            install_url: Some(
-                "https://github.com/apps/tandem-forge/installations/new".to_string(),
-            ),
+            install_url: Some("https://github.com/apps/tandem-forge/installations/new".to_string()),
             default_installation_id: Some(67890),
             setup_url: Some("https://forge.ts.net/api/github/setup".to_string()),
         };
         let json = serde_json::to_value(&configured).unwrap();
         assert_eq!(json["appId"], 12345);
         assert_eq!(json["defaultInstallationId"], 67890);
-        assert_eq!(json["installUrl"], "https://github.com/apps/tandem-forge/installations/new");
+        assert_eq!(
+            json["installUrl"],
+            "https://github.com/apps/tandem-forge/installations/new"
+        );
         assert_eq!(
             serde_json::from_value::<GitHubAppStatusResponse>(json).unwrap(),
             configured

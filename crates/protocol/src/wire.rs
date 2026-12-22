@@ -481,6 +481,7 @@ pub fn decode_batch_response(bytes: &[u8]) -> Result<Vec<BatchOutcome>, WireErro
                 id,
                 normalized: payload,
             }),
+            1 if !id.is_empty() => return Err(err("failed batch record carries an id")),
             1 => outcomes.push(BatchOutcome::Failed {
                 message: String::from_utf8(payload)
                     .map_err(|_| err("batch failure message is not valid UTF-8"))?,
@@ -594,6 +595,7 @@ pub fn decode_fetch_response(bytes: &[u8]) -> Result<Vec<FetchObjectItem>, WireE
                 id,
                 data: Some(data),
             }),
+            1 if !data.is_empty() => return Err(err("missing fetch record carries data")),
             1 => items.push(FetchObjectItem {
                 kind,
                 id,

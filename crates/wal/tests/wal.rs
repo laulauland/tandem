@@ -311,3 +311,10 @@ fn v2_length_mismatch_is_rejected() {
 fn valid_raw_len(entry: &WalEntry) -> usize {
     entry.encode().expect("encode v1").len()
 }
+
+#[test]
+fn compressed_entry_rejects_a_trailing_empty_frame() {
+    let mut encoded = complex_entry().encode_compressed().unwrap();
+    encoded.extend_from_slice(&zstd::bulk::compress(b"", 3).unwrap());
+    assert!(WalEntry::decode(&encoded).is_err());
+}

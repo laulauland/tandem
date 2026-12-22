@@ -23,31 +23,36 @@ secrets into chat.
 
 ## Quick start
 
-Build `tandem` and `td` (Linux `x86_64`/`ARM64` or Apple Silicon macOS) and
-start the forge (see [docs/self-hosting.md](docs/self-hosting.md) for S3,
-systemd, and Tailscale grants; pass `--auth none` only on isolated loopback):
+On a Tailscale host, configure [S3 and Tailscale grants](docs/self-hosting.md)
+and supply the bucket credentials in your environment. For a foreground forge,
+build both commands and replace the example bucket with your own.
 
 ```bash
 cargo build --locked --release -p jj-tandem --bins
-td serve --auth tailscale --listen 0.0.0.0:13013 \
-  --repo /var/cache/tandem --bucket s3://your-bucket/tandem
+export PATH="$PWD/target/release:$PATH"
+td serve --auth tailscale --listen 127.0.0.1:13013 \
+  --repo "$HOME/.cache/tandem" --bucket s3://your-bucket/tandem
 ```
 
-Verify identity, optionally connect GitHub, and import or create a repo:
+In another shell, follow the [host guide](docs/self-hosting.md#enable-https)
+to expose the listener through Tailscale Serve. On a client with `td` installed,
+replace the example hostname with your forge URL and create a repository.
 
 ```bash
 td whoami --server https://forge.tailnet.ts.net
-td github setup --server https://forge.tailnet.ts.net
-td repo import --server https://forge.tailnet.ts.net github:<owner>/<repo> --mirror
-# Or: td repo create --server https://forge.tailnet.ts.net my-project
+td repo create --server https://forge.tailnet.ts.net my-project
 ```
+
+For an existing GitHub repository, follow the [mirror setup](docs/self-hosting.md#mirror-repositories-to-github)
+instead of creating an empty repository.
 
 Clone `agent-a`, keep its daemon running, and edit from another shell:
 
 ```bash
 td clone https://forge.tailnet.ts.net/my-project my-project --workspace agent-a
 cd my-project && td daemon .
-# In another shell:
+# In another shell, from the parent directory:
+cd my-project
 printf 'hello from agent-a\n' > hello.txt
 td diff && td describe -m 'Add a greeting' && td log
 ```
@@ -72,7 +77,7 @@ Run `tandem --help` for the full command reference.
 - **Git import and export:** `td repo import` loads local Git repos, bundles, or GitHub repos; `td repo export` writes revisions back to Git.
 - **One-way GitHub mirroring:** `td github setup` connects a private GitHub App in one click for Tandem → GitHub pushes via `td repo mirror`.
 - **OpenAPI and TypeScript SDK:** `/api/openapi.json` pairs with [packages/sdk-ts](packages/sdk-ts/README.md).
-- **Compacted object storage:** compressed history, periodic checkpoints, and a bounded NVMe cache keep cold recovery fast via `td repo compact --gc`.
+- **Object storage:** [automatic compaction and garbage collection](docs/operations.md#storage-administration) run hourly by default. Checkpoints shorten cold recovery.
 
 ## Architecture
 

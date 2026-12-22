@@ -1,8 +1,8 @@
 //! Tailscale capability authentication and workspace scope, from the outside.
 //!
-//! A real Unix-socket mock `tailscaled` answers `WhoIs` lookups for four
-//! peers: a human admin, a tagged workspace agent, a tagged read-only CI
-//! runner, and an unknown tagged node. A loopback proxy adds `X-Forwarded-For`
+//! A real Unix-socket mock `tailscaled` answers `WhoIs` lookups for
+//! peers with different tags and grants, including a peer with an empty
+//! capability. A loopback proxy adds `X-Forwarded-For`
 //! per persona so CLI commands and raw HTTP share the same identities without
 //! a real Tailscale daemon.
 
@@ -29,6 +29,7 @@ const AGENT_IP: &str = "100.64.0.3";
 const CI_IP: &str = "100.64.0.4";
 const UNKNOWN_IP: &str = "100.64.0.5";
 const SCOPED_HUMAN_IP: &str = "100.64.0.6";
+const EMPTY_CAP_IP: &str = "100.64.0.7";
 
 // ─── Mock tailscaled ──────────────────────────────────────────────────────────
 
@@ -108,13 +109,17 @@ fn whois_body(peer_ip: &str) -> String {
                 "CapMap": {{"{CAP_KEY}": [{{"role": "workspace", "repos": ["allowed"], "workspace": "laptop"}}]}}
             }}"#
         ),
-        _ => format!(
+        EMPTY_CAP_IP => format!(
             r#"{{
-                "Node": {{"ComputedName": "database-node", "Name": "database-node.tailnet.ts.net.", "Tags": ["tag:database"]}},
                 "UserProfile": {{"LoginName": "someone@example.com"}},
                 "CapMap": {{"{CAP_KEY}": []}}
             }}"#
         ),
+        _ => r#"{
+                "Node": {"ComputedName": "database-node", "Name": "database-node.tailnet.ts.net.", "Tags": ["tag:database"]},
+                "UserProfile": {"LoginName": "someone@example.com"}
+            }"#
+        .to_string(),
     }
 }
 
@@ -204,7 +209,9 @@ impl PersonaProxy {
                     Ok((stream, _)) => {
                         let server = server.clone();
                         let forwarded_for = forwarded_for.clone();
-                        thread::spawn(move || handle_proxy_connection(stream, &server, &forwarded_for));
+                        thread::spawn(move || {
+                            handle_proxy_connection(stream, &server, &forwarded_for)
+                        });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -411,7 +418,9 @@ fn raw_get_with_headers(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    request.send().unwrap_or_else(|err| panic!("GET {path}: {err}"))
+    request
+        .send()
+        .unwrap_or_else(|err| panic!("GET {path}: {err}"))
 }
 
 fn post_json_with_headers(
@@ -564,13 +573,7 @@ fn publish(
 }
 
 fn create_project_repo(fx: &TailscaleFixture) {
-    let output = fx.run(&[
-        "repo",
-        "create",
-        "--server",
-        &fx.admin.addr,
-        "project",
-    ]);
+    let output = fx.run(&["repo", "create", "--server", &fx.admin.addr, "project"]);
     common::assert_ok(&output, "td repo create project as admin");
 }
 
@@ -633,10 +636,7 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
     common::assert_ok(&human_show, "human file show");
     assert_eq!(human_show.stdout, human_bytes);
 
-    let main = fx.run_in(
-        &human_dir,
-        &["bookmark", "create", "main", "-r", "@-"],
-    );
+    let main = fx.run_in(&human_dir, &["bookmark", "create", "main", "-r", "@-"]);
     common::assert_ok(&main, "human moves main");
     let bookmarks = fx.run_in(&human_dir, &["bookmark", "list"]);
     common::assert_ok(&bookmarks, "human bookmark list");
@@ -753,7 +753,9 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
     );
     let (_, _, served) = head_view(&server_addr, "project", ADMIN_IP);
     assert_ne!(
-        served.wc_commit_ids.get(&WorkspaceNameBuf::from("mainline")),
+        served
+            .wc_commit_ids
+            .get(&WorkspaceNameBuf::from("mainline")),
         Some(&agent_pointer),
         "mainline moved despite the refused publish"
     );
@@ -775,7 +777,10 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
         ],
     ] {
         let out = fx.run(&args);
-        assert!(!out.status.success(), "agent forge admin command succeeded: {args:?}");
+        assert!(
+            !out.status.success(),
+            "agent forge admin command succeeded: {args:?}"
+        );
         let stderr = common::stderr_str(&out);
         assert!(
             stderr.contains("403"),
@@ -809,7 +814,12 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
         "ci repo list: {ci_repos}"
     );
 
-    for path in ["/api/whoami", "/api/repos", "/repos/project/api/info", "/repos/project/api/heads"] {
+    for path in [
+        "/api/whoami",
+        "/api/repos",
+        "/repos/project/api/info",
+        "/repos/project/api/heads",
+    ] {
         let response = raw_get(&server_addr, path, CI_IP);
         assert_eq!(
             response.status().as_u16(),
@@ -824,8 +834,8 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
     );
     assert_eq!(commit_response.status().as_u16(), 200, "CI commit read");
     let commit_bytes = commit_response.bytes().expect("read commit object");
-    let commit = jj_tandem_jj::protos::simple_store::Commit::decode(&*commit_bytes)
-        .expect("decode commit");
+    let commit =
+        jj_tandem_jj::protos::simple_store::Commit::decode(&*commit_bytes).expect("decode commit");
     let tree_id = commit.root_tree[0].clone();
     let tree_response = raw_get(
         &server_addr,
@@ -870,7 +880,11 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
         &[("X-Forwarded-For", CI_IP)],
         serde_json::json!({ "holder": "ci-writer" }),
     );
-    assert_eq!(writer_status.0, 403, "CI claimed writer role: {}", writer_status.1);
+    assert_eq!(
+        writer_status.0, 403,
+        "CI claimed writer role: {}",
+        writer_status.1
+    );
     for (path, body, headers) in [
         (
             "/repos/project/api/heads",
@@ -903,7 +917,10 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
         vec!["repo", "delete", "--server", fx.ci.addr.as_str(), "project"],
     ] {
         let out = fx.run(&args);
-        assert!(!out.status.success(), "CI forge admin command succeeded: {args:?}");
+        assert!(
+            !out.status.success(),
+            "CI forge admin command succeeded: {args:?}"
+        );
         assert!(
             common::stderr_str(&out).contains("403"),
             "CI forge admin refusal should be 403:\n{}",
@@ -913,12 +930,14 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
 
     // ── 4. Unknown tagged peer: refused with 403 ─────────────────────────
     for path in ["/api/whoami", "/api/repos", "/repos/project/api/info"] {
-        let response = raw_get(&server_addr, path, UNKNOWN_IP);
+        // An explicitly empty capability fails WhoIs before role resolution.
         assert_eq!(
-            response.status().as_u16(),
-            403,
-            "unknown peer read {path}"
+            raw_get(&server_addr, path, EMPTY_CAP_IP).status().as_u16(),
+            401,
+            "empty capability accepted for {path}"
         );
+        let response = raw_get(&server_addr, path, UNKNOWN_IP);
+        assert_eq!(response.status().as_u16(), 403, "unknown peer read {path}");
     }
     let unknown_cli = fx.run(&["whoami", "--server", &fx.unknown.addr, "--json"]);
     assert!(!unknown_cli.status.success());
@@ -978,7 +997,6 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
         "TANDEM_AS changed Tailscale identity: {env_spoof}"
     );
     assert_eq!(env_spoof["identity"], "ci-runner");
-
 }
 
 impl TailscaleFixture {
@@ -1026,12 +1044,7 @@ fn help_and_argument_errors_work_without_a_server() {
     let serve_help = common::run_tandem_in(tmp.path(), &["serve", "--help"], &home);
     common::assert_ok(&serve_help, "td serve --help");
     let serve_help_text = common::stdout_str(&serve_help);
-    for expected in [
-        "--auth",
-        "--single-repo",
-        "--tailscale-socket",
-        "--cap-key",
-    ] {
+    for expected in ["--auth", "--single-repo", "--tailscale-socket", "--cap-key"] {
         assert!(
             serve_help_text.contains(expected),
             "td serve --help missing {expected:?}:\n{serve_help_text}"
@@ -1108,7 +1121,10 @@ fn help_and_argument_errors_work_without_a_server() {
 
     // Invalid addresses name the input they refused.
     for (args, needle) in [
-        (vec!["clone", "ftp://example.test/project", "."], "ftp://example.test/project"),
+        (
+            vec!["clone", "ftp://example.test/project", "."],
+            "ftp://example.test/project",
+        ),
         (vec!["clone", "example.test/a/b", "."], "example.test/a/b"),
         (vec!["clone", "", "."], "address"),
     ] {
@@ -1123,11 +1139,8 @@ fn help_and_argument_errors_work_without_a_server() {
 
     // A failed connection names the server address that could not be reached.
     let unreachable_addr = "127.0.0.1:1";
-    let unreachable = common::run_tandem_in(
-        tmp.path(),
-        &["whoami", "--server", unreachable_addr],
-        &home,
-    );
+    let unreachable =
+        common::run_tandem_in(tmp.path(), &["whoami", "--server", unreachable_addr], &home);
     assert!(!unreachable.status.success());
     let unreachable_err = common::stderr_str(&unreachable);
     assert!(
@@ -1186,8 +1199,7 @@ fn tailscale_ci_peer_checkout_is_readonly_zero_write_and_exact() {
     let heads_before: serde_json::Value = heads_before.json().expect("heads before");
     let workspaces_before = raw_get(&fx.server.addr, "/repos/project/api/workspaces", CI_IP);
     assert_eq!(workspaces_before.status().as_u16(), 200);
-    let workspaces_before: serde_json::Value =
-        workspaces_before.json().expect("workspaces before");
+    let workspaces_before: serde_json::Value = workspaces_before.json().expect("workspaces before");
 
     let ci_dir = fx.tmp.path().join("ci-checkout");
     let repo_url = format!("http://{}/repos/project", fx.ci.addr);
@@ -1217,8 +1229,7 @@ fn tailscale_ci_peer_checkout_is_readonly_zero_write_and_exact() {
     );
     let workspaces_after = raw_get(&fx.server.addr, "/repos/project/api/workspaces", CI_IP);
     assert_eq!(workspaces_after.status().as_u16(), 200);
-    let workspaces_after: serde_json::Value =
-        workspaces_after.json().expect("workspaces after");
+    let workspaces_after: serde_json::Value = workspaces_after.json().expect("workspaces after");
     assert_eq!(
         workspaces_after, workspaces_before,
         "tag:ci checkout must not register a workspace"
@@ -1292,11 +1303,7 @@ fn tailscale_tag_ci_reports_and_lists_checks_as_peer_identity() {
     ]);
     common::assert_ok(&import, "admin import monorepo");
 
-    let tree_response = raw_get(
-        &fx.server.addr,
-        "/repos/monorepo/api/tree?rev=main",
-        CI_IP,
-    );
+    let tree_response = raw_get(&fx.server.addr, "/repos/monorepo/api/tree?rev=main", CI_IP);
     assert_eq!(tree_response.status().as_u16(), 200, "tag:ci tree read");
     let tree: serde_json::Value = tree_response.json().expect("decode tree");
     let change_id = tree["changeId"]
@@ -1331,13 +1338,7 @@ fn tailscale_tag_ci_reports_and_lists_checks_as_peer_identity() {
     let repo_url = format!("http://{}/repos/monorepo", fx.ci.addr);
     let listed = parse_json(
         &fx.run(&[
-            "checks",
-            "list",
-            "--server",
-            &repo_url,
-            "--rev",
-            "main",
-            "--json",
+            "checks", "list", "--server", &repo_url, "--rev", "main", "--json",
         ]),
         "tag:ci checks list",
     );
@@ -1548,7 +1549,12 @@ fn live_tailscale_end_to_end_self_hosting_smoke() {
     let updated_bytes = b"updated over real tailscale\n".to_vec();
     std::fs::write(clone_dir.join("updated.txt"), &updated_bytes).unwrap();
     common::assert_ok(
-        &common::run_tandem_in_with_env(&clone_dir, &["describe", "-m", "live update"], &env, &home),
+        &common::run_tandem_in_with_env(
+            &clone_dir,
+            &["describe", "-m", "live update"],
+            &env,
+            &home,
+        ),
         "live td describe",
     );
     common::assert_ok(
@@ -1608,8 +1614,14 @@ fn live_tailscale_end_to_end_self_hosting_smoke() {
         ),
         "live td repo export",
     );
-    assert_eq!(std::fs::read(export_dir.join("live.txt")).unwrap(), live_bytes);
-    assert_eq!(std::fs::read(export_dir.join("updated.txt")).unwrap(), updated_bytes);
+    assert_eq!(
+        std::fs::read(export_dir.join("live.txt")).unwrap(),
+        live_bytes
+    );
+    assert_eq!(
+        std::fs::read(export_dir.join("updated.txt")).unwrap(),
+        updated_bytes
+    );
 
     // Confirm loopback X-Forwarded-For queries real tailscaled and ignores spoofed login header.
     let loopback_addr = common::free_addr();

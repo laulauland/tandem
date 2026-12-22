@@ -77,7 +77,10 @@ fn create_source_git(dir: &Path) -> (std::path::PathBuf, Vec<u8>, Vec<u8>, Strin
 fn parse_json(output: &std::process::Output, context: &str) -> serde_json::Value {
     let text = common::stdout_str(output);
     serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!("{context}: invalid JSON: {error}\nstdout:\n{text}\nstderr:\n{}", common::stderr_str(output))
+        panic!(
+            "{context}: invalid JSON: {error}\nstdout:\n{text}\nstderr:\n{}",
+            common::stderr_str(output)
+        )
     })
 }
 
@@ -189,7 +192,10 @@ fn forge_imports_clones_publishes_recovers_from_bucket_and_deletes() {
             "--workspace",
             "agent-a",
         ],
-        &[("TANDEM_CACHE_DIR", tmp.path().join("client-cache").to_str().unwrap())],
+        &[(
+            "TANDEM_CACHE_DIR",
+            tmp.path().join("client-cache").to_str().unwrap(),
+        )],
         &home,
     );
     common::assert_ok(&clone_output, "td clone imported repository");
@@ -210,7 +216,10 @@ fn forge_imports_clones_publishes_recovers_from_bucket_and_deletes() {
     let publish_output = common::run_tandem_in_with_env(
         &clone_dir,
         &["new", "-m", "publish new file"],
-        &[("TANDEM_CACHE_DIR", tmp.path().join("client-cache").to_str().unwrap())],
+        &[(
+            "TANDEM_CACHE_DIR",
+            tmp.path().join("client-cache").to_str().unwrap(),
+        )],
         &home,
     );
     common::assert_ok(&publish_output, "publish new file");
@@ -224,7 +233,10 @@ fn forge_imports_clones_publishes_recovers_from_bucket_and_deletes() {
             "agent-a@",
             "new.txt",
         ],
-        &[("TANDEM_CACHE_DIR", tmp.path().join("client-cache").to_str().unwrap())],
+        &[(
+            "TANDEM_CACHE_DIR",
+            tmp.path().join("client-cache").to_str().unwrap(),
+        )],
         &home,
     );
     common::assert_ok(&show, "read published new.txt from server");
@@ -324,6 +336,22 @@ fn clone_reports_missing_repository_and_creates_it_with_create_flag() {
     let forge = ForgeProcess::start(&cache, &addr, &bucket, &home);
     let repo_url = format!("http://{}/repos/missing", forge.addr);
 
+    let invalid = common::run_tandem_in(
+        tmp.path(),
+        &[
+            "clone",
+            &repo_url,
+            "invalid",
+            "--create",
+            "--sparse",
+            "../outside",
+        ],
+        &home,
+    );
+    assert!(!invalid.status.success());
+    assert!(common::stderr_str(&invalid).contains("invalid sparse path"));
+
+    // Invalid sparse input must leave the repository uncreated.
     let first = tmp.path().join("first");
     let fail = common::run_tandem_in(
         tmp.path(),
@@ -339,7 +367,9 @@ fn clone_reports_missing_repository_and_creates_it_with_create_flag() {
     assert!(!fail.status.success(), "clone of a missing repo succeeded");
     let stderr = common::stderr_str(&fail);
     assert!(
-        stderr.contains("missing") && stderr.contains("--create") && stderr.contains("td repo create"),
+        stderr.contains("missing")
+            && stderr.contains("--create")
+            && stderr.contains("td repo create"),
         "missing-repository error should name the repo and the two ways to create it:\n{stderr}"
     );
 
@@ -425,7 +455,10 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
     let feature_sha = common::stdout_str(&common::run_git_in(&source, &["rev-parse", "HEAD"]))
         .trim()
         .to_string();
-    common::assert_ok(&common::run_git_in(&source, &["branch", "feature"]), "branch feature");
+    common::assert_ok(
+        &common::run_git_in(&source, &["branch", "feature"]),
+        "branch feature",
+    );
 
     let main_extra = b"second main commit\n".to_vec();
     std::fs::write(source.join("main.txt"), &main_extra).unwrap();
@@ -571,10 +604,22 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
         common::stdout_str(&common::run_git_in(&export_dir, &["rev-parse", "main"])).trim(),
         landed_main_sha
     );
-    assert_eq!(std::fs::read(export_dir.join("nested/data.bin")).unwrap(), nested_bytes);
-    assert_eq!(std::fs::read(export_dir.join("main.txt")).unwrap(), main_extra);
-    assert_eq!(std::fs::read(export_dir.join("landed.txt")).unwrap(), landed_bytes);
-    assert_eq!(std::fs::read(export_dir.join("run.sh")).unwrap(), script_bytes);
+    assert_eq!(
+        std::fs::read(export_dir.join("nested/data.bin")).unwrap(),
+        nested_bytes
+    );
+    assert_eq!(
+        std::fs::read(export_dir.join("main.txt")).unwrap(),
+        main_extra
+    );
+    assert_eq!(
+        std::fs::read(export_dir.join("landed.txt")).unwrap(),
+        landed_bytes
+    );
+    assert_eq!(
+        std::fs::read(export_dir.join("run.sh")).unwrap(),
+        script_bytes
+    );
     assert_eq!(
         std::fs::metadata(export_dir.join("run.sh"))
             .unwrap()
@@ -628,7 +673,13 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
     common::assert_ok(
         &common::run_tandem_in(
             tmp.path(),
-            &["repo", "delete", "--server", &forge.addr, "server-local-repo"],
+            &[
+                "repo",
+                "delete",
+                "--server",
+                &forge.addr,
+                "server-local-repo",
+            ],
             &home,
         ),
         "soft delete server-local-repo",
@@ -643,7 +694,14 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
     common::assert_ok(
         &common::run_tandem_in(
             tmp.path(),
-            &["repo", "delete", "--server", &forge.addr, "bundle-repo", "--purge"],
+            &[
+                "repo",
+                "delete",
+                "--server",
+                &forge.addr,
+                "bundle-repo",
+                "--purge",
+            ],
             &home,
         ),
         "purge delete bundle-repo",

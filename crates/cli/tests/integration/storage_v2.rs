@@ -7,12 +7,8 @@ use crate::common;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
-use jj_tandem_client::{
-    FileChange, FileChangeAction, SnapshotRequest, TandemClient,
-};
-use jj_tandem_protocol::forge::{
-    CompactResponse, SearchResponse, StorageStatsResponse,
-};
+use jj_tandem_client::{FileChange, FileChangeAction, SnapshotRequest, TandemClient};
+use jj_tandem_protocol::forge::{CompactResponse, SearchResponse, StorageStatsResponse};
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::wire;
 use tempfile::TempDir;
@@ -29,13 +25,7 @@ struct ForgeProcess {
 }
 
 impl ForgeProcess {
-    fn start(
-        repo: &Path,
-        addr: &str,
-        bucket: &Path,
-        home: &Path,
-        env: &[(&str, &str)],
-    ) -> Self {
+    fn start(repo: &Path, addr: &str, bucket: &Path, home: &Path, env: &[(&str, &str)]) -> Self {
         std::fs::create_dir_all(repo).unwrap();
         let bucket_text = bucket.to_string_lossy().into_owned();
         let args = ["--auth", "none", "--bucket", bucket_text.as_str()];
@@ -289,7 +279,10 @@ fn storage_v2_compaction_gc_bounded_nvme_cache_and_o1_cold_recovery() {
     );
     let stats: StorageStatsResponse =
         serde_json::from_value(stats_value).expect("decode StorageStatsResponse");
-    assert!(stats.checkpoint_loaded, "checkpoint was not loaded: {stats:?}");
+    assert!(
+        stats.checkpoint_loaded,
+        "checkpoint was not loaded: {stats:?}"
+    );
     assert_eq!(
         stats.checkpoint_id.as_deref(),
         Some(compact.checkpoint_id.as_str())
@@ -365,9 +358,7 @@ fn storage_v2_compaction_gc_bounded_nvme_cache_and_o1_cold_recovery() {
     let expected_line = landed_header(2, 3);
     assert!(
         search.matches.iter().any(|found| {
-            found.path == expected_path
-                && found.line_number == 1
-                && found.line == expected_line
+            found.path == expected_path && found.line_number == 1 && found.line == expected_line
         }),
         "expected exact match in {expected_path} line 1, got matches: {:?}",
         search.matches

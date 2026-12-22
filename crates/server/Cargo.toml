@@ -19,7 +19,6 @@ libc.workspace = true
 jj-tandem-protocol.workspace = true
 jj-tandem-repository.workspace = true
 jj-tandem-storage.workspace = true
-rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true

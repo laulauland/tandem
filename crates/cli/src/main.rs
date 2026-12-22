@@ -12,16 +12,16 @@ use jj_tandem_client::{
     forge_list_repos, forge_whoami, LandRequest, TandemClient,
 };
 use jj_tandem_protocol::forge::{
-    validate_github_owner, validate_github_repo, CheckRun, CheckStatus, ForgeRole,
-    GitHubAppSource, GitHubAppStatusResponse, ImportGitHubRequest, MirrorSyncState,
-    ReportCheckRequest, SetGitHubMirrorRequest,
+    validate_github_owner, validate_github_repo, CheckRun, CheckStatus, ForgeRole, GitHubAppSource,
+    GitHubAppStatusResponse, ImportGitHubRequest, MirrorSyncState, ReportCheckRequest,
+    SetGitHubMirrorRequest,
 };
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_server::{self as server, control, resolve_control_socket};
 use jj_tandem_workspace::{
     checkout_ephemeral, clone_tandem_workspace_with_options, init_tandem_workspace, is_running,
     read_status, resolve_debounce, run_daemon, run_watch as watch_heads,
-    user_settings_from_environment, CloneOptions, DaemonOptions, WorkspaceOrigin,
+    user_settings_from_environment, CheckoutSummary, CloneOptions, DaemonOptions, WorkspaceOrigin,
 };
 
 use std::path::Path;
@@ -82,7 +82,7 @@ ENVIRONMENT:
                             cache of immutable objects. Defaults to 2 GiB
     TANDEM_COMPACT_INTERVAL_SECS
                             Interval in seconds for background compaction and GC
-                            in `td serve` (0 disables background compaction)
+                            in `td serve` (default: 3600, 0 disables)
     TANDEM_GITHUB_APP_ID    GitHub App numeric ID used to authenticate one-way
                             push mirrors in `td serve`
     TANDEM_GITHUB_APP_PRIVATE_KEY_PATH
@@ -300,7 +300,7 @@ enum Commands {
         #[arg(long)]
         single_repo: bool,
         /// Interval in seconds for background compaction and GC (0 disables)
-        #[arg(long, env = "TANDEM_COMPACT_INTERVAL_SECS", default_value_t = 0)]
+        #[arg(long, env = "TANDEM_COMPACT_INTERVAL_SECS", default_value_t = 3600)]
         compact_interval_secs: u64,
         /// Interval in seconds for background GitHub push mirror sync (0 disables)
         #[arg(long, env = "TANDEM_MIRROR_INTERVAL_SECS", default_value_t = 30)]
@@ -361,6 +361,9 @@ enum Commands {
         /// Materialize conflicted paths instead of refusing
         #[arg(long)]
         allow_conflicts: bool,
+        /// Print the resolved change and commit IDs and checkout counts as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Search a revision on the server
@@ -406,12 +409,17 @@ enum Commands {
     /// Land a workspace or revision onto a bookmark
     Land {
         /// Source workspace (workspace:<name>) or revision
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         source: String,
         /// Server address (host:port) or repository address (<host>/<repo>)
         #[arg(long, env = "TANDEM_SERVER")]
         server: Option<String>,
         /// Target bookmark to land onto
-        #[arg(long, default_value = "main")]
+        #[arg(
+            long,
+            default_value = "main",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
         into: String,
         /// Allow landing conflicted merges
         #[arg(long)]
@@ -606,13 +614,13 @@ enum RepoCommands {
         #[arg(long)]
         mirror: bool,
         /// Bookmark to mirror when --mirror is set (repeatable)
-        #[arg(long = "bookmark")]
+        #[arg(long = "bookmark", requires = "mirror")]
         bookmarks: Vec<String>,
         /// Override the GitHub App installation ID for the import and mirror
         #[arg(long)]
         installation_id: Option<u64>,
         /// Force-push mirrored branches when --mirror is set
-        #[arg(long)]
+        #[arg(long, requires = "mirror")]
         force: bool,
         /// Output as JSON
         #[arg(long)]
@@ -903,7 +911,8 @@ pub fn main() -> ExitCode {
             rev,
             sparse,
             allow_conflicts,
-        }) => run_checkout(&server, &dir, &rev, &sparse, allow_conflicts),
+            json,
+        }) => run_checkout(&server, &dir, &rev, &sparse, allow_conflicts, json),
         Some(Commands::Search {
             query,
             server,
@@ -1283,11 +1292,7 @@ fn encode_query_component(value: &str) -> String {
     out
 }
 
-fn build_github_setup_url(
-    base_setup_url: &str,
-    org: Option<&str>,
-    name: Option<&str>,
-) -> String {
+fn build_github_setup_url(base_setup_url: &str, org: Option<&str>, name: Option<&str>) -> String {
     let mut url = base_setup_url.to_string();
     let mut params = Vec::new();
     if let Some(org) = org {
@@ -1710,7 +1715,10 @@ fn run_repo_export(
                 .unwrap()
             );
         } else {
-            println!("exported Git bundle to {dest} ({} bytes)", bundle_bytes.len());
+            println!(
+                "exported Git bundle to {dest} ({} bytes)",
+                bundle_bytes.len()
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -1768,8 +1776,8 @@ fn run_repo_export(
     };
     let dest_str = dest_path.to_string_lossy();
     let bundle_str = bundle_path.to_string_lossy();
-    if let Err(message) = run_git(&["init", "--quiet", &dest_str])
-        .and_then(|_| {
+    if let Err(message) =
+        run_git(&["init", "--quiet", "-b", "main", "--", &dest_str]).and_then(|_| {
             run_git(&[
                 "-C",
                 &dest_str,
@@ -1803,8 +1811,18 @@ fn run_repo_export(
     };
     let checked_out = branch
         .filter(|requested| branches.iter().any(|name| name == requested))
-        .or_else(|| branches.iter().find(|name| name.as_str() == "main").map(String::as_str))
-        .or_else(|| branches.iter().find(|name| name.as_str() == "master").map(String::as_str))
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|name| name.as_str() == "main")
+                .map(String::as_str)
+        })
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|name| name.as_str() == "master")
+                .map(String::as_str)
+        })
         .or_else(|| branches.first().map(String::as_str))
         .map(str::to_string);
     if let Some(selected) = checked_out.as_deref() {
@@ -2194,7 +2212,12 @@ fn run_repo_mirror_remove(server_addr: &str, name: Option<&str>) -> ExitCode {
     }
 }
 
-fn run_repo_mirror_sync(server_addr: &str, name: Option<&str>, force: bool, json: bool) -> ExitCode {
+fn run_repo_mirror_sync(
+    server_addr: &str,
+    name: Option<&str>,
+    force: bool,
+    json: bool,
+) -> ExitCode {
     let base_url = match resolve_storage_base_url(server_addr, name) {
         Ok(base_url) => base_url,
         Err(error) => {
@@ -2214,7 +2237,10 @@ fn run_repo_mirror_sync(server_addr: &str, name: Option<&str>, force: bool, json
             if json {
                 println!("{}", serde_json::to_string_pretty(&response).unwrap());
             } else if response.skipped {
-                println!("skipped (state: {})", mirror_state_name(response.status.state));
+                println!(
+                    "skipped (state: {})",
+                    mirror_state_name(response.status.state)
+                );
             } else {
                 println!("state: {}", mirror_state_name(response.status.state));
                 println!("pushed_refs: {}", format_pushed_refs(&response.pushed_refs));
@@ -2310,14 +2336,7 @@ fn run_up(
     control_socket: Option<&str>,
     bucket: Option<&str>,
 ) -> ExitCode {
-    match server::start_background(
-        repo,
-        listen,
-        log_level,
-        log_file,
-        control_socket,
-        bucket,
-    ) {
+    match server::start_background(repo, listen, log_level, log_file, control_socket, bucket) {
         Ok(started) => {
             println!(
                 "tandem running on {}, PID {}",
@@ -2446,11 +2465,7 @@ fn load_user_settings_from_environment() -> Result<jj_lib::settings::UserSetting
     user_settings_from_environment().map_err(|e| format!("{e:#}"))
 }
 
-fn run_tandem_init(
-    server_addr: &str,
-    workspace_name: &str,
-    workspace_path_str: &str,
-) -> ExitCode {
+fn run_tandem_init(server_addr: &str, workspace_name: &str, workspace_path_str: &str) -> ExitCode {
     let settings = match load_user_settings_from_environment() {
         Ok(s) => s,
         Err(e) => {
@@ -2508,11 +2523,12 @@ fn resolve_repo_base_url_from(
 
     let mut dir = Some(start_dir);
     while let Some(current) = dir {
-        let store_dir = current.join(".jj").join("repo").join("store");
-        if store_dir.is_dir() {
-            if let Ok(address) = jj_tandem_client::repo_link::read_server_address(&store_dir) {
-                return CloneTarget::parse(&address).map(|target| target.base_url);
-            }
+        let jj_dir = current.join(".jj");
+        if jj_dir.is_dir() {
+            let store_dir = jj_dir.join("repo").join("store");
+            let address = jj_tandem_client::repo_link::read_server_address(&store_dir)
+                .map_err(|error| format!("{error}: pass --server <addr> or set TANDEM_SERVER"))?;
+            return CloneTarget::parse(&address).map(|target| target.base_url);
         }
         dir = current.parent();
     }
@@ -2539,6 +2555,11 @@ fn run_clone(
             return ExitCode::FAILURE;
         }
     };
+    // A bad path must fail before --create can change the forge.
+    if let Err(error) = jj_tandem_workspace::parse_sparse_paths(sparse) {
+        eprintln!("error: {error:#}");
+        return ExitCode::FAILURE;
+    }
     if let Some(repo_name) = target.repo.as_ref() {
         let client = match jj_tandem_client::http_client::build_http_client(Some(
             std::time::Duration::from_secs(30),
@@ -2558,12 +2579,9 @@ fn run_clone(
             Ok(response) if response.status().is_success() => {}
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
                 if create {
-                    if let Err(error) = forge_create_repo(
-                        &target.forge_url,
-                        repo_name.as_str(),
-                        None,
-                        None,
-                    ) {
+                    if let Err(error) =
+                        forge_create_repo(&target.forge_url, repo_name.as_str(), None, None)
+                    {
                         eprintln!("error: {error:#}");
                         return ExitCode::FAILURE;
                     }
@@ -2636,6 +2654,7 @@ fn run_checkout(
     rev: &str,
     sparse: &[String],
     allow_conflicts: bool,
+    json: bool,
 ) -> ExitCode {
     let base_url = match resolve_repo_base_url(Some(server)) {
         Ok(base_url) => base_url,
@@ -2644,28 +2663,30 @@ fn run_checkout(
             return ExitCode::FAILURE;
         }
     };
-    match checkout_ephemeral(
-        &base_url,
-        Path::new(dir),
-        rev,
-        sparse,
-        allow_conflicts,
-    ) {
+    match checkout_ephemeral(&base_url, Path::new(dir), rev, sparse, allow_conflicts) {
         Ok(summary) => {
-            println!(
-                "Checked out {} into {} ({} files, {} symlinks, {} objects fetched)",
-                summary.commit_id,
-                dir,
-                summary.files_written,
-                summary.symlinks_written,
-                summary.objects_fetched
-            );
+            println!("{}", format_checkout(&summary, dir, json));
             ExitCode::SUCCESS
         }
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn format_checkout(summary: &CheckoutSummary, dir: &str, json: bool) -> String {
+    if json {
+        serde_json::to_string_pretty(summary).unwrap()
+    } else {
+        format!(
+            "Checked out {} into {} ({} files, {} symlinks, {} objects fetched)",
+            summary.commit_id,
+            dir,
+            summary.files_written,
+            summary.symlinks_written,
+            summary.objects_fetched
+        )
     }
 }
 
@@ -2788,7 +2809,14 @@ fn validate_check_report_target(
     change_id: Option<&str>,
     commit_id: Option<&str>,
 ) -> Result<(), String> {
-    if rev.is_none() && (change_id.is_none() || commit_id.is_none()) {
+    let missing_value = [rev, change_id, commit_id]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().is_empty());
+    if missing_value
+        || change_id.is_some() != commit_id.is_some()
+        || (rev.is_none() && change_id.is_none())
+    {
         return Err(
             "td checks report needs --rev, or both --change-id and --commit-id".to_string(),
         );
@@ -3110,6 +3138,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkout_json_reports_resolved_change_and_commit_ids() {
+        let cli =
+            Cli::try_parse_from(["td", "checkout", "forge.ts.net/monorepo", "--json"]).unwrap();
+        let Some(Commands::Checkout { json, dir, .. }) = cli.command else {
+            panic!("expected checkout");
+        };
+        assert!(json);
+        let summary = CheckoutSummary {
+            change_id: "change".into(),
+            commit_id: "commit".into(),
+            files_written: 2,
+            symlinks_written: 1,
+            objects_fetched: 3,
+        };
+        let output = format_checkout(&summary, &dir, json);
+        let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(value["changeId"], "change");
+        assert_eq!(value["commitId"], "commit");
+        assert_eq!(
+            format_checkout(&summary, &dir, false),
+            "Checked out commit into . (2 files, 1 symlinks, 3 objects fetched)"
+        );
+    }
+
+    #[test]
     fn cli_parses_sparse_clone_and_step_two_commands() {
         let cli = Cli::try_parse_from([
             "td",
@@ -3160,7 +3213,9 @@ mod tests {
                 rev,
                 sparse,
                 allow_conflicts,
+                json,
             }) => {
+                assert!(!json);
                 assert_eq!(server, "http://127.0.0.1:13013/repos/monorepo");
                 assert_eq!(dir, "ci-out");
                 assert_eq!(rev, "main");
@@ -3171,8 +3226,19 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "td", "search", "needle", "--server", "http://127.0.0.1:13013", "--rev", "dev",
-            "--path", "services/api", "--regex", "--limit", "5", "--json",
+            "td",
+            "search",
+            "needle",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--rev",
+            "dev",
+            "--path",
+            "services/api",
+            "--regex",
+            "--limit",
+            "5",
+            "--json",
         ])
         .expect("parse search");
         match cli.command {
@@ -3206,8 +3272,17 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "td", "land", "workspace:agent-1", "--server", "http://127.0.0.1:13013/repos/monorepo",
-            "--into", "release", "--allow-conflicts", "--message", "land it", "--json",
+            "td",
+            "land",
+            "workspace:agent-1",
+            "--server",
+            "http://127.0.0.1:13013/repos/monorepo",
+            "--into",
+            "release",
+            "--allow-conflicts",
+            "--message",
+            "land it",
+            "--json",
         ])
         .expect("parse land");
         match cli.command {
@@ -3237,11 +3312,8 @@ mod tests {
     fn resolve_repo_base_url_parses_addresses_and_reports_missing_server() {
         let tmp = tempfile::tempdir().expect("temp dir");
         assert_eq!(
-            resolve_repo_base_url_from(
-                Some("http://127.0.0.1:13013/repos/monorepo"),
-                tmp.path()
-            )
-            .expect("explicit URL"),
+            resolve_repo_base_url_from(Some("http://127.0.0.1:13013/repos/monorepo"), tmp.path())
+                .expect("explicit URL"),
             "http://127.0.0.1:13013/repos/monorepo"
         );
         assert_eq!(
@@ -3273,6 +3345,11 @@ mod tests {
             resolve_repo_base_url_from(None, &nested).expect("linked server"),
             "http://127.0.0.1:4242/repos/monorepo"
         );
+
+        // A nested jj repository must not inherit the outer forge for land/checks.
+        std::fs::create_dir_all(nested.join(".jj/repo/store")).unwrap();
+        let error = resolve_repo_base_url_from(None, &nested).unwrap_err();
+        assert!(error.contains("--server") && error.contains("TANDEM_SERVER"));
     }
 
     #[test]
@@ -3391,6 +3468,10 @@ mod tests {
             (None, None, None),
             (None, Some("cc"), None),
             (None, None, Some("dd")),
+            (Some("main"), Some("cc"), None),
+            (Some("main"), None, Some("dd")),
+            (Some(""), None, None),
+            (None, Some(""), Some("dd")),
         ] {
             let error = validate_check_report_target(rev, change_id, commit_id).unwrap_err();
             assert!(error.contains("--rev"), "{error}");
@@ -3423,12 +3504,7 @@ mod tests {
         .expect("parse repo status");
         match cli.command {
             Some(Commands::Repo {
-                command:
-                    RepoCommands::Status {
-                        server,
-                        name,
-                        json,
-                    },
+                command: RepoCommands::Status { server, name, json },
             }) => {
                 assert_eq!(server, "http://127.0.0.1:13013");
                 assert_eq!(name.as_deref(), Some("monorepo"));
@@ -3777,8 +3853,12 @@ mod tests {
         match serve.command {
             Some(Commands::Serve {
                 mirror_interval_secs,
+                compact_interval_secs,
                 ..
-            }) => assert_eq!(mirror_interval_secs, 5),
+            }) => {
+                assert_eq!(mirror_interval_secs, 5);
+                assert_eq!(compact_interval_secs, 3600);
+            }
             _ => panic!("expected serve"),
         }
     }
@@ -3792,7 +3872,11 @@ mod tests {
             ("https://github.com/acme/demo.git", "acme", "demo"),
             ("http://github.com/acme/demo", "acme", "demo"),
             ("http://github.com/acme/demo.git", "acme", "demo"),
-            ("  https://GITHUB.COM/my-org/my.repo_1.git  ", "my-org", "my.repo_1"),
+            (
+                "  https://GITHUB.COM/my-org/my.repo_1.git  ",
+                "my-org",
+                "my.repo_1",
+            ),
         ] {
             let (owner, repo) =
                 parse_github_mirror_target(raw).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
@@ -3917,10 +4001,7 @@ mod tests {
         .expect("parse serve --state-dir");
         match serve.command {
             Some(Commands::Serve { state_dir, .. }) => {
-                assert_eq!(
-                    state_dir.as_deref(),
-                    Some(Path::new("/var/lib/tandem"))
-                );
+                assert_eq!(state_dir.as_deref(), Some(Path::new("/var/lib/tandem")));
             }
             _ => panic!("expected serve"),
         }
@@ -3948,6 +4029,33 @@ mod tests {
             ),
             "https://forge.ts.net/api/github/setup?existing=1&org=acme"
         );
+    }
+
+    #[test]
+    fn land_rejects_empty_targets_instead_of_defaulting_to_main() {
+        for args in [
+            ["td", "land", "source", "--into", ""],
+            ["td", "land", "", "--into", "main"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_mirror_options_without_a_mirror() {
+        for extra in [vec!["--force"], vec!["--bookmark", "main"]] {
+            let mut args = vec![
+                "td",
+                "repo",
+                "import",
+                "--server",
+                "host",
+                "github:org/repo",
+            ];
+            args.extend(extra);
+            let err = Cli::try_parse_from(args).err().expect("requires mirror");
+            assert!(err.to_string().contains("--mirror"), "{err}");
+        }
     }
 
     #[test]

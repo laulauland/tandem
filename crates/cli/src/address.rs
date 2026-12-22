@@ -13,6 +13,7 @@
 //! last alphanumeric. Checking it here means a typo costs a message, not a
 //! round trip.
 
+use jj_tandem_client::http_client::ConnectorTarget;
 use jj_tandem_protocol::names::RepositoryName;
 
 /// Where a clone points, and the repository it asks for when the host serves
@@ -78,6 +79,8 @@ impl CloneTarget {
         });
 
         let forge_url = format!("{scheme}://{host}");
+        ConnectorTarget::parse(&forge_url)
+            .map_err(|error| format!("invalid address {address:?}: {error}"))?;
         let base_url = match &repo {
             Some(repo) => format!("{forge_url}/repos/{}", repo.as_str()),
             None => forge_url.clone(),
@@ -210,6 +213,19 @@ mod tests {
         let target = CloneTarget::parse("tandem.land/my.repo_2").expect("parse");
         let repo = target.repo.as_ref().expect("a repository");
         assert_eq!(repo.as_str(), "my.repo_2");
+    }
+
+    #[test]
+    fn malformed_hosts_fail_before_connecting() {
+        for address in [
+            "host#fragment/repo",
+            "host?query/repo",
+            "host:bad/repo",
+            "bad host/repo",
+        ] {
+            let err = CloneTarget::parse(address).expect_err(address);
+            assert!(err.contains(address), "{err}");
+        }
     }
 
     #[test]

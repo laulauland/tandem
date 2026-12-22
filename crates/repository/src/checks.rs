@@ -9,9 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use jj_lib::object_id::ObjectId as _;
-use jj_tandem_protocol::forge::{
-    CheckRun, ForgeEvent, ListChecksResponse, ReportCheckRequest,
-};
+use jj_tandem_protocol::forge::{CheckRun, ForgeEvent, ListChecksResponse, ReportCheckRequest};
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::CasError;
 
@@ -112,8 +110,7 @@ impl Repository {
                     None => (BTreeMap::new(), None),
                 };
                 checks.insert(name.clone(), check.clone());
-                let data = serde_json::to_vec_pretty(&checks)
-                    .context("encode checks metadata")?;
+                let data = serde_json::to_vec_pretty(&checks).context("encode checks metadata")?;
                 match self
                     .bucket
                     .compare_and_put(&key, &data, expected_etag.as_deref())
@@ -133,9 +130,7 @@ impl Repository {
                 }
             }
             if !written {
-                bail!(
-                    "write checks metadata {key}: lost {MAX_CAS_ATTEMPTS} conditional-put races"
-                );
+                bail!("write checks metadata {key}: lost {MAX_CAS_ATTEMPTS} conditional-put races");
             }
         } else {
             let _guard = self
@@ -151,8 +146,7 @@ impl Repository {
                 None => BTreeMap::new(),
             };
             checks.insert(name.clone(), check.clone());
-            let data =
-                serde_json::to_vec_pretty(&checks).context("encode checks metadata")?;
+            let data = serde_json::to_vec_pretty(&checks).context("encode checks metadata")?;
             self.bucket
                 .put_overwrite(&key, &data)
                 .with_context(|| format!("write checks metadata {key}"))?;
@@ -188,9 +182,7 @@ impl Repository {
                 .as_deref()
                 .is_some_and(|change| change != rev_change)
             {
-                return Ok(ListChecksResponse {
-                    checks: Vec::new(),
-                });
+                return Ok(ListChecksResponse { checks: Vec::new() });
             }
             Some(rev_change)
         } else {
@@ -283,11 +275,8 @@ mod tests {
     }
 
     fn test_settings() -> UserSettings {
-        UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .expect("test settings")
+        UserSettings::from_config_and_home_dir(jj_lib::config::StackedConfig::with_defaults(), None)
+            .expect("test settings")
     }
 
     fn bucket_spec(root: &Path) -> String {
@@ -441,11 +430,7 @@ mod tests {
         let settings = test_settings();
         let root = TestTempDir::new("concurrent");
         let spec = bucket_spec(root.path());
-        let repo = Arc::new(open_repo(
-            &settings,
-            root.path().join("repo"),
-            &spec,
-        ));
+        let repo = Arc::new(open_repo(&settings, root.path().join("repo"), &spec));
         let (change_id, commit_id) = snapshot(&repo, "ws");
 
         let names = ["lint", "unit", "integration", "bench"];
@@ -471,8 +456,11 @@ mod tests {
         let listed = repo
             .list_checks_sync(Some(&change_id), None, None)
             .expect("list checks");
-        let mut listed_names: Vec<&str> =
-            listed.checks.iter().map(|check| check.name.as_str()).collect();
+        let mut listed_names: Vec<&str> = listed
+            .checks
+            .iter()
+            .map(|check| check.name.as_str())
+            .collect();
         listed_names.sort();
         let mut expected = names.to_vec();
         expected.sort();
@@ -496,9 +484,7 @@ mod tests {
             changes: vec![FileChange {
                 path: "b.txt".to_string(),
                 action: FileChangeAction::Upsert,
-                content_base64: Some(
-                    base64::engine::general_purpose::STANDARD.encode(b"other\n"),
-                ),
+                content_base64: Some(base64::engine::general_purpose::STANDARD.encode(b"other\n")),
                 file_id: None,
                 executable: Some(false),
                 symlink_target: None,
@@ -536,9 +522,7 @@ mod tests {
         assert_eq!(by_commit.checks.len(), 1);
         assert_eq!(by_commit.checks[0].commit_id, old_commit_id);
 
-        let all = repo
-            .list_checks_sync(None, None, None)
-            .expect("list all");
+        let all = repo.list_checks_sync(None, None, None).expect("list all");
         assert_eq!(all.checks.len(), 2);
 
         // Rewrite the commit with a new description: commit ID changes, Change
@@ -609,8 +593,11 @@ mod tests {
             .list_checks_sync(Some(&change_id), None, None)
             .expect("list after cold recovery");
         assert_eq!(listed.checks.len(), 2);
-        let mut names: Vec<&str> =
-            listed.checks.iter().map(|check| check.name.as_str()).collect();
+        let mut names: Vec<&str> = listed
+            .checks
+            .iter()
+            .map(|check| check.name.as_str())
+            .collect();
         names.sort();
         assert_eq!(names, vec!["lint", "unit"]);
         let lint = listed

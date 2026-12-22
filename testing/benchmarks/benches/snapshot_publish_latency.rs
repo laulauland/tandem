@@ -101,10 +101,7 @@ struct Report {
 /// one that was already there.
 enum ServerUnderTest {
     /// Started here, killed when the bench ends.
-    Spawned {
-        addr: String,
-        _child: KillOnDrop,
-    },
+    Spawned { addr: String, _child: KillOnDrop },
     /// Somebody else's, left alone.
     Remote { addr: String },
 }
@@ -333,12 +330,7 @@ fn unique_prefix(base: &str) -> String {
 
 // This local mode collects client/workspace timings only. Full host attribution
 // uses an external host with debug/trace JSON logging captured independently.
-fn spawn_server(
-    repo: &Path,
-    addr: &str,
-    bucket_spec: &str,
-    home: &Path,
-) -> Result<Child> {
+fn spawn_server(repo: &Path, addr: &str, bucket_spec: &str, home: &Path) -> Result<Child> {
     let mut cmd = Command::new(tandem_bin_path());
     cmd.args([
         "serve",

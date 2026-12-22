@@ -66,10 +66,7 @@ fn prepared_publish_survives_cold_restart_and_retry_after_discarded_response() {
         read_edited_file(&fresh, &change.commit_id).unwrap(),
         b"published exact bytes\0\xff"
     );
-    assert_eq!(
-        send(&cluster, None, &change.request, version).status(),
-        412
-    );
+    assert_eq!(send(&cluster, None, &change.request, version).status(), 412);
     let current = fresh.get_heads_state().unwrap().version;
     let retry = send(&cluster, None, &change.request, current);
     assert_eq!(retry.status(), 200, "{}", retry.text().unwrap());
@@ -91,25 +88,16 @@ fn mismatches_and_malformed_payloads_leave_heads_and_durable_index_unchanged() {
     for item in 0..change.request.objects.len() {
         let mut bad = change.request.clone();
         bad.objects[item].id[0] ^= 1;
-        assert_eq!(
-            send(&cluster, None, &bad, before.version).status(),
-            409
-        );
+        assert_eq!(send(&cluster, None, &bad, before.version).status(), 409);
         assert_eq!(client.get_heads_state().unwrap().version, before.version);
         assert_eq!(client.get_heads_state().unwrap().heads, before.heads);
     }
     let mut bad = change.request.clone();
     bad.heads.new_id = "00".repeat(64);
-    assert_eq!(
-        send(&cluster, None, &bad, before.version).status(),
-        409
-    );
+    assert_eq!(send(&cluster, None, &bad, before.version).status(), 409);
     let mut bad = change.request.clone();
     bad.objects[1].data = vec![255];
-    assert_eq!(
-        send(&cluster, None, &bad, before.version).status(),
-        400
-    );
+    assert_eq!(send(&cluster, None, &bad, before.version).status(), 400);
     assert_eq!(client.get_heads_state().unwrap().heads, before.heads);
 }
 
@@ -225,14 +213,9 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
         let before = client.get_heads_state().unwrap();
         cluster.faults.crash_at(Some(window));
         assert!(
-            !send(
-                &cluster,
-            None,
-                &change.request,
-                before.version
-            )
-            .status()
-            .is_success(),
+            !send(&cluster, None, &change.request, before.version)
+                .status()
+                .is_success(),
             "{window:?}"
         );
         assert!(cluster.halted());
@@ -253,12 +236,7 @@ fn all_publish_crash_windows_recover_and_retry_the_same_prepared_graph() {
                 b"crash exact\0\xff",
             );
         }
-        let retry = send(
-            &cluster,
-            None,
-            &change.request,
-            current.version,
-        );
+        let retry = send(&cluster, None, &change.request, current.version);
         assert_eq!(retry.status(), 200, "{window:?}: {}", retry.text().unwrap());
         cluster.cold_restart().unwrap();
         let fresh = TandemClient::connect(&cluster.addr).unwrap();
@@ -348,13 +326,7 @@ fn lost_http_response_retries_without_repreparing_the_change() {
         b"lost reply exact",
     );
     assert_eq!(
-        send(
-            &cluster,
-            None,
-            &change.request,
-            before.version
-        )
-        .status(),
+        send(&cluster, None, &change.request, before.version).status(),
         412
     );
     assert_eq!(

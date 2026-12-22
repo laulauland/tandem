@@ -90,9 +90,9 @@ fn pending_files_are_readable_and_flush_before_trees_and_commits() {
     assert_eq!(fx.rpc_request_count("putObjectsBatch"), 1);
     assert_eq!(
         common::api_get(&fx.addr, &format!("/api/objects/file/{}", id.hex()))
-        .bytes()
-        .unwrap()
-        .as_ref(),
+            .bytes()
+            .unwrap()
+            .as_ref(),
         payload,
         "the tree's file is on the server, independently of client caches"
     );
@@ -111,9 +111,9 @@ fn pending_files_are_readable_and_flush_before_trees_and_commits() {
     assert_eq!(fx.rpc_request_count("putObjectsBatch"), 2);
     assert_eq!(
         common::api_get(&fx.addr, &format!("/api/objects/file/{}", later_id.hex()))
-        .bytes()
-        .unwrap()
-        .as_ref(),
+            .bytes()
+            .unwrap()
+            .as_ref(),
         later
     );
 }
@@ -150,6 +150,6 @@ fn a_file_larger_than_the_batch_budget_uploads_without_being_buffered() {
     );
     let actual = common::api_get(&fx.addr, &format!("/api/objects/file/{}", id.hex()))
         .bytes()
-    .unwrap();
+        .unwrap();
     assert_eq!(actual.as_ref(), large);
 }

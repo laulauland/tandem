@@ -27,6 +27,15 @@ class WorkspaceChecks(unittest.TestCase):
                 if dep["kind"] != "dev" and dep["name"] in order:
                     self.assertLess(order.index(dep["name"]), order.index(package["name"]))
 
+    def test_cli_must_build_both_installed_commands(self):
+        for name in ("tandem", "td"):
+            with self.subTest(name=name):
+                metadata = copy.deepcopy(self.metadata)
+                cli = next(p for p in metadata["packages"] if p["name"] == "jj-tandem")
+                cli["targets"] = [t for t in cli["targets"] if t["name"] != name]
+                with self.assertRaisesRegex(ValueError, f"must own the {name} binary"):
+                    validate(metadata)
+
     def test_rejects_version_drift(self):
         metadata = copy.deepcopy(self.metadata)
         next(p for p in metadata["packages"] if p["name"] == "jj-tandem-wal")["version"] = "0.99.0"

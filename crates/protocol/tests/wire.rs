@@ -417,3 +417,24 @@ fn prepared_frame_roundtrips_and_rejects_every_truncation() {
         assert!(decode_prepared_publish(&bytes[..cut]).is_err());
     }
 }
+
+#[test]
+fn failed_batch_record_cannot_carry_an_object_id() {
+    let mut frame = encode_batch_response(&[BatchOutcome::Written {
+        id: vec![1],
+        normalized: b"error".to_vec(),
+    }]);
+    frame[8] = 1;
+    assert!(decode_batch_response(&frame).is_err());
+}
+
+#[test]
+fn missing_fetch_record_cannot_carry_data() {
+    let mut frame = encode_fetch_response(&[FetchObjectItem {
+        kind: KIND_FILE,
+        id: vec![1],
+        data: Some(b"data".to_vec()),
+    }]);
+    frame[8] = 1;
+    assert!(decode_fetch_response(&frame).is_err());
+}

@@ -106,13 +106,12 @@ impl SegmentBuilder {
         if raw_index.len() > MAX_RAW_LEN {
             bail!("segment index exceeds {MAX_RAW_LEN} bytes");
         }
-        let index_raw_len =
-            u32::try_from(raw_index.len()).context("segment index is too long")?;
+        let index_raw_len = u32::try_from(raw_index.len()).context("segment index is too long")?;
         let index_checksum = blake2b_128(&raw_index);
         let compressed_index =
             zstd::bulk::compress(&raw_index, ZSTD_LEVEL).context("compress segment index")?;
-        let index_zstd_len =
-            u32::try_from(compressed_index.len()).context("compressed segment index is too long")?;
+        let index_zstd_len = u32::try_from(compressed_index.len())
+            .context("compressed segment index is too long")?;
         let index_offset = u64::try_from(bytes.len()).context("segment index offset overflow")?;
         bytes.extend_from_slice(&compressed_index);
 
@@ -183,8 +182,8 @@ impl SegmentReader {
         }
 
         let compressed_index = &bytes[index_offset_usize..];
-        let raw_index =
-            zstd::bulk::decompress(compressed_index, index_raw_len).context("decompress segment index")?;
+        let raw_index = zstd::bulk::decompress(compressed_index, index_raw_len)
+            .context("decompress segment index")?;
         if raw_index.len() != index_raw_len {
             bail!(
                 "segment index decompressed to {} bytes, expected {index_raw_len}",
@@ -253,7 +252,10 @@ impl SegmentReader {
             });
         }
         if cursor != raw_index.len() {
-            bail!("segment index has {} trailing bytes", raw_index.len() - cursor);
+            bail!(
+                "segment index has {} trailing bytes",
+                raw_index.len() - cursor
+            );
         }
 
         let segment_id = blake2b_256_hex(&bytes);
@@ -333,14 +335,18 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32> {
     let slice = bytes
         .get(offset..offset + 4)
         .ok_or_else(|| anyhow::anyhow!("segment truncated at offset {offset}"))?;
-    Ok(u32::from_le_bytes(slice.try_into().expect("slice is 4 bytes")))
+    Ok(u32::from_le_bytes(
+        slice.try_into().expect("slice is 4 bytes"),
+    ))
 }
 
 fn read_u64(bytes: &[u8], offset: usize) -> Result<u64> {
     let slice = bytes
         .get(offset..offset + 8)
         .ok_or_else(|| anyhow::anyhow!("segment truncated at offset {offset}"))?;
-    Ok(u64::from_le_bytes(slice.try_into().expect("slice is 8 bytes")))
+    Ok(u64::from_le_bytes(
+        slice.try_into().expect("slice is 8 bytes"),
+    ))
 }
 
 #[cfg(test)]
@@ -382,7 +388,9 @@ mod tests {
         let (id, bytes, raw_bytes) = builder.finish().unwrap();
         assert_eq!(raw_bytes, expected_raw);
         assert_eq!(id.len(), 64);
-        assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         assert_eq!(&bytes[0..8], SEGMENT_MAGIC);
 
         let reader = SegmentReader::open(bytes).unwrap();
@@ -484,8 +492,7 @@ mod tests {
     #[test]
     fn corrupt_index_fails_to_open() {
         let (_id, mut bytes) = sample_segment();
-        let index_offset =
-            u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+        let index_offset = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
         bytes[index_offset] ^= 0x55;
         assert!(SegmentReader::open(bytes).is_err());
     }

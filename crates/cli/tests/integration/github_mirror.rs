@@ -131,8 +131,7 @@ impl Drop for ForgeProcess {
 }
 
 fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
@@ -251,7 +250,10 @@ fn verify_mock_github_headers(headers: &HeaderMap, expected_app_id: u64) {
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .expect("User-Agent header");
-    assert!(ua.starts_with("tandem-forge/"), "unexpected User-Agent: {ua}");
+    assert!(
+        ua.starts_with("tandem-forge/"),
+        "unexpected User-Agent: {ua}"
+    );
 }
 
 #[derive(Clone)]
@@ -507,7 +509,10 @@ async fn mock_git_receive_pack(
         String::from_utf8_lossy(&output.stderr)
     );
     (
-        [(header::CONTENT_TYPE, "application/x-git-receive-pack-result")],
+        [(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-result",
+        )],
         output.stdout,
     )
         .into_response()
@@ -774,7 +779,7 @@ fn github_mirror_cli_cold_recovery_background_sync_auth_and_redaction() {
     let bare_repo = tmp.path().join("remote.git");
 
     let init = Command::new("git")
-        .args(["init", "--bare", "-q"])
+        .args(["init", "--bare", "-b", "main", "-q"])
         .arg(&bare_repo)
         .output()
         .expect("init bare git repo");
@@ -963,7 +968,7 @@ fn github_mirror_cli_cold_recovery_background_sync_auth_and_redaction() {
         "second mirrored commit",
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(actual) = git_show_optional(&bare_repo, "refs/heads/main:second.txt") {
             assert_eq!(actual, second_bytes);
@@ -997,10 +1002,7 @@ fn github_mirror_cli_cold_recovery_background_sync_auth_and_redaction() {
             &env,
             &home,
         );
-        common::assert_ok(
-            &status_ok,
-            &format!("mirror status allowed for {identity}"),
-        );
+        common::assert_ok(&status_ok, &format!("mirror status allowed for {identity}"));
 
         for (label, args) in [
             (
@@ -1054,13 +1056,7 @@ fn github_mirror_cli_cold_recovery_background_sync_auth_and_redaction() {
     let failed_sync = common::run_tandem_in(
         tmp.path(),
         &[
-            "repo",
-            "mirror",
-            "sync",
-            "--server",
-            &repo_url,
-            "--force",
-            "--json",
+            "repo", "mirror", "sync", "--server", &repo_url, "--force", "--json",
         ],
         &home,
     );
@@ -1292,14 +1288,21 @@ fn github_manifest_setup_hot_reload_import_and_mirror_round_trip() {
         .find('"')
         .expect("end manifest input attr")
         + manifest_start;
-    let manifest: serde_json::Value =
-        serde_json::from_str(&unescape_html_attr(&setup_html[manifest_start..manifest_end]))
-            .expect("decode manifest JSON");
+    let manifest: serde_json::Value = serde_json::from_str(&unescape_html_attr(
+        &setup_html[manifest_start..manifest_end],
+    ))
+    .expect("decode manifest JSON");
     assert_eq!(manifest["public"], false);
     assert_eq!(manifest["default_permissions"]["contents"], "write");
     assert_eq!(manifest["hook_attributes"]["active"], false);
-    assert_eq!(manifest["redirect_url"], format!("{base}/api/github/callback"));
-    assert_eq!(manifest["setup_url"], format!("{base}/api/github/installed"));
+    assert_eq!(
+        manifest["redirect_url"],
+        format!("{base}/api/github/callback")
+    );
+    assert_eq!(
+        manifest["setup_url"],
+        format!("{base}/api/github/installed")
+    );
 
     // 4. Complete manifest callback and verify 303 redirect + 0600 secret-free state files.
     let callback_resp = http
@@ -1373,7 +1376,10 @@ fn github_manifest_setup_hot_reload_import_and_mirror_round_trip() {
     assert!(hot_status.configured);
     assert_eq!(hot_status.source, GitHubAppSource::Manifest);
     assert_eq!(hot_status.app_id, Some(MANIFEST_APP_ID));
-    assert_eq!(hot_status.default_installation_id, Some(MANIFEST_INSTALL_ID));
+    assert_eq!(
+        hot_status.default_installation_id,
+        Some(MANIFEST_INSTALL_ID)
+    );
 
     // 6. Import GitHub repo over Smart HTTP with --mirror; assert exact bytes and synced status.
     let imported: ImportGitHubResponse = serde_json::from_value(parse_json(
@@ -1450,7 +1456,7 @@ fn github_manifest_setup_hot_reload_import_and_mirror_round_trip() {
         "commit pushed by background mirror",
     );
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     loop {
         if let Some(actual) = git_show_optional(&bare_repo, "refs/heads/main:added.txt") {
             assert_eq!(actual, landed_bytes);

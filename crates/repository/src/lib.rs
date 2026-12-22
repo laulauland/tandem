@@ -81,8 +81,6 @@ pub struct Repository {
     catalog: Arc<storage_v2::SegmentCatalog>,
     /// Bounded local NVMe object cache.
     nvme: Arc<jj_tandem_storage::nvme_cache::NvmeCache>,
-    /// Etag of the Storage v2 manifest as this server last saw it.
-    manifest_etag: Mutex<Option<String>>,
     /// Configured NVMe cache capacity in bytes.
     nvme_cache_max_bytes: u64,
     /// The durable source of truth: WAL entries plus the CAS'd index object.
@@ -661,7 +659,6 @@ impl Repository {
             tandem_dir,
             catalog,
             nvme,
-            manifest_etag: Mutex::new(None),
             nvme_cache_max_bytes,
             bucket,
             bucket_conditional_put,
@@ -1297,6 +1294,7 @@ impl Repository {
             "tree" => {
                 let proto = jj_tandem_jj::protos::simple_store::Tree::decode(data)
                     .context("decode tree proto")?;
+                proto_convert::validate_git_tree(&proto)?;
                 let tree = proto_convert::tree_from_proto(proto);
                 let tree_id = pollster::block_on(backend.write_tree(RepoPath::root(), &tree))
                     .map_err(|e| anyhow!("write tree: {e}"))?;
@@ -1311,6 +1309,7 @@ impl Repository {
                 }
                 let proto = jj_tandem_jj::protos::simple_store::Commit::decode(data)
                     .context("decode commit proto")?;
+                proto_convert::validate_git_commit(&proto)?;
                 let commit = proto_convert::commit_from_proto(proto);
                 let (commit_id, stored_commit) =
                     pollster::block_on(backend.write_commit(commit, None))
@@ -1410,9 +1409,7 @@ impl Repository {
         match fs::read(&path) {
             Ok(bytes) => Ok(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(bytes) =
-                    self.catalog.fetch(storage_v2::KIND_OPERATION, id)?
-                {
+                if let Some(bytes) = self.catalog.fetch(storage_v2::KIND_OPERATION, id)? {
                     Ok(bytes)
                 } else {
                     Err(file_read_error(err, "operation", &hex))
@@ -1628,7 +1625,10 @@ impl Repository {
         let new_hex = to_hex(&new_id);
         let next_workspace_heads =
             updated_workspace_heads(&metadata.workspace_heads, workspace_id.as_deref(), &new_hex);
-        let next_version = metadata.version + 1;
+        let next_version = metadata
+            .version
+            .checked_add(1)
+            .context("heads version exhausted")?;
 
         // ── Durable before ack ──
         //
@@ -1782,9 +1782,7 @@ impl Repository {
             // No subscribers is the normal case, not a failure.
             Err(_) => tracing::trace!(version, "no watchers to wake"),
         }
-        let _ = self
-            .forge_events
-            .send(ForgeEvent::HeadsUpdated { version });
+        let _ = self.forge_events.send(ForgeEvent::HeadsUpdated { version });
     }
 
     /// Describe the materialized backend without imposing a transport protocol.

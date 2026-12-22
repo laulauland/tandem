@@ -266,7 +266,13 @@ fn git_push_works_from_a_materialized_repo() {
     common::assert_ok(
         &common::run_git_in(
             harness.tmp.path(),
-            &["init", "--bare", bare_remote.to_str().unwrap()],
+            &[
+                "init",
+                "--bare",
+                "-b",
+                "main",
+                bare_remote.to_str().unwrap(),
+            ],
         ),
         "git init --bare",
     );

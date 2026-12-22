@@ -178,10 +178,7 @@ pub fn start_background(
                 if let Ok(status) = control::client_status(&sock_path) {
                     if status.running {
                         write_last_listen(repo, &listen_addr);
-                        return Ok(StartedServer {
-                            listen_addr,
-                            pid,
-                        });
+                        return Ok(StartedServer { listen_addr, pid });
                     }
                 }
             }

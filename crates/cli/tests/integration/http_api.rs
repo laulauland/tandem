@@ -355,10 +355,7 @@ fn operations_and_views_are_readable_and_prefixes_resolve() {
     );
     assert!(!operation.bytes().unwrap().is_empty());
 
-    let single = json_at(
-        &fx.addr,
-        &format!("/api/ops?prefix={}", &head_id[..8]),
-    );
+    let single = json_at(&fx.addr, &format!("/api/ops?prefix={}", &head_id[..8]));
     assert_eq!(single["resolution"], "singleMatch");
     assert_eq!(single["id"].as_str().unwrap(), head_id);
 

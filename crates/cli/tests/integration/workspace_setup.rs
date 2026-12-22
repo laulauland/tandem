@@ -139,11 +139,7 @@ fn implicit_workspace_names_are_unique_and_tracked() {
     let ws_b_dir = fx.dir("agent-b");
 
     // Init A without --workspace -> should auto-generate non-default name.
-    let init_a = common::run_tandem_in(
-        &ws_a_dir,
-        &["init", "--server", &fx.addr, "."],
-        &home,
-    );
+    let init_a = common::run_tandem_in(&ws_a_dir, &["init", "--server", &fx.addr, "."], &home);
     common::assert_ok(&init_a, "workspace A init (implicit workspace)");
     let ws_a_name = parse_workspace_name_from_init(&init_a);
     assert_ne!(
@@ -174,11 +170,7 @@ fn implicit_workspace_names_are_unique_and_tracked() {
     );
 
     // Init B without --workspace after A has committed.
-    let init_b = common::run_tandem_in(
-        &ws_b_dir,
-        &["init", "--server", &fx.addr, "."],
-        &home,
-    );
+    let init_b = common::run_tandem_in(&ws_b_dir, &["init", "--server", &fx.addr, "."], &home);
     common::assert_ok(&init_b, "workspace B init (implicit workspace)");
     let ws_b_name = parse_workspace_name_from_init(&init_b);
     assert_ne!(

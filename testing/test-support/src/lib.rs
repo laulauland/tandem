@@ -82,6 +82,5 @@ pub fn test_settings() -> Result<UserSettings> {
     let resolved = config_env
         .resolve_config(&raw_config)
         .context("resolve the suite's jj config")?;
-    UserSettings::from_config_and_home_dir(resolved, None)
-        .context("create the suite's jj settings")
+    UserSettings::from_config_and_home_dir(resolved, None).context("create the suite's jj settings")
 }

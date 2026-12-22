@@ -21,43 +21,52 @@ const EVENT_NAME_TO_KIND: Record<string, ForgeEvent["kind"]> = {
   checkUpdated: "checkUpdated",
 };
 
-function isKnownEventKind(kind: unknown): kind is ForgeEvent["kind"] {
-  return (
-    kind === "headsUpdated" ||
-    kind === "workspaceUpdated" ||
-    kind === "repoLanded" ||
-    kind === "checkUpdated"
-  );
-}
-
 function toForgeEvent(eventName: string, payload: unknown): ForgeEvent | null {
-  if (!isRecord(payload)) {
-    return null;
-  }
-  if (typeof payload.kind === "string") {
-    if (!isKnownEventKind(payload.kind)) {
-      return null;
-    }
-    if (payload.kind === "headsUpdated" && !isNumber(payload.version)) {
-      return null;
-    }
-    return payload as unknown as ForgeEvent;
-  }
+  if (!isRecord(payload)) return null;
+  const kind = payload.kind !== undefined
+    ? payload.kind
+    : eventName === "" || eventName === "message"
+      ? "headsUpdated"
+      : EVENT_NAME_TO_KIND[eventName];
 
-  const kind = EVENT_NAME_TO_KIND[eventName];
-  if (kind === undefined) {
-    if (isNumber(payload.version)) {
-      return { kind: "headsUpdated", version: payload.version };
+  if (typeof kind !== "string") return null;
+  switch (kind) {
+    case "headsUpdated":
+      return isNumber(payload.version) ? { kind, version: payload.version } : null;
+    case "workspaceUpdated":
+      if (
+        typeof payload.workspace !== "string" ||
+        typeof payload.commitId !== "string" ||
+        typeof payload.changeId !== "string" ||
+        !isNumber(payload.shardVersion)
+      ) return null;
+      break;
+    case "repoLanded":
+      if (
+        typeof payload.targetBookmark !== "string" ||
+        typeof payload.landedCommitId !== "string" ||
+        typeof payload.changeId !== "string" ||
+        !isNumber(payload.headVersion)
+      ) return null;
+      break;
+    case "checkUpdated": {
+      const check = payload.check;
+      if (
+        !isRecord(check) ||
+        typeof check.name !== "string" ||
+        typeof check.changeId !== "string" ||
+        typeof check.commitId !== "string" ||
+        typeof check.reporter !== "string" ||
+        !isNumber(check.updatedAt) ||
+        typeof check.status !== "string" ||
+        !["queued", "running", "passed", "failed", "cancelled"].includes(check.status)
+      ) return null;
+      break;
     }
-    return null;
-  }
-  if (kind === "headsUpdated") {
-    if (!isNumber(payload.version)) {
+    default:
       return null;
-    }
-    return { kind: "headsUpdated", version: payload.version };
   }
-  return { ...payload, kind } as unknown as ForgeEvent;
+  return { ...payload, kind } as ForgeEvent;
 }
 
 /**
@@ -148,77 +157,41 @@ export async function* parseSseStream(
     return null;
   };
 
-  const takeLine = (): string | null => {
-    if (buffer.length === 0) {
-      return null;
-    }
-    for (let index = 0; index < buffer.length; index += 1) {
-      const char = buffer[index];
-      if (char === "\n") {
-        const line = buffer.slice(0, index);
-        buffer = buffer.slice(index + 1);
-        return line;
-      }
-      if (char === "\r") {
-        if (index === buffer.length - 1) {
-          // A trailing CR may pair with an LF in the next chunk.
-          return null;
-        }
-        const line = buffer.slice(0, index);
-        const consume = buffer[index + 1] === "\n" ? index + 2 : index + 1;
-        buffer = buffer.slice(consume);
-        return line;
-      }
-    }
-    return null;
-  };
-
+  // CR ends a line immediately, even when the stream stays open. If the
+  // next byte is LF (possibly in another chunk), it belongs to that CR.
+  let afterCR = false;
   try {
-    while (true) {
+    while (!signal?.aborted) {
       const { done, value } = await reader.read();
       if (done) {
         finished = true;
-        buffer += decoder.decode();
-        let line = takeLine();
-        while (line !== null) {
-          const event = consumeLine(line);
-          if (event !== null) {
-            yield event;
-          }
-          line = takeLine();
-        }
-        if (buffer.length > 0) {
-          const event = consumeLine(buffer);
-          buffer = "";
-          if (event !== null) {
-            yield event;
-          }
-        }
-        break;
+        break; // An event without a terminating blank line is incomplete.
       }
-      if (value !== undefined) {
-        buffer += decoder.decode(value, { stream: true });
-        let line = takeLine();
-        while (line !== null) {
-          const event = consumeLine(line);
-          if (event !== null) {
-            yield event;
+      const chunk = decoder.decode(value, { stream: true });
+      let start = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        const char = chunk[i];
+        if (afterCR) {
+          afterCR = false;
+          if (char === "\n") {
+            start = i + 1;
+            continue;
           }
-          line = takeLine();
+        }
+        if (char !== "\r" && char !== "\n") continue;
+        afterCR = char === "\r";
+        const event = consumeLine(buffer + chunk.slice(start, i));
+        buffer = "";
+        start = i + 1;
+        if (event !== null) {
+          if (signal?.aborted) return;
+          yield event;
         }
       }
+      buffer += chunk.slice(start);
     }
   } catch (error) {
-    if (
-      signal?.aborted ||
-      (typeof error === "object" &&
-        error !== null &&
-        "name" in error &&
-        (error as { name?: unknown }).name === "AbortError")
-    ) {
-      return;
-    }
-    throw error;
+    if (!signal?.aborted) throw error;
   } finally {
     signal?.removeEventListener("abort", onAbort);
     if (!finished) {

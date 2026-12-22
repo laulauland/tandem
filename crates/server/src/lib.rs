@@ -31,7 +31,9 @@ use jj_tandem_protocol::forge::{
     SnapshotResponse, SquashRequest, TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
-use jj_tandem_repository::{MalformedId, NotFound, PublishAuthority, Repository, UpdateResult, ScopeDenied};
+use jj_tandem_repository::{
+    MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
+};
 use tokio::sync::broadcast;
 
 pub struct Server {
@@ -106,7 +108,7 @@ impl PublishAdmission {
             Err(_) => {
                 let previous = self
                     .queued
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                         (queued < MAX_QUEUED_PUBLISHES_PER_REPOSITORY).then_some(queued + 1)
                     })
                     .map_err(|_| anyhow::Error::new(PublishQueueFull))?;
@@ -456,7 +458,11 @@ impl Server {
         self.repository.delete_bookmark_sync(name, authority)
     }
 
-    pub fn land_sync(&self, req: LandRequest, authority: &PublishAuthority) -> Result<LandResponse> {
+    pub fn land_sync(
+        &self,
+        req: LandRequest,
+        authority: &PublishAuthority,
+    ) -> Result<LandResponse> {
         self.repository.land_sync(req, authority)
     }
 
@@ -646,9 +652,7 @@ impl Server {
                     last_attempt_at: Some(attempt_at),
                     last_success_at: previous_status.as_ref().and_then(|s| s.last_success_at),
                     last_error: Some(format!("{error:#}")),
-                    pushed_refs: previous_status
-                        .map(|s| s.pushed_refs)
-                        .unwrap_or_default(),
+                    pushed_refs: previous_status.map(|s| s.pushed_refs).unwrap_or_default(),
                 };
                 let server = Arc::clone(self);
                 if let Err(record_err) = tokio::task::spawn_blocking(move || {
@@ -812,19 +816,28 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
                 .with_mirror_notify(Arc::clone(&mirror_notify)),
         );
         let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
-        (http::router(Arc::clone(&server)), bucket_status, Some(server), None)
+        (
+            http::router(Arc::clone(&server)),
+            bucket_status,
+            Some(server),
+            None,
+        )
     } else {
-        let bucket_spec = opts.bucket.clone().unwrap_or_else(|| {
-            cache_root
-                .join("bucket")
-                .to_string_lossy()
-                .into_owned()
-        });
+        let bucket_spec = opts
+            .bucket
+            .clone()
+            .unwrap_or_else(|| cache_root.join("bucket").to_string_lossy().into_owned());
         let forge = Arc::new(
             forge::ForgeServer::new(cache_root, bucket_spec.clone(), auth_mode)?
                 .with_github_app_slot(Arc::clone(&github_slot))
                 .with_mirror_notify(Arc::clone(&mirror_notify)),
         );
+        tokio::task::spawn_blocking({
+            let forge = Arc::clone(&forge);
+            move || forge.recover_interrupted_catalog_states()
+        })
+        .await
+        .context("catalog recovery task failed")??;
         let bucket_status = control::BucketStatus {
             backend: "forge".to_string(),
             location: bucket_spec,
@@ -834,7 +847,12 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             replayed_entries: 0,
             replay_ms: 0,
         };
-        (forge::router(Arc::clone(&forge)), bucket_status, None, Some(forge))
+        (
+            forge::router(Arc::clone(&forge)),
+            bucket_status,
+            None,
+            Some(forge),
+        )
     };
     let single_mirror_server = single_compactor.clone();
     let forge_mirror_server = forge_compactor.clone();
