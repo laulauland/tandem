@@ -8,6 +8,7 @@ mod http;
 mod logging;
 pub mod openapi;
 mod process;
+pub mod site;
 pub mod tailscale;
 mod writer;
 

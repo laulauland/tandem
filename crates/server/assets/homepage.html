@@ -3,108 +3,188 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Shared workspaces for agent swarms. Real local files synced over Tailscale to S3-compatible storage, with optional one-way GitHub mirroring.">
-  <title>Tandem — Shared workspaces for agent swarms</title>
+  <meta name="description" content="Tandem is headless, self-hosted version control software — minimal, Tailscale-native, and backed by S3-compatible object storage.">
+  <title>Tandem — Headless, self-hosted version control</title>
+  <link rel="preload" href="/fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/ibm-plex-mono-500.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/site.css">
 </head>
 <body>
-  <div class="shell">
-    <aside class="rail" aria-label="Site navigation">
-      <a class="brand" href="/">
-        <svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <rect x="2" y="3" width="7" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/>
-          <rect x="11" y="3" width="7" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/>
-          <path d="M9 10h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-        </svg>
-        <span>Tandem</span>
-      </a>
+  <header class="site-nav">
+    <a class="brand" href="/">Tandem</a>
+    <button type="button" class="menu-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="mobile-nav">
+      <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path class="bar-top" d="M3.5 7h13"/>
+        <path class="bar-bottom" d="M3.5 13h13"/>
+      </svg>
+    </button>
+  </header>
 
-      <nav class="rail-nav" aria-label="Primary">
-        <a href="/" aria-current="page">Home</a>
-        <a href="/architecture">Architecture</a>
-        <a href="https://github.com/laulauland/tandem#readme">Docs</a>
-        <a href="https://github.com/laulauland/tandem">GitHub</a>
-      </nav>
-
-      <nav class="rail-toc" aria-label="On this page">
-        <p class="rail-label">On this page</p>
-        <a href="#overview" aria-current="true"><span class="toc-idx">01</span><span>Overview</span></a>
-        <a href="#quickstart"><span class="toc-idx">02</span><span>Quickstart</span></a>
-        <a href="#architecture"><span class="toc-idx">03</span><span>Architecture</span></a>
-        <a href="#self-host"><span class="toc-idx">04</span><span>Self-host</span></a>
-      </nav>
-
-      <div class="rail-footer">
-        <span class="status-line"><span class="status-dot" aria-hidden="true"></span><span>Tailscale &middot; S3</span></span>
-        <div class="rail-footer-links">
-          <a href="/architecture">Architecture</a>
-          <a href="https://github.com/laulauland/tandem">Source</a>
-        </div>
+  <div id="mobile-nav" class="mobile-drawer" hidden>
+    <nav class="sidebar-nav" aria-label="Mobile navigation">
+      <div class="nav-group">
+        <p class="nav-group-title">Start</p>
+        <ul class="nav-list">
+          <li>
+            <a class="nav-link" href="/" aria-current="page">Overview</a>
+            <ul class="toc-branches">
+              <li class="branch"><a href="#how-it-works">How it works</a></li>
+              <li class="branch"><a href="#quickstart">Quickstart</a></li>
+              <li class="branch"><a href="#internals">Under the hood</a></li>
+            </ul>
+          </li>
+        </ul>
       </div>
+      <div class="nav-group">
+        <p class="nav-group-title">Guides</p>
+        <ul class="nav-list">
+          <li><a class="nav-link" href="/docs/self-hosting">Self-hosting</a></li>
+          <li><a class="nav-link" href="/docs/ci">CI &amp; sparse checkouts</a></li>
+          <li><a class="nav-link" href="/docs/operations">Operations</a></li>
+          <li><a class="nav-link" href="/docs/agent-images">Agent images</a></li>
+        </ul>
+      </div>
+      <div class="nav-group">
+        <p class="nav-group-title">Reference</p>
+        <ul class="nav-list">
+          <li><a class="nav-link" href="/architecture">Architecture</a></li>
+          <li><a class="nav-link" href="/docs/sdk">TypeScript SDK</a></li>
+        </ul>
+      </div>
+      <div class="nav-group nav-group-ext">
+        <ul class="nav-list">
+          <li><a class="nav-link" href="https://github.com/laulauland/tandem" rel="noopener">GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a></li>
+        </ul>
+      </div>
+    </nav>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Documentation">
+      <nav class="sidebar-nav">
+        <div class="nav-group">
+          <p class="nav-group-title">Start</p>
+          <ul class="nav-list">
+            <li>
+              <a class="nav-link" href="/" aria-current="page">Overview</a>
+              <ul class="toc-branches">
+                <li class="branch"><a href="#how-it-works" aria-current="true">How it works</a></li>
+                <li class="branch"><a href="#quickstart">Quickstart</a></li>
+                <li class="branch"><a href="#internals">Under the hood</a></li>
+              </ul>
+            </li>
+          </ul>
+        </div>
+        <div class="nav-group">
+          <p class="nav-group-title">Guides</p>
+          <ul class="nav-list">
+            <li><a class="nav-link" href="/docs/self-hosting">Self-hosting</a></li>
+            <li><a class="nav-link" href="/docs/ci">CI &amp; sparse checkouts</a></li>
+            <li><a class="nav-link" href="/docs/operations">Operations</a></li>
+            <li><a class="nav-link" href="/docs/agent-images">Agent images</a></li>
+          </ul>
+        </div>
+        <div class="nav-group">
+          <p class="nav-group-title">Reference</p>
+          <ul class="nav-list">
+            <li><a class="nav-link" href="/architecture">Architecture</a></li>
+            <li><a class="nav-link" href="/docs/sdk">TypeScript SDK</a></li>
+          </ul>
+        </div>
+        <div class="nav-group nav-group-ext">
+          <ul class="nav-list">
+            <li><a class="nav-link" href="https://github.com/laulauland/tandem" rel="noopener">GitHub<span class="ext-arrow" aria-hidden="true">&#8599;</span></a></li>
+          </ul>
+        </div>
+      </nav>
     </aside>
 
     <main class="content">
       <section id="overview" class="section" aria-labelledby="hero-title">
-        <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span><span>Self-hosted forge for agent swarms</span></p>
-        <h1 id="hero-title">Shared workspaces for agent swarms.</h1>
-        <p class="lead">Every agent keeps real files, builds, and tests in its own local workspace. Changes sync over Tailscale to S3-compatible object storage, with optional one-way GitHub mirroring.</p>
+        <h1 id="hero-title">Headless, self-hosted version control.</h1>
+        <p class="lead">Tandem is headless, self-hosted version control software — minimal and Tailscale-native. Share isolated workspaces across machines and coding agents over Tailscale, backed by S3-compatible object storage with optional one-way GitHub mirroring.</p>
 
         <div class="btn-row">
           <button
             type="button"
-            class="btn btn-primary"
-            data-copy="Set up Tandem for me using https://github.com/laulauland/tandem.&#10;&#10;This forge is at @@TANDEM_PUBLIC_URL@@.&#10;&#10;First, ask whether I want to:&#10;1. Connect to @@TANDEM_PUBLIC_URL@@ (set up td, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or&#10;2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, and 1-click GitHub App setup).&#10;&#10;Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout."
-          >Copy prompt for your agent</button>
+            class="btn btn-primary btn-agent"
+            data-copy="Set up Tandem for me using https://github.com/laulauland/tandem.&#10;&#10;This forge is at @@TANDEM_PUBLIC_URL@@.&#10;&#10;First, ask whether I want to:&#10;1. Connect to @@TANDEM_PUBLIC_URL@@ (install td via https://tandem.land/install.sh, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or&#10;2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, exe.dev setup, and 1-click GitHub App setup).&#10;&#10;Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout."
+          >
+            <span class="agent-icons" aria-hidden="true">
+              <!-- Claude Code -->
+              <span class="agent-icon" title="Claude Code">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></svg>
+              </span>
+              <!-- OpenAI Codex -->
+              <span class="agent-icon" title="OpenAI Codex">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" fill-rule="evenodd"><path clip-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></svg>
+              </span>
+              <!-- Cursor -->
+              <span class="agent-icon" title="Cursor">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z"/></svg>
+              </span>
+              <!-- Gemini -->
+              <span class="agent-icon" title="Gemini CLI">
+                <svg viewBox="0 0 296 298" width="15" height="15" fill="currentColor"><path d="M141.201 4.886c2.282-6.17 11.042-6.071 13.184.148l5.985 17.37a184.004 184.004 0 0 0 111.257 113.049l19.304 6.997c6.143 2.227 6.156 10.91.02 13.155l-19.35 7.082a184.001 184.001 0 0 0-109.495 109.385l-7.573 20.629c-2.241 6.105-10.869 6.121-13.133.025l-7.908-21.296a184 184 0 0 0-109.02-108.658l-19.698-7.239c-6.102-2.243-6.118-10.867-.025-13.132l20.083-7.467A183.998 183.998 0 0 0 133.291 26.28l7.91-21.394Z"/></svg>
+              </span>
+              <!-- OpenCode -->
+              <span class="agent-icon" title="OpenCode">
+                <svg viewBox="0 0 240 300" width="11" height="13" fill="currentColor"><path d="M180 240H60V120H180V240Z" fill-opacity="0.35"/><path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z"/></svg>
+              </span>
+            </span>
+            <span data-copy-label>Copy prompt for your agent</span>
+          </button>
           <a class="btn btn-secondary" href="#quickstart">Quickstart</a>
-          <a class="btn btn-ghost" href="https://github.com/laulauland/tandem">GitHub &#8599;</a>
-        </div>
-
-        <div class="prompt-card" aria-label="Agent setup prompt">
-          <div class="prompt-head">
-            <span class="prompt-title">Set up with your agent</span>
-            <button
-              type="button"
-              class="copy-btn"
-              data-copy="Set up Tandem for me using https://github.com/laulauland/tandem.&#10;&#10;This forge is at @@TANDEM_PUBLIC_URL@@.&#10;&#10;First, ask whether I want to:&#10;1. Connect to @@TANDEM_PUBLIC_URL@@ (set up td, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or&#10;2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, and 1-click GitHub App setup).&#10;&#10;Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout."
-            >Copy</button>
-          </div>
-          <pre class="prompt-body">Set up Tandem for me using https://github.com/laulauland/tandem.
-
-This forge is at @@TANDEM_PUBLIC_URL@@.
-
-First, ask whether I want to:
-1. Connect to @@TANDEM_PUBLIC_URL@@ (set up td, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or
-2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, and 1-click GitHub App setup).
-
-Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout.</pre>
-        </div>
-
-        <div class="feature-grid">
-          <div class="feature-card">
-            <h3>Local workspaces</h3>
-            <p>Real files, fast builds, and zero lock contention across parallel agents.</p>
-          </div>
-          <div class="feature-card">
-            <h3>Tailscale access</h3>
-            <p>Peer identity and scoped capability grants enforced on the server.</p>
-          </div>
-          <div class="feature-card">
-            <h3>1-click GitHub sync</h3>
-            <p>Private per-instance GitHub App to import and mirror in one command.</p>
-          </div>
         </div>
       </section>
 
+      <section id="how-it-works" class="section" aria-labelledby="how-heading">
+        <h2 id="how-heading">How it works</h2>
+        <p class="section-intro">Every remote sandbox works in its own isolated workspace off <code>main</code>. Snapshots sync immediately over Tailscale so peer sandboxes can inspect or combine work — including mega-merges across workspaces — while CI runs detached, history-less checkouts and reports durable checks before landing onto <code>main</code>.</p>
+
+        <figure class="graph-board" id="tandem-graph" aria-label="Interactive Tandem workspace graph">
+          <button type="button" class="graph-reset" id="graph-reset">reset</button>
+          <svg class="graph-svg" id="graph-svg" viewBox="0 0 700 368"></svg>
+        </figure>
+
+        <p class="caption">Every workspace stays isolated while remaining readable across the tailnet. See <a href="/docs/ci">CI &amp; sparse checkouts</a> for sparse path selection, detached no-history CI checkouts, and durable check reporting.</p>
+      </section>
+
       <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
-        <div class="section-head">
-          <span class="section-num">02</span>
-          <h2 id="quickstart-heading">Quickstart</h2>
-        </div>
-        <p class="section-intro">Point <code>td</code> at <code>@@TANDEM_PUBLIC_URL@@</code>. Every snippet below is ready to copy and run.</p>
+        <h2 id="quickstart-heading">Quickstart</h2>
+        <p class="section-intro">Install <code>tandem</code> and <code>td</code>, start a forge on any Tailscale host (see <a href="/docs/self-hosting">Self-hosting</a> or the <a href="/docs/self-hosting#host-on-exedev">exe.dev walkthrough</a>), then point <code>td</code> at its tailnet URL such as <code>@@TANDEM_PUBLIC_URL@@</code>.</p>
 
         <div class="code-block">
           <div class="code-head">
-            <span class="code-label">01 &middot; Connect &amp; mirror from GitHub</span>
+            <span class="code-label">Install tandem &amp; td</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="curl -fsSL https://tandem.land/install.sh | sh"
+            >Copy</button>
+          </div>
+          <pre><code><span class="shell-comment"># Installs into ~/.local/bin with no sudo (pass --system for /usr/local/bin):</span>
+<span class="shell-prompt">$ </span>curl -fsSL https://tandem.land/install.sh | sh</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span class="code-label">Start a forge on your Tailscale host</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="tandem serve --auth tailscale --listen 127.0.0.1:13013 --repo /var/cache/tandem --bucket s3://your-bucket/tandem&#10;tailscale serve --bg http://127.0.0.1:13013"
+            >Copy</button>
+          </div>
+          <pre><code><span class="shell-comment"># Set AWS_* credentials for S3/R2 in your environment (see Self-hosting):</span>
+<span class="shell-prompt">$ </span>tandem serve --auth tailscale --listen 127.0.0.1:13013 \
+    --repo /var/cache/tandem --bucket s3://your-bucket/tandem
+<span class="shell-prompt">$ </span>tailscale serve --bg http://127.0.0.1:13013</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span class="code-label">Connect &amp; mirror from GitHub</span>
             <button
               type="button"
               class="copy-btn"
@@ -118,7 +198,7 @@ Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys i
 
         <div class="code-block">
           <div class="code-head">
-            <span class="code-label">02 &middot; Parallel workspaces</span>
+            <span class="code-label">Shared workspaces</span>
             <button
               type="button"
               class="copy-btn"
@@ -134,54 +214,51 @@ Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys i
 
         <div class="code-block">
           <div class="code-head">
-            <span class="code-label">03 &middot; Ephemeral CI &amp; landing</span>
+            <span class="code-label">Sparse CI checkout &amp; landing</span>
             <button
               type="button"
               class="copy-btn"
-              data-copy="td checkout @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./ci --rev main&#10;td checks report --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; --name unit --status passed --rev main&#10;td land workspace:agent-a --into main --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt;"
+              data-copy="td checkout @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./ci --rev workspace:agent-a --sparse services/api&#10;td checks report --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; --name unit --status passed --rev workspace:agent-a&#10;td land workspace:agent-a --into main --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt;"
             >Copy</button>
           </div>
-          <pre><code><span class="shell-prompt">$ </span>td checkout @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./ci --rev main
-<span class="shell-prompt">$ </span>td checks report --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; --name unit --status passed --rev main
+          <pre><code><span class="shell-prompt">$ </span>td checkout @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./ci --rev workspace:agent-a --sparse services/api
+<span class="shell-prompt">$ </span>td checks report --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; --name unit --status passed --rev workspace:agent-a
 <span class="shell-prompt">$ </span>td land workspace:agent-a --into main --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt;</code></pre>
         </div>
 
         <p class="caption">Use <code>td clone --sparse &lt;path&gt;</code> for monorepos and <code>td repo export</code> to export history back to Git.</p>
       </section>
 
-      <section id="architecture" class="section" aria-labelledby="architecture-heading">
-        <div class="section-head">
-          <span class="section-num">03</span>
-          <h2 id="architecture-heading">Architecture</h2>
-        </div>
-        <p class="section-intro">Agents stay fast on local disk while one forge server coordinates durable storage in your bucket.</p>
+      <section id="internals" class="section" aria-labelledby="internals-heading">
+        <h2 id="internals-heading">Under the hood</h2>
+        <p class="section-intro">One minimal Rust binary behind Tailscale. No separate database server, no host-bound durability, and no bucket credentials on client machines.</p>
 
-        <figure class="arch-diagram" aria-label="Tandem system architecture diagram">
+        <figure class="arch-diagram" aria-label="Tandem internal architecture breakdown">
           <div class="arch-row">
             <div class="arch-node">
-              <strong>Agent A</strong>
-              <span>local workspace</span>
+              <strong>Clients</strong>
+              <span>td daemon &middot; sparse clones</span>
             </div>
             <div class="arch-node">
-              <strong>Agent B</strong>
-              <span>local workspace</span>
+              <strong>CI Runners</strong>
+              <span>td checkout &middot; checks report</span>
             </div>
             <div class="arch-node">
-              <strong>CI Runner</strong>
-              <span>ephemeral checkout</span>
+              <strong>SDK &amp; API</strong>
+              <span>HTTP &middot; SSE &middot; OpenAPI</span>
             </div>
           </div>
 
           <div class="arch-bus arch-bus-top" aria-hidden="true"><span></span><span></span><span></span></div>
           <div class="arch-stem" aria-hidden="true"></div>
           <div class="arch-pill-wrap">
-            <span class="arch-pill"><span class="status-dot" aria-hidden="true"></span><span>Tailscale / HTTPS</span></span>
+            <span class="arch-pill"><span class="status-dot" aria-hidden="true"></span><span>Tailscale WhoIs &middot; capability grants</span></span>
           </div>
           <div class="arch-stem" aria-hidden="true"></div>
 
           <div class="arch-node arch-node-hub">
             <strong>Tandem Forge</strong>
-            <span>access checks &middot; repo catalog &middot; sync</span>
+            <span>authz &middot; repo catalog &middot; server search &middot; check runs</span>
           </div>
 
           <div class="arch-stem" aria-hidden="true"></div>
@@ -189,12 +266,12 @@ Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys i
 
           <div class="arch-row">
             <div class="arch-node">
-              <strong>Local NVMe Cache</strong>
-              <span>disposable &middot; fast reads</span>
+              <strong>Host NVMe Cache</strong>
+              <span>disposable LRU &middot; fast reads</span>
             </div>
             <div class="arch-node arch-node-accent">
-              <strong>S3 / R2 Bucket</strong>
-              <span>durable source of truth</span>
+              <strong>S3 / R2 / Tigris</strong>
+              <span>WAL &middot; segments &middot; checkpoints</span>
             </div>
             <div class="arch-node arch-node-optional">
               <strong>GitHub (optional)</strong>
@@ -202,36 +279,29 @@ Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys i
             </div>
           </div>
 
-          <figcaption>Clients never hold bucket or GitHub credentials. Replace the host at any time and rebuild its cache from the bucket.</figcaption>
+          <figcaption>A publish is acknowledged only after its data and head index are durable in the bucket. Replace the host at any time against an empty cache.</figcaption>
         </figure>
 
         <ul class="takeaways">
-          <li><strong>Bucket is durable truth</strong><span>Published history and the repository catalog live in S3-compatible storage, never only on one host disk.</span></li>
-          <li><strong>Host cache is disposable</strong><span>Local NVMe speeds up active repositories and can be cleared or rebuilt when replacing the server.</span></li>
-          <li><strong>Secrets stay on the server</strong><span>Bucket credentials and the GitHub App key live only on the forge host, never in agent workspaces.</span></li>
+          <li><strong>Bucket is durable truth</strong><span>Published history, checkpoints, checks, and the catalog live in S3-compatible storage, never only on one host disk.</span></li>
+          <li><strong>Host cache is disposable</strong><span>Local NVMe speeds up active repositories and rebuilds automatically from the bucket on cold start.</span></li>
+          <li><strong>Secrets stay on the server</strong><span>Bucket credentials and the GitHub App key live only on the forge host, never in agent or CI environments.</span></li>
         </ul>
 
-        <a class="more-link" href="/architecture">Read the full architecture &#8594;</a>
-      </section>
-
-      <section id="self-host" class="section" aria-labelledby="self-host-heading">
-        <div class="section-head">
-          <span class="section-num">04</span>
-          <h2 id="self-host-heading">Self-host</h2>
-        </div>
-        <p>Run Tandem as one Rust binary under systemd, backed by an S3 or R2 bucket, Tailscale grants, and optional 1-click GitHub App setup. No database server or web UI stack to maintain.</p>
-        <div class="btn-row" style="margin-top: 18px; margin-bottom: 0;">
-          <a class="btn btn-secondary" href="https://github.com/laulauland/tandem/blob/main/docs/self-hosting.md">Self-hosting guide &#8599;</a>
-          <a class="btn btn-ghost" href="/architecture">Architecture &#8594;</a>
+        <div class="btn-row btn-row-tight">
+          <a class="btn btn-secondary" href="/docs/self-hosting">Self-hosting guide &#8594;</a>
+          <a class="btn btn-secondary" href="/docs/ci">CI &amp; sparse checkouts &#8594;</a>
+          <a class="btn btn-ghost" href="/architecture">Full architecture &#8594;</a>
         </div>
       </section>
 
       <footer class="page-footer">
-        <span>Tandem</span>
+        <span>Tandem &middot; headless, self-hosted version control</span>
         <nav aria-label="Footer">
+          <a href="/docs/self-hosting">Self-hosting</a>
+          <a href="/docs/ci">CI &amp; sparse</a>
           <a href="/architecture">Architecture</a>
-          <a href="https://github.com/laulauland/tandem#readme">Docs</a>
-          <a href="https://github.com/laulauland/tandem">GitHub</a>
+          <a href="https://github.com/laulauland/tandem" rel="noopener">GitHub</a>
         </nav>
       </footer>
     </main>
@@ -262,20 +332,443 @@ Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys i
         });
       }
       document.querySelectorAll("[data-copy]").forEach(function (btn) {
-        btn.dataset.label = btn.textContent;
+        var labelEl = btn.querySelector("[data-copy-label]") || btn;
+        btn.dataset.origLabel = labelEl.textContent;
         btn.addEventListener("click", function () {
           copyText(btn.getAttribute("data-copy") || "").then(function () {
             btn.classList.add("is-copied");
-            btn.textContent = "Copied \u2713";
+            labelEl.textContent = "Copied \u2713";
             clearTimeout(timers.get(btn));
             timers.set(btn, setTimeout(function () {
               btn.classList.remove("is-copied");
-              btn.textContent = btn.dataset.label;
+              labelEl.textContent = btn.dataset.origLabel;
             }, 1800));
           });
         });
       });
-      var links = Array.prototype.slice.call(document.querySelectorAll('.rail-toc a[href^="#"]'));
+
+      var toggle = document.querySelector(".menu-toggle");
+      var drawer = document.getElementById("mobile-nav");
+      if (toggle && drawer) {
+        toggle.addEventListener("click", function () {
+          var open = toggle.getAttribute("aria-expanded") === "true";
+          toggle.setAttribute("aria-expanded", String(!open));
+          drawer.hidden = open;
+        });
+        drawer.querySelectorAll("a").forEach(function (link) {
+          link.addEventListener("click", function () {
+            toggle.setAttribute("aria-expanded", "false");
+            drawer.hidden = true;
+          });
+        });
+        document.addEventListener("keydown", function (ev) {
+          if (ev.key === "Escape" && !drawer.hidden) {
+            toggle.setAttribute("aria-expanded", "false");
+            drawer.hidden = true;
+          }
+        });
+      }
+
+      // Interactive Monodraw workspace graph (direct manipulation, zero auto-motion)
+      var svg = document.getElementById("graph-svg");
+      var resetBtn = document.getElementById("graph-reset");
+      if (svg) {
+        var MAIN_X = 60;
+        var Y_TOP = 24;
+        var Y_BOT = 344;
+        var FIELD_RIGHT = 486;
+        var CI_X = 524;
+        var CI_W = 156;
+        var CORNER_R = 6;
+        var SCOPES = ["src/auth", "services/api", "web/ui", "crates/wal", "sdk/ts", "deploy/"];
+        var state;
+        var drag = null;
+
+        function initialState() {
+          state = {
+            prioId: null,
+            nextId: 3,
+            sandboxes: [
+              { id: 2, name: "sandbox-2", scope: SCOPES[1], commits: 2, members: [2] },
+              { id: 1, name: "sandbox-1", scope: SCOPES[0], commits: 1, members: [1] }
+            ],
+            landedCount: 0,
+            ciRuns: [],
+            sightY: null
+          };
+          drag = null;
+          render();
+        }
+
+        function svgPoint(ev) {
+          var rect = svg.getBoundingClientRect();
+          return {
+            x: ((ev.clientX - rect.left) / rect.width) * 700,
+            y: ((ev.clientY - rect.top) / rect.height) * 368
+          };
+        }
+
+        function computeLayout() {
+          var n = state.sandboxes.length;
+          var items = [];
+          if (n === 0) return items;
+
+          var compact = n > 4;
+          var minX = MAIN_X + (compact ? 42 : 70);
+          var maxX = FIELD_RIGHT - (compact ? 26 : 49);
+          var stepX = n === 1 ? 0 : Math.min(106, (maxX - minX) / (n - 1));
+
+          var topFork = 96;
+          var botFork = Math.min(282, topFork + (n - 1) * 64);
+          var stepFork = n === 1 ? 0 : (botFork - topFork) / (n - 1);
+
+          var topTip = 46;
+          var botTip = Math.min(220, topTip + (n - 1) * 44);
+          var stepTip = n === 1 ? 0 : (botTip - topTip) / (n - 1);
+
+          for (var i = 0; i < n; i++) {
+            var sb = state.sandboxes[i];
+            var x = Math.round(minX + i * stepX);
+            var forkY = Math.round(topFork + i * stepFork);
+            var baseTipY = Math.round(topTip + i * stepTip);
+            var extraLift = Math.min(18, (sb.commits - 1) * 7);
+            var tipY = Math.max(36, Math.min(forkY - 26, baseTipY - extraLift));
+            var isMega = sb.members && sb.members.length > 1;
+            var expanded = !compact || state.prioId === sb.id;
+            var bw = expanded ? (isMega ? 110 : 98) : 52;
+            var bh = expanded ? 30 : 20;
+            var bx = Math.max(MAIN_X + 16, Math.min(CI_X - bw - 10, Math.round(x - bw / 2)));
+            var by = Math.round(tipY - bh / 2);
+            items.push({
+              sb: sb,
+              idx: i,
+              x: x,
+              forkY: forkY,
+              tipY: tipY,
+              boxW: bw,
+              boxH: bh,
+              bx: bx,
+              by: by,
+              compact: compact,
+              expanded: expanded
+            });
+          }
+          return items;
+        }
+
+        function triggerSight(y) {
+          state.sightY = y;
+          render();
+          setTimeout(function () {
+            if (state.sightY === y) {
+              state.sightY = null;
+              render();
+            }
+          }, 850);
+        }
+
+        function onPointerMove(ev) {
+          if (!drag) return;
+          var pt = svgPoint(ev);
+          drag.curX = pt.x;
+          drag.curY = pt.y;
+          drag.moved = drag.moved || Math.hypot(pt.x - drag.fromX, pt.y - drag.fromY) > 6;
+
+          if (drag.kind === "spawn") {
+            if (pt.x >= CI_X) {
+              drag.target = "ci";
+            } else if (pt.x >= MAIN_X + 44) {
+              drag.target = "spawn";
+            } else {
+              drag.target = null;
+            }
+          } else if (drag.kind === "tip") {
+            var layoutItems = computeLayout();
+            var hitOther = null;
+            for (var k = 0; k < layoutItems.length; k++) {
+              var it = layoutItems[k];
+              if (it.sb.id === drag.sbId) continue;
+              if (
+                pt.x >= it.bx - 12 &&
+                pt.x <= it.bx + it.boxW + 12 &&
+                pt.y >= it.by - 12 &&
+                pt.y <= it.by + it.boxH + 12
+              ) {
+                hitOther = it;
+                break;
+              }
+            }
+            if (hitOther) {
+              drag.target = "megamerge";
+              drag.mergeTargetId = hitOther.sb.id;
+              drag.snapX = hitOther.x;
+              drag.snapY = hitOther.tipY;
+            } else {
+              drag.mergeTargetId = null;
+              if (pt.x <= MAIN_X + 36) {
+                drag.target = "merge";
+              } else if (pt.x >= CI_X) {
+                drag.target = "ci";
+              } else if (pt.y < drag.fromY - 20) {
+                drag.target = "commit";
+              } else {
+                drag.target = null;
+              }
+            }
+          }
+          render();
+        }
+
+        function onPointerUp() {
+          if (!drag) return;
+          var d = drag;
+          drag = null;
+
+          if (d.kind === "spawn") {
+            if (d.target === "ci") {
+              state.ciRuns = state.ciRuns.filter(function (c) { return c.sbId !== null; });
+              state.ciRuns.unshift({ id: Date.now(), label: "main", sbId: null });
+              if (state.ciRuns.length > 6) state.ciRuns.pop();
+            } else if (d.target === "spawn") {
+              var id = state.nextId++;
+              state.sandboxes.unshift({
+                id: id,
+                name: "sandbox-" + id,
+                scope: SCOPES[(id - 1) % SCOPES.length],
+                commits: 1,
+                members: [id]
+              });
+              state.prioId = null;
+              triggerSight(46);
+              return;
+            }
+          } else if (d.kind === "tip") {
+            var sb = state.sandboxes.find(function (s) { return s.id === d.sbId; });
+            if (sb) {
+              if (!d.moved) {
+                state.prioId = state.prioId === sb.id ? null : sb.id;
+              } else if (d.target === "megamerge" && d.mergeTargetId) {
+                var targetSb = state.sandboxes.find(function (s) { return s.id === d.mergeTargetId; });
+                if (targetSb && targetSb.id !== sb.id) {
+                  var combined = (targetSb.members || [targetSb.id]).concat(sb.members || [sb.id]);
+                  targetSb.members = combined;
+                  targetSb.name = "merge \u00d7" + combined.length;
+                  targetSb.scope = combined.slice(0, 3).map(function (m) { return "sb-" + m; }).join("+") + (combined.length > 3 ? "\u2026" : "");
+                  targetSb.commits = Math.min(4, Math.max(targetSb.commits, sb.commits) + 1);
+                  state.sandboxes = state.sandboxes.filter(function (s) { return s.id !== sb.id; });
+                  state.ciRuns = state.ciRuns.filter(function (c) { return c.sbId !== sb.id; });
+                  if (state.prioId === sb.id) state.prioId = targetSb.id;
+                  triggerSight(d.snapY || d.fromY);
+                  return;
+                }
+              } else if (d.target === "merge") {
+                state.landedCount++;
+                state.sandboxes = state.sandboxes.filter(function (s) { return s.id !== sb.id; });
+                state.ciRuns = state.ciRuns.filter(function (c) { return c.sbId !== sb.id; });
+                if (state.prioId === sb.id) state.prioId = null;
+                triggerSight(d.fromY);
+                return;
+              } else if (d.target === "ci") {
+                state.ciRuns = state.ciRuns.filter(function (c) { return c.sbId !== sb.id; });
+                state.ciRuns.unshift({ id: Date.now(), label: sb.name + "@", sbId: sb.id });
+                if (state.ciRuns.length > 6) state.ciRuns.pop();
+              } else if (d.target === "commit") {
+                sb.commits = Math.min(4, sb.commits + 1);
+                triggerSight(d.fromY);
+                return;
+              }
+            }
+          }
+          render();
+        }
+
+        svg.addEventListener("pointermove", onPointerMove);
+        window.addEventListener("pointerup", onPointerUp);
+
+        function render() {
+          var out = [];
+          out.push(
+            '<defs>' +
+              '<pattern id="graph-hatch-light" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
+                '<line x1="0" y1="0" x2="0" y2="8" stroke="var(--muted)" stroke-opacity="0.14" stroke-width="1"/>' +
+              '</pattern>' +
+              '<pattern id="graph-hatch-dense" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
+                '<line x1="0" y1="0" x2="0" y2="5" stroke="var(--ink)" stroke-opacity="0.18" stroke-width="1"/>' +
+              '</pattern>' +
+            '</defs>'
+          );
+
+          var items = computeLayout();
+          var ciHot = drag && drag.target === "ci";
+          var ciActive = ciHot || state.ciRuns.length > 0;
+
+          out.push('<g class="g-ci-zone' + (ciActive ? ' is-active' : '') + '">');
+          out.push('<rect class="g-zone ' + (ciHot ? 'is-ci-hot' : 'is-ci-base') + '" x="' + CI_X + '" y="20" width="' + CI_W + '" height="328"/>');
+          out.push('<rect class="g-ci-tag-box" x="' + (CI_X + 10) + '" y="28" width="28" height="18"/>');
+          out.push('<text class="g-ci-tag" x="' + (CI_X + 18) + '" y="41">CI</text>');
+          out.push('</g>');
+
+          out.push('<line class="g-spine" x1="' + MAIN_X + '" y1="' + Y_TOP + '" x2="' + MAIN_X + '" y2="' + Y_BOT + '"/>');
+          out.push('<rect x="' + (MAIN_X - 22) + '" y="' + Y_TOP + '" width="44" height="' + (Y_BOT - Y_TOP) + '" fill="transparent" style="cursor:grab" data-drag-spine="1"/>');
+          out.push('<rect class="g-main-pill" x="' + (MAIN_X - 22) + '" y="' + (Y_BOT - 18) + '" width="44" height="18"/>');
+          out.push('<text class="g-main-pill-text" x="' + (MAIN_X - 12) + '" y="' + (Y_BOT - 5) + '">main</text>');
+
+          if (!drag) {
+            var arrowY = items.length ? Math.min(312, items[items.length - 1].forkY + 42) : 168;
+            out.push('<path class="g-hint-arrow" d="M ' + (MAIN_X + 12) + ' ' + arrowY + ' H 196 M 190 ' + (arrowY - 4) + ' L 196 ' + arrowY + ' L 190 ' + (arrowY + 4) + '"/>');
+          }
+
+          if (state.sightY !== null) {
+            out.push('<line class="g-sight" x1="' + MAIN_X + '" y1="' + state.sightY + '" x2="' + (CI_X - 6) + '" y2="' + state.sightY + '"/>');
+          }
+
+          state.ciRuns.forEach(function (ci, idx) {
+            var dim = state.prioId !== null && ci.sbId !== state.prioId;
+            var by = 58 + idx * 32;
+            if (by + 24 > 334) return;
+            out.push('<g class="g-ci-item' + (dim ? ' is-dim' : '') + '">');
+            out.push('<rect class="g-ci-box" x="' + (CI_X + 10) + '" y="' + by + '" width="136" height="24"/>');
+            out.push('<text class="g-ci-title" x="' + (CI_X + 18) + '" y="' + (by + 15) + '">' + ci.label + ' &#10003;</text>');
+            out.push('</g>');
+          });
+
+          var drawOrder = items.slice().reverse();
+          if (state.prioId !== null) {
+            drawOrder.sort(function (a, b) {
+              return (a.sb.id === state.prioId ? 1 : 0) - (b.sb.id === state.prioId ? 1 : 0);
+            });
+          }
+
+          drawOrder.forEach(function (it) {
+            var sb = it.sb;
+            var isPrio = state.prioId === sb.id;
+            var isDim = state.prioId !== null && !isPrio;
+            var isMergeTarget = drag && drag.target === "megamerge" && drag.mergeTargetId === sb.id;
+            var memberCount = sb.members ? sb.members.length : 1;
+            var isMega = memberCount > 1;
+            var r = Math.min(CORNER_R, Math.max(2, (it.forkY - it.tipY) / 3), Math.max(2, (it.x - MAIN_X) / 3));
+
+            var parentLegs = Math.min(memberCount, 4);
+            for (var p = parentLegs - 1; p >= 0; p--) {
+              var py = Math.min(Y_BOT - 24, it.forkY + p * 12);
+              var px = p === 0 ? it.x : Math.max(MAIN_X + 24, it.x - p * 10);
+              var pr = Math.min(r, Math.max(2, (py - it.tipY) / 3));
+              var dLeg;
+              if (p === 0) {
+                dLeg = "M " + MAIN_X + " " + py +
+                  " H " + (px - pr) +
+                  " Q " + px + " " + py + " " + px + " " + (py - pr) +
+                  " V " + it.tipY;
+              } else {
+                var joinY = Math.min(it.forkY - pr - 2, it.tipY + it.boxH / 2 + 12 + p * 6);
+                dLeg = "M " + MAIN_X + " " + py +
+                  " H " + (px - pr) +
+                  " Q " + px + " " + py + " " + px + " " + (py - pr) +
+                  " V " + (joinY + pr) +
+                  " Q " + px + " " + joinY + " " + (px + pr) + " " + joinY +
+                  " H " + it.x;
+              }
+              out.push('<path class="g-wire' + (isPrio ? ' is-prio' : '') + (isDim ? ' is-dim' : '') + '" d="' + dLeg + '"/>');
+            }
+
+            if (sb.commits > 1) {
+              var span = (it.forkY - r - 8) - (it.tipY + it.boxH / 2 + 6);
+              if (span > 12) {
+                for (var c = 1; c < sb.commits; c++) {
+                  var cy = Math.round(it.forkY - r - 6 - (span * c) / sb.commits);
+                  out.push('<rect class="g-commit' + (isDim ? ' is-dim' : '') + '" x="' + (it.x - 3.5) + '" y="' + (cy - 3.5) + '" width="7" height="7"/>');
+                }
+              }
+            }
+
+            var gCls = "g-tip" + (isPrio ? " is-prio" : "") + (isDim ? " is-dim" : "") + (isMega ? " is-mega" : "") + (isMergeTarget ? " is-merge-target" : "");
+            out.push('<g class="' + gCls + '" data-tip-sb="' + sb.id + '">');
+            out.push('<rect class="g-tip-box" x="' + it.bx + '" y="' + it.by + '" width="' + it.boxW + '" height="' + it.boxH + '"/>');
+            if (it.expanded) {
+              out.push('<rect class="g-tip-grip" x="' + (it.bx + 1) + '" y="' + (it.by + 1) + '" width="9" height="' + (it.boxH - 2) + '"/>');
+              out.push('<text class="g-tip-name" x="' + (it.bx + 15) + '" y="' + (it.by + 13) + '">' + sb.name + '</text>');
+              out.push('<text class="g-tip-scope" x="' + (it.bx + 15) + '" y="' + (it.by + 24) + '">' + sb.scope + '</text>');
+            } else {
+              out.push('<text class="g-tip-name" x="' + (it.bx + 7) + '" y="' + (it.by + 13) + '">' + (isMega ? ("\u00d7" + memberCount) : ("sb-" + sb.id)) + '</text>');
+            }
+            out.push('</g>');
+          });
+
+          if (state.landedCount > 0) {
+            out.push('<rect class="g-main-node" data-drag-main="48" x="' + (MAIN_X - 5) + '" y="43" width="10" height="10"/>');
+          }
+          items.forEach(function (it) {
+            out.push('<rect class="g-main-node" data-drag-main="' + it.forkY + '" x="' + (MAIN_X - 4.5) + '" y="' + (it.forkY - 4.5) + '" width="9" height="9"/>');
+          });
+
+          if (drag && drag.moved) {
+            if (drag.target === "merge") {
+              out.push('<path class="g-drag-wire" d="M ' + drag.fromX + ' ' + drag.fromY + ' H ' + MAIN_X + '"/>');
+              out.push('<rect class="g-drag-head" x="' + (MAIN_X - 6) + '" y="' + (drag.fromY - 6) + '" width="12" height="12"/>');
+            } else if (drag.target === "megamerge") {
+              out.push('<path class="g-drag-wire" d="M ' + drag.fromX + ' ' + drag.fromY + ' H ' + drag.snapX + ' V ' + drag.snapY + '"/>');
+              out.push('<rect class="g-drag-head" x="' + (drag.snapX - 4) + '" y="' + (drag.snapY - 4) + '" width="8" height="8"/>');
+            } else if (drag.kind === "spawn" && drag.target === "spawn") {
+              var gx = Math.min(CI_X - 60, Math.max(MAIN_X + 56, drag.curX));
+              var gy = Math.max(44, Math.min(drag.fromY - 28, drag.curY));
+              var gr = Math.min(CORNER_R, Math.max(2, (drag.fromY - gy) / 3));
+              var dGhost = "M " + MAIN_X + " " + drag.fromY +
+                " H " + (gx - gr) +
+                " Q " + gx + " " + drag.fromY + " " + gx + " " + (drag.fromY - gr) +
+                " V " + (gy + 15);
+              out.push('<path class="g-drag-wire" d="' + dGhost + '"/>');
+              out.push('<rect class="g-ci-box" x="' + (gx - 49) + '" y="' + (gy - 15) + '" width="98" height="30"/>');
+              out.push('<text class="g-tip-name" x="' + (gx - 38) + '" y="' + (gy + 3) + '">sandbox-' + state.nextId + '</text>');
+            } else if (drag.target === "ci") {
+              var gby = Math.max(58, Math.min(300, drag.curY - 12));
+              var ciLabel = drag.kind === "spawn"
+                ? "main"
+                : ((state.sandboxes.find(function (s) { return s.id === drag.sbId; }) || { name: "sandbox" }).name + "@");
+              out.push('<rect class="g-ci-box" x="' + (CI_X + 10) + '" y="' + gby + '" width="136" height="24"/>');
+              out.push('<text class="g-ci-title" x="' + (CI_X + 18) + '" y="' + (gby + 15) + '">' + ciLabel + ' &#10003;</text>');
+            } else {
+              out.push('<path class="g-drag-wire" d="M ' + drag.fromX + ' ' + drag.fromY + ' H ' + drag.curX + ' V ' + drag.curY + '"/>');
+              out.push('<rect class="g-drag-head" x="' + (drag.curX - 4) + '" y="' + (drag.curY - 4) + '" width="8" height="8"/>');
+            }
+          }
+
+          svg.innerHTML = out.join("");
+
+          svg.querySelectorAll("[data-drag-main]").forEach(function (el) {
+            el.addEventListener("pointerdown", function (ev) {
+              ev.preventDefault();
+              svg.setPointerCapture(ev.pointerId);
+              var my = Number(el.getAttribute("data-drag-main"));
+              drag = { kind: "spawn", fromX: MAIN_X, fromY: my, curX: MAIN_X, curY: my, moved: false, target: null };
+            });
+          });
+
+          svg.querySelectorAll("[data-drag-spine]").forEach(function (el) {
+            el.addEventListener("pointerdown", function (ev) {
+              ev.preventDefault();
+              svg.setPointerCapture(ev.pointerId);
+              var pt = svgPoint(ev);
+              drag = { kind: "spawn", fromX: MAIN_X, fromY: pt.y, curX: MAIN_X, curY: pt.y, moved: false, target: null };
+            });
+          });
+
+          svg.querySelectorAll("[data-tip-sb]").forEach(function (el) {
+            el.addEventListener("pointerdown", function (ev) {
+              ev.preventDefault();
+              svg.setPointerCapture(ev.pointerId);
+              var id = Number(el.getAttribute("data-tip-sb"));
+              var found = items.find(function (it) { return it.sb.id === id; });
+              if (!found) return;
+              drag = { kind: "tip", sbId: id, fromX: found.x, fromY: found.tipY, curX: found.x, curY: found.tipY, moved: false, target: null };
+            });
+          });
+        }
+
+        if (resetBtn) resetBtn.addEventListener("click", initialState);
+        initialState();
+      }
+
+      var links = Array.prototype.slice.call(document.querySelectorAll('.sidebar .toc-branches a[href^="#"]'));
       if (!links.length || !("IntersectionObserver" in window)) return;
       var byId = {};
       links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
@@ -286,7 +779,7 @@ Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys i
           var active = byId[entry.target.id];
           if (active) active.setAttribute("aria-current", "true");
         });
-      }, { rootMargin: "-15% 0px -70% 0px", threshold: 0 });
+      }, { rootMargin: "-14% 0px -72% 0px", threshold: 0 });
       Object.keys(byId).forEach(function (id) {
         var el = document.getElementById(id);
         if (el) observer.observe(el);

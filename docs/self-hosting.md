@@ -11,35 +11,67 @@ disposable; the catalog and published history live in the bucket. See
 
 ## Use your own S3 service
 
-Create a dedicated bucket with credentials that can read, write, and list its
-prefix. Do not enable external object-expiration or lifecycle deletion; Tandem
-reclaims space with mark-before-sweep GC via `td repo compact [--gc]`
-(`POST /api/compact`, admin only).
+Create a dedicated bucket with read, write, and list permissions on its prefix.
+Tandem reclaims space safely with mark-before-sweep GC — automatically on a
+schedule when `TANDEM_COMPACT_INTERVAL_SECS` is set (`3600` in
+[deploy/self-hosted/host.env.example](../deploy/self-hosted/host.env.example)),
+or on demand via `td repo compact --gc`. Do not enable external bucket
+lifecycle or object-expiration rules.
 
-The endpoint must provide read-after-write consistency and atomic conditional
-creation and replacement using ETags—ignoring write preconditions can lose
-concurrent history. See AWS's
-[conditional-write docs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+Your provider must support read-after-write consistency and atomic conditional
+writes (`If-None-Match` and `If-Match` ETags — see AWS's
+[conditional-write docs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html));
+ignoring write preconditions can lose concurrent history.
 
-Tandem defaults to path-style requests. Keep credentials in the environment,
-never in the bucket URL:
+Keep credentials in `/etc/tandem/host.env`, never in the bucket URL:
 
-```dotenv
+```dotenv tab="AWS S3"
 TANDEM_BUCKET=s3://your-bucket/tandem
+AWS_REGION=us-east-1
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
+```
+
+```dotenv tab="Cloudflare R2"
+TANDEM_BUCKET=s3://your-bucket/tandem
+AWS_ENDPOINT=https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com
+AWS_REGION=auto
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
+```
+
+```dotenv tab="Tigris"
+TANDEM_BUCKET=s3://your-bucket/tandem
+AWS_ENDPOINT=https://t3.storage.dev
+AWS_REGION=auto
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
+```
+
+```dotenv tab="Backblaze B2"
+TANDEM_BUCKET=s3://your-bucket/tandem
+AWS_ENDPOINT=https://s3.us-west-004.backblazeb2.com
+AWS_REGION=us-west-004
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
+```
+
+```dotenv tab="S3-compat"
+TANDEM_BUCKET=s3://your-bucket/tandem
+# Add ?virtual_hosted=true if your provider requires virtual-hosted-style URLs
 AWS_ENDPOINT=https://s3.example.net
 AWS_REGION=us-east-1
 AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
 AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
 ```
 
-Omit `AWS_ENDPOINT` for AWS S3. For R2, use your account endpoint and region
-`auto` ([R2 S3 API reference](https://developers.cloudflare.com/r2/api/s3/api/)).
-For virtual-hosted requests, use
-`TANDEM_BUCKET=s3://your-bucket/tandem?virtual_hosted=true`. Local HTTP
-endpoints are accepted; use HTTPS over untrusted networks.
+Tandem defaults to path-style requests; append `?virtual_hosted=true` to
+`TANDEM_BUCKET` for virtual-hosted providers (such as DigitalOcean Spaces or
+Hetzner Object Storage). Local HTTP endpoints are accepted for development; use
+HTTPS over untrusted networks.
 
-Before relying on a new provider, run the contract test on a disposable prefix
-(this writes test objects):
+Before relying on a new S3-compatible provider, run the contract test against a
+disposable prefix (this writes test objects):
 
 ```bash
 export TANDEM_TEST_S3_BUCKET='s3://your-test-bucket/tandem-contract'
@@ -47,7 +79,7 @@ cargo test -p jj-tandem-storage --features s3 s3_backend_honours_the_bucket_cont
 ```
 
 This checks create-only writes, conditional replacement, stale-version
-rejection, and reads; also verify a publish and empty-cache recovery before
+rejection, and reads. Also verify a publish and empty-cache recovery before
 admitting real work.
 
 ## Configure Tailscale capability grants
@@ -84,16 +116,27 @@ node name, untagged members → `admin`, and unknown tags are rejected. Explicit
 `statusWrite` also works on `readonly` or `workspace` grants so runners can call
 `td checks report` without publish authority.
 
-## Build and supervise the host
+## Install and supervise the host
 
-On Linux with Rust, Cargo, a C toolchain, `pkg-config`, OpenSSL headers,
-`tailscaled`, and systemd:
+Install `tandem` and `td` into `/usr/local/bin` (the installer downloads a
+prebuilt binary unprivileged and uses `sudo` only when copying into
+`/usr/local/bin`; pass `--from-source` to build latest `main` with Cargo, or
+omit `--system` to install into `~/.local/bin` with no `sudo`):
+
+```bash
+curl -fsSL https://tandem.land/install.sh | sh -s -- --system
+```
+
+Or build from a local checkout (builds as your user, elevating only for the
+binary copy into `/usr/local/bin`):
 
 ```bash
 deploy/self-hosted/install-host.sh
-# Or manually:
-cargo build --locked --release -p jj-tandem --bins
-sudo install -m 0755 target/release/tandem target/release/td /usr/local/bin/
+```
+
+Create the dedicated service user and `/etc/tandem/host.env`:
+
+```bash
 sudo useradd --system --user-group --home-dir /var/cache/tandem \
   --shell /usr/sbin/nologin tandem
 sudo install -d -m 0755 /etc/tandem
@@ -130,7 +173,14 @@ fenced restart against the same bucket.
 
 ## Connect humans, agents, and repositories
 
-Install `td` on each tailnet client (GNU/Linux `x86_64` / `ARM64` or Apple Silicon macOS):
+Install `td` on each tailnet client (GNU/Linux `x86_64`/`ARM64` or Apple Silicon
+macOS — installs to `~/.local/bin` with no `sudo`):
+
+```bash
+curl -fsSL https://tandem.land/install.sh | sh
+```
+
+Then verify identity and connect a workspace:
 
 ```bash
 td whoami --server https://forge.tailnet.ts.net
@@ -155,6 +205,9 @@ td checkout https://forge.tailnet.ts.net/project ./ci --rev main --sparse servic
 td checks report --server https://forge.tailnet.ts.net/project \
   --name unit --status passed --rev main
 ```
+
+See [ci.md](ci.md) for sparse monorepo checkouts, Tailscale `tag:ci` runner
+integration, and event-driven CI pipelines.
 
 ## Mirror repositories to GitHub
 
@@ -209,6 +262,108 @@ TANDEM_GITHUB_APP_PRIVATE_KEY_PATH=/etc/tandem/github-app.pem
 When `TANDEM_GITHUB_APP_*` environment variables are set, they take precedence
 over `/var/lib/tandem` and must be unset before using `td github setup` or
 `td github disconnect`.
+
+## Host on exe.dev
+
+This walkthrough brings up a dedicated Tandem forge on an
+[exe.dev](https://exe.dev) Linux VM with Tailscale HTTPS, S3/R2 storage,
+systemd supervision, and 1-click GitHub App setup.
+
+### 1. Provision a VM
+
+Create a new VM from your workstation and sign in:
+
+```bash
+ssh exe.dev new
+# Note the assigned host name (for example tandem-forge.exe.xyz), then sign in:
+ssh <vm>.exe.xyz
+```
+
+### 2. Install `tandem` and `td`
+
+Install both binaries into `/usr/local/bin` (downloads or builds unprivileged
+and prompts for `sudo` only when copying into `/usr/local/bin`; add
+`--from-source` if you want to build latest `main` directly with Cargo):
+
+```bash
+curl -fsSL https://tandem.land/install.sh | sh -s -- --system
+```
+
+Fetch the systemd unit and example environment file (or use a local checkout):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/laulauland/tandem/main/deploy/self-hosted/tandem.service
+curl -fsSLO https://raw.githubusercontent.com/laulauland/tandem/main/deploy/self-hosted/host.env.example
+```
+
+### 3. Join Tailscale and enable HTTPS
+
+Install Tailscale, join your tailnet interactively (never paste Tailscale auth
+keys in chat or commit them), and expose the local forge listener over HTTPS:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up --advertise-tags=tag:tandem-forge
+sudo tailscale serve --bg http://127.0.0.1:13013
+```
+
+`tailscale serve` terminates TLS on your tailnet hostname (for example
+`https://forge.tailnet.ts.net`) and proxies requests to `127.0.0.1:13013`.
+
+### 4. Configure `/etc/tandem/host.env` and systemd
+
+Create the `tandem` service user and populate `/etc/tandem/host.env` with mode
+`0600`:
+
+```bash
+sudo useradd --system --user-group --home-dir /var/cache/tandem \
+  --shell /usr/sbin/nologin tandem
+sudo install -d -m 0755 /etc/tandem
+sudo install -m 0600 host.env.example /etc/tandem/host.env
+sudoedit /etc/tandem/host.env
+```
+
+Replace every placeholder with your S3 or Cloudflare R2 bucket and credentials
+(never commit real secrets; back up `/etc/tandem/host.env` outside the VM):
+
+```dotenv
+TANDEM_AUTH=tailscale
+TANDEM_TAILSCALE_SOCKET=/var/run/tailscale/tailscaled.sock
+TANDEM_TAILSCALE_CAP_KEY=tandem.dev/cap/forge
+TANDEM_BUCKET=s3://YOUR_BUCKET/tandem
+AWS_ENDPOINT=https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com
+AWS_REGION=auto
+AWS_ACCESS_KEY_ID=YOUR_ACCESS_KEY
+AWS_SECRET_ACCESS_KEY=YOUR_SECRET_KEY
+```
+
+Omit `AWS_ENDPOINT` and set your AWS region (for example `us-east-1`) when
+using AWS S3. Then install
+[deploy/self-hosted/tandem.service](../deploy/self-hosted/tandem.service)
+(which sets `StateDirectory=tandem` for `/var/lib/tandem`), enable the service,
+and check the local health endpoint:
+
+```bash
+sudo install -m 0644 tandem.service /etc/systemd/system/tandem.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tandem
+curl --fail http://127.0.0.1:13013/healthz
+```
+
+### 5. Run 1-click GitHub setup
+
+From your workstation on the tailnet, verify your identity and attach a private
+GitHub App:
+
+```bash
+td whoami --server https://forge.tailnet.ts.net
+td github setup --server https://forge.tailnet.ts.net
+td repo import --server https://forge.tailnet.ts.net github:<owner>/<repo> --mirror
+```
+
+Open the URL printed by `td github setup`, click **Create GitHub App**, and
+install it on your account or organization. Tandem saves `github-app.pem` and
+`github-app.json` under `/var/lib/tandem` (mode `0600`).
 
 ## Try a local S3 instance in Docker
 

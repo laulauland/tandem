@@ -18,6 +18,7 @@ ACTIVE_DOCS = {
     ROOT / "AGENTS.md",
     ROOT / "ARCHITECTURE.md",
     ROOT / "docs/README.md",
+    ROOT / "docs/ci.md",
     ROOT / "docs/operations.md",
     ROOT / "docs/self-hosting.md",
     ROOT / "docs/images/README.md",
@@ -49,7 +50,9 @@ RETIRED_TERMS = {
     "Storage v2": re.compile(r"\bstorage\s+v2\b", re.IGNORECASE),
     "WAL v2": re.compile(r"\bwal\s+v2\b", re.IGNORECASE),
     "legacy jj versions": re.compile(r"\b0\.(?:38|45)\.1?\b"),
-    "legacy hosted domain": re.compile(r"tandem\.land", re.IGNORECASE),
+    "legacy hosted forge address": re.compile(
+        r"tandem\.land/(?!install\.sh\b|docs(?:/|\b)|architecture\b)", re.IGNORECASE
+    ),
     "legacy bearer/admin/workspace tokens": re.compile(
         r"\b(?:bearer|admin|workspace)\s+tokens?\b", re.IGNORECASE
     ),

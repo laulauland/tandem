@@ -1,10 +1,11 @@
 # Tandem
 
-Tandem is a self-hosted version control forge for agent swarms. Each agent
-works in a local workspace with real files, builds, and tests; saved changes
-sync over Tailscale to S3-compatible object storage, with optional one-way
-GitHub mirroring. Powered by [Jujutsu](https://jj-vcs.github.io/jj/latest/)
-for conflict-tolerant concurrent workspaces and `td` CLI ergonomics.
+Tandem is headless, self-hosted version control software — minimal and
+Tailscale-native. Share isolated workspaces across machines and coding agents
+over Tailscale, backed by S3-compatible object storage with optional one-way
+GitHub mirroring. Powered under the hood by
+[Jujutsu](https://jj-vcs.github.io/jj/latest/) for conflict-tolerant concurrent
+history with `td` CLI ergonomics.
 
 ## Set up with your agent
 

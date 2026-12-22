@@ -797,7 +797,12 @@ pub fn router(server: Arc<ForgeServer>) -> Router {
         .route("/healthz", get(health))
         .route("/", get(homepage))
         .route("/architecture", get(architecture))
+        .route("/docs", get(docs_index))
+        .route("/docs/", get(docs_index))
+        .route("/docs/{slug}", get(docs_page))
         .route("/site.css", get(site_css))
+        .route("/install.sh", get(install_sh))
+        .route("/fonts/{name}", get(site_font))
         .route("/api/whoami", get(whoami))
         .route("/api/openapi.json", get(openapi_json))
         .route("/api/github/app", get(get_github_app).delete(delete_github_app))
@@ -980,8 +985,6 @@ async fn health() -> &'static str {
     "ok\n"
 }
 
-const DEFAULT_DISPLAY_URL: &str = "https://forge.tailnet.ts.net";
-
 fn resolve_display_url(server: &ForgeServer, headers: &axum::http::HeaderMap) -> String {
     if !server.public_url.is_empty() {
         server.public_url.clone()
@@ -990,7 +993,7 @@ fn resolve_display_url(server: &ForgeServer, headers: &axum::http::HeaderMap) ->
     {
         derive_request_origin(server, headers)
     } else {
-        DEFAULT_DISPLAY_URL.to_string()
+        crate::site::DEFAULT_DISPLAY_URL.to_string()
     }
 }
 
@@ -998,16 +1001,40 @@ async fn homepage(State(server): State<Arc<ForgeServer>>, request: Request) -> R
     let display_url = resolve_display_url(&server, request.headers());
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_html_asset(include_str!("../assets/homepage.html"), &display_url),
+        crate::site::render_homepage(&display_url),
     )
         .into_response()
 }
 
 async fn architecture(State(server): State<Arc<ForgeServer>>, request: Request) -> Response {
-    let display_url = resolve_display_url(&server, request.headers());
+    render_doc_route(&server, request.headers(), "/architecture")
+}
+
+async fn docs_index(State(server): State<Arc<ForgeServer>>, request: Request) -> Response {
+    render_doc_route(&server, request.headers(), "/docs")
+}
+
+async fn docs_page(
+    State(server): State<Arc<ForgeServer>>,
+    axum::extract::Path(slug): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let route = format!("/docs/{slug}");
+    render_doc_route(&server, request.headers(), &route)
+}
+
+fn render_doc_route(
+    server: &ForgeServer,
+    headers: &axum::http::HeaderMap,
+    route: &str,
+) -> Response {
+    let Some(page) = crate::site::find_doc_page(route) else {
+        return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let display_url = resolve_display_url(server, headers);
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_html_asset(include_str!("../assets/architecture.html"), &display_url),
+        crate::site::render_doc_page(page, &display_url),
     )
         .into_response()
 }
@@ -1015,22 +1042,38 @@ async fn architecture(State(server): State<Arc<ForgeServer>>, request: Request) 
 async fn site_css() -> Response {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../assets/site.css"),
+        crate::site::SITE_CSS,
     )
         .into_response()
 }
 
-fn render_html_asset(asset: &str, public_url: &str) -> String {
-    asset.replace("@@TANDEM_PUBLIC_URL@@", &escape_html(public_url))
+async fn install_sh() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        crate::site::INSTALL_SH,
+    )
+        .into_response()
+}
+
+async fn site_font(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    let bytes: &'static [u8] = match name.as_str() {
+        "ibm-plex-mono-400.woff2" => crate::site::FONT_IBM_PLEX_MONO_400,
+        "ibm-plex-mono-500.woff2" => crate::site::FONT_IBM_PLEX_MONO_500,
+        "ibm-plex-mono-600.woff2" => crate::site::FONT_IBM_PLEX_MONO_600,
+        _ => return (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    crate::site::escape_html(value)
 }
 
 fn first_header_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -2343,8 +2386,46 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let arch_html = String::from_utf8(body.to_vec()).unwrap();
         assert!(arch_html.contains("Architecture"));
+        assert!(arch_html.contains("arch-diagram"));
         assert!(!arch_html.contains("owner credential"));
         assert!(!arch_html.contains("signing secret"));
+
+        for (route, needle) in [
+            ("/docs", "Tandem documentation"),
+            ("/docs/", "Tandem documentation"),
+            ("/docs/self-hosting", "ssh exe.dev new"),
+            ("/docs/ci", "Sparse checkouts"),
+            ("/docs/operations", "Deployment and recovery"),
+            ("/docs/agent-images", "Prepare an agent container"),
+            ("/docs/sdk", "@tandem/sdk"),
+        ] {
+            let (status, headers, body) = call(
+                &harness.router,
+                build_request(Method::GET, route, None, &[], None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "route {route}");
+            assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+            let doc_html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(doc_html.contains(needle), "route {route} missing {needle}");
+            assert!(doc_html.contains("class=\"sidebar\""), "route {route}");
+        }
+
+        let (status, _, _) = call(
+            &harness.router,
+            build_request(Method::GET, "/docs/nonexistent", None, &[], None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, headers, body) = call(
+            &harness.router,
+            build_request(Method::GET, "/fonts/ibm-plex-mono-400.woff2", None, &[], None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "font/woff2");
+        assert!(!body.is_empty());
 
         let (status, headers, body) = call(
             &harness.router,
@@ -2354,6 +2435,17 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
         assert!(!body.is_empty());
+
+        let (status, headers, body) = call(
+            &harness.router,
+            build_request(Method::GET, "/install.sh", None, &[], None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert!(String::from_utf8(body.to_vec())
+            .unwrap()
+            .starts_with("#!/bin/sh"));
 
         let (status, body) =
             call_simple(&harness.router, Method::GET, "/api/whoami", None, &[]).await;
