@@ -3,57 +3,253 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="How Tandem keeps local workspaces and shared Jujutsu history in sync.">
+  <meta name="description" content="How Tandem organizes local workspaces, the forge server, durable object storage, Tailscale access, and optional GitHub mirroring.">
   <title>Architecture — Tandem</title>
   <link rel="stylesheet" href="/site.css">
 </head>
-<body class="architecture">
-  <main>
-    <header class="masthead">
-      <p class="running-head">Tandem field notes</p>
-      <h1>Architecture</h1>
-      <p class="deck">Local files, durable shared history, and a server you can run yourself.</p>
-      <div class="printer-rule" aria-hidden="true"><span></span></div>
-    </header>
-    <div class="sheet">
-      <article>
-        <p class="back-link"><a href="/">← Back to Tandem</a></p>
-        <section aria-labelledby="workspaces">
-          <h2 id="workspaces">Local workspaces, shared history</h2>
-          <p>Each agent keeps its files, builds and tests on its own machine. <code>td</code> embeds Jujutsu; a running workspace daemon snapshots saved changes and publishes them to the host. Other agents read the published history through their own local workspaces.</p>
-          <figure class="system-diagram" aria-labelledby="system-caption">
-            <div class="diagram-row"><div class="diagram-node">Agent A<strong>Local jj workspace</strong><small>Files · builds · tests</small></div><div class="diagram-node">Agent B<strong>Local jj workspace</strong><small>Files · builds · tests</small></div></div>
-            <div class="diagram-arrow" aria-hidden="true">↓</div>
-            <div class="diagram-node">HTTPS proxy</div>
-            <div class="diagram-arrow" aria-hidden="true">↓</div>
-            <div class="diagram-node host-node"><strong>One supervised Rust Tandem host</strong><small>Website · installer · repository API</small></div>
-            <div class="diagram-row diagram-arrow" aria-hidden="true"><span>↙</span><span>↘</span></div>
-            <div class="diagram-row"><div class="diagram-node">Local disk<strong>Disposable jj caches</strong></div><div class="diagram-node">Your S3-compatible storage<strong>Durable data</strong><small>Namespace ownership · catalog<br>Objects in WAL · head index</small></div></div>
-            <figcaption id="system-caption">The host uses its local cache for active repositories and reconstructs it from the bucket after replacement.</figcaption>
-          </figure>
-          <p>The daemon prepares a snapshot through native jj and sends its objects, view, operation and head proposal in one combined mutation request. The host checks their identities, writes the WAL and conditionally commits the bucket index before applying the result locally and acknowledging it. Writer checks, head reads and jj reconciliation can make additional requests.</p>
-          <p>Concurrent history is preserved. Stacked rewrites can produce divergent jj versions; both remain available for you to inspect and resolve. If another operation moves your checked-out commit, the daemon marks the workspace stale and leaves your files untouched. You choose when to run <code>td workspace update-stale</code>; jj reports divergence and can select either version.</p>
-        </section>
-        <section aria-labelledby="access">
-          <h2 id="access">Names and access</h2>
-          <p>A namespace belongs to an owner credential. The installer saves one credential per exact host in the standard <code>td</code> credentials file with mode 0600. A named clone uses it to create a repository and obtains a workspace credential.</p>
-          <p>Give each active agent a distinct workspace name and a scoped credential for the same repository. Keep the owner credential with the person or service provisioning those agents. Installing independently creates another owner; it does not grant access to an existing namespace. The <a href="https://github.com/laulauland/tandem/blob/main/docs/self-hosting.md">self-hosting guide</a> includes credential provisioning for source-built clients and additional agents.</p>
-        </section>
-        <section id="self-host" aria-labelledby="self-host-heading">
-          <h2 id="self-host-heading">Run your own host</h2>
-          <p>Run the native Rust binary as one supervised process, put HTTPS in front of it, and connect it to an existing S3-compatible bucket. Choose storage that supports the conditional writes and consistency Tandem requires. The bucket owns namespace records, the repository catalog, objects in the WAL and the durable head index.</p>
-          <p>Keep the host signing secret, retained keys and deployment configuration outside the disposable cache. Run one active host for the bucket prefix. To replace it, fence the old process, start with an empty cache and the same bucket and credentials, then verify published file bytes before admitting clients.</p>
-          <p><a href="https://github.com/laulauland/tandem/blob/main/docs/self-hosting.md">Follow the self-hosting guide →</a></p>
-          <p>The guide includes a source build, an example systemd service, configuration for your own S3 endpoint, and a local Docker S3 demo. A bucket container on the same machine is useful for trying the setup; it cannot protect data against losing that machine.</p>
-        </section>
-        <section aria-labelledby="deeper">
-          <h2 id="deeper">Implementation detail</h2>
-          <p>The <a href="https://github.com/laulauland/tandem">source repository</a> contains the technical architecture describing the client/server boundary, durable write-ahead log, repository materialization, and recovery model.</p>
-        </section>
-      </article>
-      <aside aria-label="Notes"><p class="margin-note">One workspace has one active writer. Distinct names avoid agents contending for the same writer role.</p><p class="margin-note">The bucket write-ahead log and index are the durable authority; local server state can be rebuilt.</p></aside>
-    </div>
-    <footer><p><a href="/">Tandem</a> &nbsp;·&nbsp; <a href="https://github.com/laulauland/tandem#readme">Documentation</a> &nbsp;·&nbsp; <a href="https://github.com/laulauland/tandem">Source</a></p></footer>
-  </main>
+<body>
+  <div class="shell">
+    <aside class="rail" aria-label="Site navigation">
+      <a class="brand" href="/">
+        <svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="3" width="7" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="11" y="3" width="7" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M9 10h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <span>Tandem</span>
+      </a>
+
+      <nav class="rail-nav" aria-label="Primary">
+        <a href="/">Home</a>
+        <a href="/architecture" aria-current="page">Architecture</a>
+        <a href="https://github.com/laulauland/tandem#readme">Docs</a>
+        <a href="https://github.com/laulauland/tandem">GitHub</a>
+      </nav>
+
+      <nav class="rail-toc" aria-label="On this page">
+        <p class="rail-label">On this page</p>
+        <a href="#overview" aria-current="true"><span class="toc-idx">01</span><span>Overview</span></a>
+        <a href="#state"><span class="toc-idx">02</span><span>Where state lives</span></a>
+        <a href="#workspaces"><span class="toc-idx">03</span><span>Workspaces</span></a>
+        <a href="#server"><span class="toc-idx">04</span><span>Forge server</span></a>
+        <a href="#storage"><span class="toc-idx">05</span><span>Storage &amp; recovery</span></a>
+        <a href="#access"><span class="toc-idx">06</span><span>Tailscale access</span></a>
+        <a href="#github"><span class="toc-idx">07</span><span>GitHub mirroring</span></a>
+        <a href="#limits"><span class="toc-idx">08</span><span>Limits</span></a>
+      </nav>
+
+      <div class="rail-footer">
+        <span class="status-line"><span class="status-dot" aria-hidden="true"></span><span>Tailscale &middot; S3</span></span>
+        <div class="rail-footer-links">
+          <a href="/">Home</a>
+          <a href="https://github.com/laulauland/tandem">Source</a>
+        </div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section id="overview" class="section" aria-labelledby="arch-title">
+        <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span><span>System overview</span></p>
+        <h1 id="arch-title">Architecture</h1>
+        <p class="lead">Local files on every agent machine, one simple Rust forge behind Tailscale, and S3-compatible object storage as the durable source of truth.</p>
+
+        <figure class="arch-diagram" aria-label="Tandem system architecture diagram">
+          <div class="arch-row">
+            <div class="arch-node">
+              <strong>Agent A</strong>
+              <span>local workspace</span>
+            </div>
+            <div class="arch-node">
+              <strong>Agent B</strong>
+              <span>local workspace</span>
+            </div>
+            <div class="arch-node">
+              <strong>CI Runner</strong>
+              <span>ephemeral checkout</span>
+            </div>
+          </div>
+
+          <div class="arch-bus arch-bus-top" aria-hidden="true"><span></span><span></span><span></span></div>
+          <div class="arch-stem" aria-hidden="true"></div>
+          <div class="arch-pill-wrap">
+            <span class="arch-pill"><span class="status-dot" aria-hidden="true"></span><span>Tailscale / HTTPS</span></span>
+          </div>
+          <div class="arch-stem" aria-hidden="true"></div>
+
+          <div class="arch-node arch-node-hub">
+            <strong>Tandem Forge</strong>
+            <span>access checks &middot; repo catalog &middot; sync</span>
+          </div>
+
+          <div class="arch-stem" aria-hidden="true"></div>
+          <div class="arch-bus arch-bus-bottom" aria-hidden="true"><span></span><span></span><span></span></div>
+
+          <div class="arch-row">
+            <div class="arch-node">
+              <strong>Local NVMe Cache</strong>
+              <span>disposable &middot; fast reads</span>
+            </div>
+            <div class="arch-node arch-node-accent">
+              <strong>S3 / R2 Bucket</strong>
+              <span>durable source of truth</span>
+            </div>
+            <div class="arch-node arch-node-optional">
+              <strong>GitHub (optional)</strong>
+              <span>one-way push mirror</span>
+            </div>
+          </div>
+
+          <figcaption>Served from <code>@@TANDEM_PUBLIC_URL@@</code>. Replace the host by pointing a fresh cache at the same bucket.</figcaption>
+        </figure>
+      </section>
+
+      <section id="state" class="section" aria-labelledby="state-heading">
+        <div class="section-head">
+          <span class="section-num">02</span>
+          <h2 id="state-heading">Where state lives</h2>
+        </div>
+        <p class="section-intro">Each piece of state has one clear home. Nothing important lives only on a host cache disk.</p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>State</th>
+                <th>Lives in</th>
+                <th>Durable?</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Repositories &amp; history</td>
+                <td>S3 / R2 bucket</td>
+                <td>Yes</td>
+                <td>Authoritative copy of every repository and published revision.</td>
+              </tr>
+              <tr>
+                <td>Working files</td>
+                <td>Agent machine</td>
+                <td>Local until synced</td>
+                <td>Real files, builds, and tests stay fast on local disk.</td>
+              </tr>
+              <tr>
+                <td>Host cache</td>
+                <td>Forge NVMe disk</td>
+                <td>No (disposable)</td>
+                <td>Keeps active repos warm; rebuilt from the bucket if lost.</td>
+              </tr>
+              <tr>
+                <td>Host credentials &amp; GitHub App key</td>
+                <td>Forge server config</td>
+                <td>Back up securely</td>
+                <td>Stay on the host only; never sent to agents or committed.</td>
+              </tr>
+              <tr>
+                <td>Optional GitHub mirror</td>
+                <td>GitHub repository</td>
+                <td>External copy</td>
+                <td>One-way push mirror updated when selected bookmarks move.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="workspaces" class="section" aria-labelledby="workspaces-heading">
+        <div class="section-head">
+          <span class="section-num">03</span>
+          <h2 id="workspaces-heading">Workspaces</h2>
+        </div>
+        <p>Each agent works in its own named workspace on local disk so builds, dependencies, and test runs never collide. Running <code>td daemon</code> watches the workspace and syncs changes to the forge in the background.</p>
+        <p>One workspace should have one active writer at a time. When another workspace updates the checked-out commit out from under you, the daemon marks the workspace stale and leaves your files untouched until you choose to run <code>td workspace update-stale</code>. Concurrent edits are preserved rather than overwritten.</p>
+        <p>CI jobs can use <code>td checkout</code> to write a clean snapshot without creating workspace metadata, and monorepos can use <code>td clone --sparse &lt;path&gt;</code> to materialize only the directories they need.</p>
+      </section>
+
+      <section id="server" class="section" aria-labelledby="server-heading">
+        <div class="section-head">
+          <span class="section-num">04</span>
+          <h2 id="server-heading">Forge server</h2>
+        </div>
+        <p>The forge is a single Rust binary running behind Tailscale or HTTPS. It enforces access rules, serves the repository catalog, handles client sync requests, and keeps a bounded local cache on disk for fast reads.</p>
+        <p>There is no separate database process to operate. When a repository is idle it can be evicted from the cache and loaded back from object storage on the next request.</p>
+      </section>
+
+      <section id="storage" class="section" aria-labelledby="storage-heading">
+        <div class="section-head">
+          <span class="section-num">05</span>
+          <h2 id="storage-heading">Storage &amp; recovery</h2>
+        </div>
+        <p>A write is acknowledged only after its data is durably stored in your S3-compatible bucket. The local NVMe cache is strictly for performance and can be thrown away safely.</p>
+        <p>To replace the forge host, stop the old process, start the new one with an empty cache pointed at the same bucket and host configuration, and verify expected file bytes from a clean checkout before resuming traffic. Keep a single active forge process per bucket prefix.</p>
+      </section>
+
+      <section id="access" class="section" aria-labelledby="access-heading">
+        <div class="section-head">
+          <span class="section-num">06</span>
+          <h2 id="access-heading">Tailscale access</h2>
+        </div>
+        <p>Authentication and authorization run directly on the server using Tailscale peer identity and scoped capability grants. Every peer identifies itself through the tailnet with no shared credentials checked into agent environments.</p>
+        <p>Roles can stay narrowly scoped: agents only receive access to the repositories and workspaces they need, while CI peers can report check results without write access to source history.</p>
+      </section>
+
+      <section id="github" class="section" aria-labelledby="github-heading">
+        <div class="section-head">
+          <span class="section-num">07</span>
+          <h2 id="github-heading">GitHub mirroring</h2>
+        </div>
+        <p>Run <code>td github setup --server @@TANDEM_PUBLIC_URL@@</code> to create and attach a private GitHub App owned by your account or organization. Its private key stays solely on the forge server.</p>
+        <p>Import and mirror a repository in one step with <code>td repo import --server @@TANDEM_PUBLIC_URL@@ github:&lt;owner&gt;/&lt;repo&gt; --mirror</code>, or manage mirrors later with <code>td repo mirror set</code> and <code>td repo export</code>.</p>
+      </section>
+
+      <section id="limits" class="section" aria-labelledby="limits-heading">
+        <div class="section-head">
+          <span class="section-num">08</span>
+          <h2 id="limits-heading">Limits</h2>
+        </div>
+        <ul class="plain-list">
+          <li>One active forge process per bucket prefix; failover replaces the process rather than running active-active.</li>
+          <li>One active writer per named workspace; give each parallel agent its own workspace name.</li>
+          <li>No repository browser, diff UI, or pull-request web interface — work stays in local tools and the CLI.</li>
+          <li>GitHub mirroring is one-way from Tandem to GitHub after import.</li>
+          <li>Your object storage backend should support conditional writes for safe concurrent catalog updates.</li>
+        </ul>
+        <div class="btn-row" style="margin-top: 24px; margin-bottom: 0;">
+          <a class="btn btn-secondary" href="https://github.com/laulauland/tandem/blob/main/docs/self-hosting.md">Self-hosting guide &#8599;</a>
+          <a class="btn btn-ghost" href="/">Back to home</a>
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <span>Tandem</span>
+        <nav aria-label="Footer">
+          <a href="/">Home</a>
+          <a href="https://github.com/laulauland/tandem#readme">Docs</a>
+          <a href="https://github.com/laulauland/tandem">GitHub</a>
+        </nav>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var links = Array.prototype.slice.call(document.querySelectorAll('.rail-toc a[href^="#"]'));
+      if (!links.length || !("IntersectionObserver" in window)) return;
+      var byId = {};
+      links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
+      var observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (!entry.isIntersecting) return;
+          links.forEach(function (a) { a.removeAttribute("aria-current"); });
+          var active = byId[entry.target.id];
+          if (active) active.setAttribute("aria-current", "true");
+        });
+      }, { rootMargin: "-15% 0px -70% 0px", threshold: 0 });
+      Object.keys(byId).forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) observer.observe(el);
+      });
+    })();
+  </script>
 </body>
 </html>

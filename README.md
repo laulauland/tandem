@@ -1,105 +1,96 @@
 # Tandem
 
-Tandem is a self-hosted, Jujutsu-backed version control forge for agent swarms.
-Each agent keeps real local files, builds, and tests in its own workspace;
-published changes become visible to every other workspace through shared history.
+Tandem is a self-hosted version control forge for agent swarms. Each agent
+works in a local workspace with real files, builds, and tests; saved changes
+sync over Tailscale to S3-compatible object storage, with optional one-way
+GitHub mirroring. Powered by [Jujutsu](https://jj-vcs.github.io/jj/latest/)
+for conflict-tolerant concurrent workspaces and `td` CLI ergonomics.
 
-The `td` and `tandem` binaries share one CLI implementation. They embed
-[Jujutsu](https://jj-vcs.github.io/jj/latest/), backed by a
-Tailscale-authenticated forge server and S3-compatible object storage. Ordinary
-jj commands remain ordinary jj commands.
+## Set up with your agent
+
+Copy this prompt into your coding agent:
+
+```text
+Set up Tandem from https://github.com/laulauland/tandem (or this checkout).
+First ask whether I am connecting to an existing forge or self-hosting a new
+one, and whether I want GitHub mirroring. Read README.md and
+docs/self-hosting.md, build and install `tandem` and `td`, and run
+`td github setup` if mirroring is wanted. Verify with `td whoami` and a test
+clone, then report status. Never ask me to paste S3, Tailscale, or GitHub
+secrets into chat.
+```
 
 ## Quick start
 
-Build both `tandem` and `td` (GNU/Linux `x86_64` / `ARM64` or Apple Silicon macOS):
+Build `tandem` and `td` (Linux `x86_64`/`ARM64` or Apple Silicon macOS) and
+start the forge (see [docs/self-hosting.md](docs/self-hosting.md) for S3,
+systemd, and Tailscale grants; pass `--auth none` only on isolated loopback):
 
 ```bash
 cargo build --locked --release -p jj-tandem --bins
-```
-
-Start the forge on your tailnet host (see [the self-hosting guide](docs/self-hosting.md)
-for S3 setup, systemd, and Tailscale grants; pass `--auth none` only on an
-isolated loopback network for local testing):
-
-```bash
 td serve --auth tailscale --listen 0.0.0.0:13013 \
-  --repo /var/cache/tandem \
-  --bucket s3://your-bucket/tandem
+  --repo /var/cache/tandem --bucket s3://your-bucket/tandem
 ```
 
-Check your peer identity and create or import a repository:
+Verify identity, optionally connect GitHub, and import or create a repo:
 
 ```bash
 td whoami --server https://forge.tailnet.ts.net
-td repo create --server https://forge.tailnet.ts.net my-project
-# Or import an existing local Git repository:
-td repo import --server https://forge.tailnet.ts.net /path/to/repo my-project
+td github setup --server https://forge.tailnet.ts.net
+td repo import --server https://forge.tailnet.ts.net github:<owner>/<repo> --mirror
+# Or: td repo create --server https://forge.tailnet.ts.net my-project
 ```
 
-Clone a workspace for Agent A, keep its daemon running, and edit from another terminal:
+Clone `agent-a`, keep its daemon running, and edit from another shell:
 
 ```bash
 td clone https://forge.tailnet.ts.net/my-project my-project --workspace agent-a
-cd my-project
-td daemon .
-```
-
-```bash
+cd my-project && td daemon .
+# In another shell:
 printf 'hello from agent-a\n' > hello.txt
 td diff && td describe -m 'Add a greeting' && td log
-td bookmark create agent-a/greeting -r @
 ```
 
-On a second tailnet peer, clone directly—Tailscale peer identity and
-capability grants authenticate and scope access automatically:
+From a second tailnet peer, read Agent A's work and land it onto `main`:
 
 ```bash
 td clone https://forge.tailnet.ts.net/my-project my-project --workspace agent-b
-cd my-project
-td file show --ignore-working-copy -r 'agent-a@' hello.txt
-td daemon .
+cd my-project && td file show --ignore-working-copy -r 'agent-a@' hello.txt
+td land workspace:agent-a --into main --server https://forge.tailnet.ts.net/my-project
 ```
 
-Run `tandem --help` for the current command reference.
+Run `tandem --help` for the full command reference.
 
 ## Capabilities
 
-- **Sparse workspaces:** `td clone --sparse <path>` materializes selected paths while history and queries cover the full revision.
-- **Ephemeral CI checkouts:** `td checkout` writes a revision with no `.jj`, workspace metadata, or head writes on zero-write CI nodes.
-- **Server-side queries:** `td search` queries the full revision through `/api/log`, `/api/diff`, `/api/tree`, and the search endpoint.
-- **Sharded workspaces and landing:** private workspace state is sharded across `workspaces/*.json` and immutable `shards/<commit_hex>` entries to avoid global head contention; `td land` merges onto a target bookmark with conflict checks.
-- **Change-ID CI checks:** `td checks` records and lists results keyed by jj Change ID so checks survive rewrites. `tag:ci` peers or `statusWrite` grants report checks without publish access.
-- **Git import and export:** `td repo import` loads local Git repos or bundles; `td repo export` writes bookmarks or revisions back to Git.
-- **GitHub push mirroring:** `td github setup` connects a private GitHub App in one click; `td repo import github:<owner>/<repo> --mirror` imports and mirrors repositories, and `td repo mirror` manages one-way Tandem → GitHub pushes.
-- **OpenAPI and TypeScript SDK:** `/api/openapi.json` serves the OpenAPI 3.1 schema, paired with the TypeScript client in [packages/sdk-ts](packages/sdk-ts/README.md).
-- **Compacted object storage:** zstd-compressed WAL frames and immutable CAS segments pair with a bounded local NVMe LRU cache and checkpointed cold recovery via `td repo compact --gc`.
+- **Sparse workspaces:** `td clone --sparse <path>` fetches selected paths while history and queries cover the full revision.
+- **Ephemeral CI checkouts:** `td checkout` writes a clean snapshot with no workspace metadata or write access required.
+- **Server-side queries:** `td search` runs log, diff, tree, and full-revision search queries on the forge.
+- **Isolated workspaces and landing:** agents save privately without contention; `td land` merges onto a target bookmark with conflict checks.
+- **Durable CI checks:** `td checks` tracks status across commit rewrites; `tag:ci` peers or `statusWrite` grants report without publish access.
+- **Git import and export:** `td repo import` loads local Git repos, bundles, or GitHub repos; `td repo export` writes revisions back to Git.
+- **One-way GitHub mirroring:** `td github setup` connects a private GitHub App in one click for Tandem → GitHub pushes via `td repo mirror`.
+- **OpenAPI and TypeScript SDK:** `/api/openapi.json` pairs with [packages/sdk-ts](packages/sdk-ts/README.md).
+- **Compacted object storage:** compressed history, periodic checkpoints, and a bounded NVMe cache keep cold recovery fast via `td repo compact --gc`.
 
 ## Architecture
 
 ```mermaid
-flowchart TB
-    A["Agent A · Tailscale peer<br/>Local jj workspace · files, builds, tests"] --> T["Tailscale / HTTPS"]
-    B["Agent B · Tailscale peer<br/>Local jj workspace · files, builds, tests"] --> T
-    T --> H["Self-hosted Rust Tandem forge<br/>Tailscale WhoIs + capability auth · repo catalog"]
-    H --- C["Local disk<br/>Disposable jj caches · bounded NVMe object cache"]
-    H --> S["S3-compatible storage<br/>Repo catalog · WAL + head index · segments and checkpoints"]
+flowchart LR
+    A["Agents & CI<br/>Local workspaces"] --> T["Tailscale / HTTPS"]
+    T --> H["Tandem Forge<br/>Auth · catalog · queries · checks"]
+    H --- C["Local NVMe Cache<br/>Disposable"]
+    H --> S["S3 / R2 Bucket<br/>Durable history"]
+    H -.-> G["GitHub (optional)<br/>One-way mirror"]
 ```
 
-The daemon prepares snapshots through jj and publishes each graph in one
-combined mutation request. The forge validates capability scope and persists the
-WAL and head index before acknowledging; warm hosts reuse cached history, while
-an empty cache installs the latest checkpoint and replays only the trailing WAL
-delta.
+Agents edit local files while the daemon syncs snapshots to the forge, which
+authenticates Tailscale identity and persists every change to the bucket
+before acknowledging it. Host disk is disposable, and concurrent edits stay
+visible instead of overwriting each other.
 
-Concurrent history survives. Stacked rewrites can produce divergent jj
-versions to inspect and resolve with jj. The daemon marks a workspace stale when
-its checked-out commit moves elsewhere and leaves its files alone until you run
-`td workspace update-stale`.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for state ownership and boundaries,
-[docs/self-hosting.md](docs/self-hosting.md) for host setup and Tailscale ACLs,
-[docs/operations.md](docs/operations.md) for monitoring, backups, and upgrades,
-and [docs/images/README.md](docs/images/README.md) for reusable agent images.
+See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/self-hosting.md](docs/self-hosting.md),
+[docs/operations.md](docs/operations.md), and [docs/images/README.md](docs/images/README.md).
 
 ## Development
 

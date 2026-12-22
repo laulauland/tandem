@@ -980,21 +980,34 @@ async fn health() -> &'static str {
     "ok\n"
 }
 
-async fn homepage(State(server): State<Arc<ForgeServer>>) -> Response {
+const DEFAULT_DISPLAY_URL: &str = "https://forge.tailnet.ts.net";
+
+fn resolve_display_url(server: &ForgeServer, headers: &axum::http::HeaderMap) -> String {
+    if !server.public_url.is_empty() {
+        server.public_url.clone()
+    } else if first_header_value(headers, "x-forwarded-host").is_some()
+        || first_header_value(headers, "host").is_some()
+    {
+        derive_request_origin(server, headers)
+    } else {
+        DEFAULT_DISPLAY_URL.to_string()
+    }
+}
+
+async fn homepage(State(server): State<Arc<ForgeServer>>, request: Request) -> Response {
+    let display_url = resolve_display_url(&server, request.headers());
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_html_asset(include_str!("../assets/homepage.html"), &server.public_url),
+        render_html_asset(include_str!("../assets/homepage.html"), &display_url),
     )
         .into_response()
 }
 
-async fn architecture(State(server): State<Arc<ForgeServer>>) -> Response {
+async fn architecture(State(server): State<Arc<ForgeServer>>, request: Request) -> Response {
+    let display_url = resolve_display_url(&server, request.headers());
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        render_html_asset(
-            include_str!("../assets/architecture.html"),
-            &server.public_url,
-        ),
+        render_html_asset(include_str!("../assets/architecture.html"), &display_url),
     )
         .into_response()
 }
@@ -1269,7 +1282,7 @@ async fn github_installed(
         "td repo import --server {origin} github:<owner>/<repo> --mirror"
     ));
     let mirror_cmd = escape_html(&format!(
-        "td repo mirror set --server {origin} --repo <name> <owner>/<repo>"
+        "td repo mirror set --server {origin} --name <name> <owner>/<repo>"
     ));
     let html = format!(
         "<!doctype html>\n\
@@ -2280,6 +2293,47 @@ mod tests {
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("https://forge.example.org"));
         assert!(!html.contains("@@TANDEM_PUBLIC_URL@@"));
+        assert!(html.contains("data-copy="));
+        assert!(html.contains("Quickstart"));
+        assert!(html.contains("arch-diagram"));
+
+        let dir_no_public = tempfile::tempdir().unwrap();
+        let cache_no_public = dir_no_public.path().join("cache");
+        let bucket_no_public = dir_no_public.path().join("bucket");
+        let forge_no_public = ForgeServer::new(
+            cache_no_public.clone(),
+            bucket_no_public.to_string_lossy().to_string(),
+            AuthMode::None,
+        )
+        .unwrap()
+        .with_public_url("");
+        let harness_no_public = harness_with_forge(forge_no_public, dir_no_public, cache_no_public);
+
+        let (status, _, body) = call(
+            &harness_no_public.router,
+            build_request(
+                Method::GET,
+                "/",
+                None,
+                &[("host", "forge.mink-bonito.ts.net")],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let host_html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(host_html.contains("https://forge.mink-bonito.ts.net"));
+        assert!(!host_html.contains("@@TANDEM_PUBLIC_URL@@"));
+
+        let (status, _, body) = call(
+            &harness_no_public.router,
+            build_request(Method::GET, "/", None, &[], None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let fallback_html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(fallback_html.contains("https://forge.tailnet.ts.net"));
+        assert!(!fallback_html.contains("@@TANDEM_PUBLIC_URL@@"));
 
         let (status, _, body) = call(
             &harness.router,
@@ -2287,7 +2341,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8(body.to_vec()).unwrap().contains("Architecture"));
+        let arch_html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(arch_html.contains("Architecture"));
+        assert!(!arch_html.contains("owner credential"));
+        assert!(!arch_html.contains("signing secret"));
 
         let (status, headers, body) = call(
             &harness.router,
@@ -3615,7 +3672,7 @@ mod tests {
         assert!(installed_html.contains("6060"));
         assert!(installed_html.contains("777"));
         assert!(installed_html.contains("td repo import --server https://my-forge.ts.net github:&lt;owner&gt;/&lt;repo&gt; --mirror"));
-        assert!(installed_html.contains("td repo mirror set --server https://my-forge.ts.net --repo &lt;name&gt; &lt;owner&gt;/&lt;repo&gt;"));
+        assert!(installed_html.contains("td repo mirror set --server https://my-forge.ts.net --name &lt;name&gt; &lt;owner&gt;/&lt;repo&gt;"));
         assert_eq!(install_hits.load(Ordering::Acquire), 1);
 
         let (status, body) =

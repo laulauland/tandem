@@ -1,13 +1,13 @@
 # Prepare an agent container
 
 Use the [Dockerfile](Dockerfile) to build a Linux agent image containing a local
-jj workspace and read cache. This is a client container, not a Tandem server;
-see the [self-hosting guide](../self-hosting.md) for server setup.
+Tandem workspace and read cache. This is a client container, not a Tandem
+server; see the [self-hosting guide](../self-hosting.md) for server setup.
 
 The image runs `tandem clone` and `tandem workspace update-stale` during the
-build to fetch working files and prepare operation history. At startup, the
-container explicitly updates the workspace and starts its daemon. The daemon
-never moves working files in response to another agent's edits.
+build to fetch working files and warm the workspace. At startup, the container
+refreshes the workspace and starts its daemon, which never moves working files
+in response to another agent's edits.
 
 Authentication uses Tailscale peer identity on your tailnet (or `--auth none`
 on an isolated local development network). No credentials are baked into the

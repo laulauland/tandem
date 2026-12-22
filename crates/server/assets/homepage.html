@@ -3,60 +3,295 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tandem is a prototype source-control host built on jj.">
-  <title>Tandem — jj workspaces over the network</title>
+  <meta name="description" content="Shared workspaces for agent swarms. Real local files synced over Tailscale to S3-compatible storage, with optional one-way GitHub mirroring.">
+  <title>Tandem — Shared workspaces for agent swarms</title>
   <link rel="stylesheet" href="/site.css">
 </head>
 <body>
-  <main>
-    <header class="masthead">
-      <h1>Tandem</h1>
-      <p class="deck">A prototype source-control host built on jj</p>
-      <div class="printer-rule" aria-hidden="true"><span></span></div>
-      <nav class="top-nav" aria-label="Main navigation"><a href="#quick-start">Get started</a><a href="/architecture">How it works</a><a href="#self-host">Self-host</a><a href="https://github.com/laulauland/tandem">Source</a></nav>
-    </header>
-    <article class="home-sheet">
-      <section class="preamble" aria-label="About Tandem">
-        <p>Tandem is a forge without a repository web UI. You can think of it as “jj workspaces over the wire”. Each checkout is a workspace; published updates in one workspace are synced and visible in the others.</p>
+  <div class="shell">
+    <aside class="rail" aria-label="Site navigation">
+      <a class="brand" href="/">
+        <svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="3" width="7" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="11" y="3" width="7" height="14" rx="2" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M9 10h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <span>Tandem</span>
+      </a>
+
+      <nav class="rail-nav" aria-label="Primary">
+        <a href="/" aria-current="page">Home</a>
+        <a href="/architecture">Architecture</a>
+        <a href="https://github.com/laulauland/tandem#readme">Docs</a>
+        <a href="https://github.com/laulauland/tandem">GitHub</a>
+      </nav>
+
+      <nav class="rail-toc" aria-label="On this page">
+        <p class="rail-label">On this page</p>
+        <a href="#overview" aria-current="true"><span class="toc-idx">01</span><span>Overview</span></a>
+        <a href="#quickstart"><span class="toc-idx">02</span><span>Quickstart</span></a>
+        <a href="#architecture"><span class="toc-idx">03</span><span>Architecture</span></a>
+        <a href="#self-host"><span class="toc-idx">04</span><span>Self-host</span></a>
+      </nav>
+
+      <div class="rail-footer">
+        <span class="status-line"><span class="status-dot" aria-hidden="true"></span><span>Tailscale &middot; S3</span></span>
+        <div class="rail-footer-links">
+          <a href="/architecture">Architecture</a>
+          <a href="https://github.com/laulauland/tandem">Source</a>
+        </div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section id="overview" class="section" aria-labelledby="hero-title">
+        <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span><span>Self-hosted forge for agent swarms</span></p>
+        <h1 id="hero-title">Shared workspaces for agent swarms.</h1>
+        <p class="lead">Every agent keeps real files, builds, and tests in its own local workspace. Changes sync over Tailscale to S3-compatible object storage, with optional one-way GitHub mirroring.</p>
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-copy="Set up Tandem for me using https://github.com/laulauland/tandem.&#10;&#10;This forge is at @@TANDEM_PUBLIC_URL@@.&#10;&#10;First, ask whether I want to:&#10;1. Connect to @@TANDEM_PUBLIC_URL@@ (set up td, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or&#10;2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, and 1-click GitHub App setup).&#10;&#10;Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout."
+          >Copy prompt for your agent</button>
+          <a class="btn btn-secondary" href="#quickstart">Quickstart</a>
+          <a class="btn btn-ghost" href="https://github.com/laulauland/tandem">GitHub &#8599;</a>
+        </div>
+
+        <div class="prompt-card" aria-label="Agent setup prompt">
+          <div class="prompt-head">
+            <span class="prompt-title">Set up with your agent</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="Set up Tandem for me using https://github.com/laulauland/tandem.&#10;&#10;This forge is at @@TANDEM_PUBLIC_URL@@.&#10;&#10;First, ask whether I want to:&#10;1. Connect to @@TANDEM_PUBLIC_URL@@ (set up td, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or&#10;2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, and 1-click GitHub App setup).&#10;&#10;Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout."
+            >Copy</button>
+          </div>
+          <pre class="prompt-body">Set up Tandem for me using https://github.com/laulauland/tandem.
+
+This forge is at @@TANDEM_PUBLIC_URL@@.
+
+First, ask whether I want to:
+1. Connect to @@TANDEM_PUBLIC_URL@@ (set up td, run td whoami --server @@TANDEM_PUBLIC_URL@@, clone a workspace, and optionally import or mirror a GitHub repo), or
+2. Self-host a new Tandem forge (follow docs/self-hosting.md for S3-compatible storage, systemd, Tailscale grants, and 1-click GitHub App setup).
+
+Never ask me to paste S3 keys, Tailscale auth keys, or GitHub App private keys in chat, and never write or commit secrets to a repository. Verify the setup by reading exact file bytes back from a second workspace or td checkout.</pre>
+        </div>
+
+        <div class="feature-grid">
+          <div class="feature-card">
+            <h3>Local workspaces</h3>
+            <p>Real files, fast builds, and zero lock contention across parallel agents.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Tailscale access</h3>
+            <p>Peer identity and scoped capability grants enforced on the server.</p>
+          </div>
+          <div class="feature-card">
+            <h3>1-click GitHub sync</h3>
+            <p>Private per-instance GitHub App to import and mirror in one command.</p>
+          </div>
+        </div>
       </section>
-      <section id="quick-start" aria-labelledby="quick-start-heading">
-        <h2 id="quick-start-heading">Quick start</h2>
-        <pre class="sample" data-label="Install, clone, and start the workspace daemon"><span class="prompt">$</span> curl -fsSL @@TANDEM_PUBLIC_URL@@/install | sh
-# make sure ~/.local/bin is on your PATH
-<span class="prompt">$</span> td clone @@TANDEM_PUBLIC_URL@@/you/my-project my-project --workspace agent-a
-<span class="prompt">$</span> cd my-project
-<span class="prompt">$</span> td daemon</pre>
-        <p><code>td daemon</code> watches this workspace, snapshots file changes, and publishes them to the shared repository. Leave it running while you work.</p>
+
+      <section id="quickstart" class="section" aria-labelledby="quickstart-heading">
+        <div class="section-head">
+          <span class="section-num">02</span>
+          <h2 id="quickstart-heading">Quickstart</h2>
+        </div>
+        <p class="section-intro">Point <code>td</code> at <code>@@TANDEM_PUBLIC_URL@@</code>. Every snippet below is ready to copy and run.</p>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span class="code-label">01 &middot; Connect &amp; mirror from GitHub</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="td whoami --server @@TANDEM_PUBLIC_URL@@&#10;td github setup --server @@TANDEM_PUBLIC_URL@@&#10;td repo import --server @@TANDEM_PUBLIC_URL@@ github:&lt;owner&gt;/&lt;repo&gt; --mirror"
+            >Copy</button>
+          </div>
+          <pre><code><span class="shell-prompt">$ </span>td whoami --server @@TANDEM_PUBLIC_URL@@
+<span class="shell-prompt">$ </span>td github setup --server @@TANDEM_PUBLIC_URL@@
+<span class="shell-prompt">$ </span>td repo import --server @@TANDEM_PUBLIC_URL@@ github:&lt;owner&gt;/&lt;repo&gt; --mirror</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span class="code-label">02 &middot; Parallel workspaces</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="td clone @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./work --workspace agent-a&#10;cd ./work&#10;td daemon&#10;# edit hello.txt in agent-a, then read it from agent-b:&#10;td file show --ignore-working-copy -r 'agent-a@' hello.txt"
+            >Copy</button>
+          </div>
+          <pre><code><span class="shell-prompt">$ </span>td clone @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./work --workspace agent-a
+<span class="shell-prompt">$ </span>cd ./work
+<span class="shell-prompt">$ </span>td daemon
+<span class="shell-comment"># edit hello.txt in agent-a, then read it from agent-b:</span>
+<span class="shell-prompt">$ </span>td file show --ignore-working-copy -r 'agent-a@' hello.txt</code></pre>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head">
+            <span class="code-label">03 &middot; Ephemeral CI &amp; landing</span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="td checkout @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./ci --rev main&#10;td checks report --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; --name unit --status passed --rev main&#10;td land workspace:agent-a --into main --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt;"
+            >Copy</button>
+          </div>
+          <pre><code><span class="shell-prompt">$ </span>td checkout @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; ./ci --rev main
+<span class="shell-prompt">$ </span>td checks report --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt; --name unit --status passed --rev main
+<span class="shell-prompt">$ </span>td land workspace:agent-a --into main --server @@TANDEM_PUBLIC_URL@@/&lt;repo&gt;</code></pre>
+        </div>
+
+        <p class="caption">Use <code>td clone --sparse &lt;path&gt;</code> for monorepos and <code>td repo export</code> to export history back to Git.</p>
       </section>
-      <section aria-label="Workspace example">
-        <h3 class="example-heading">1. Edit a file in agent A’s workspace</h3>
-        <p>After editing <code>hello.txt</code> in agent A’s workspace, inspect the change:</p>
-        <pre class="sample" data-label="Agent A · diff"><span class="prompt">$</span> td diff --git
-diff --git a/hello.txt b/hello.txt
-new file mode 100644
-index 0000000000..f5ccd1bacb
---- /dev/null
-+++ b/hello.txt
-@@ -0,0 +1,1 @@
-+hello from agent-a
-</pre>
-        <p>The daemon snapshots the edit and publishes it to the shared repository.</p>
-        <h3 class="example-heading">2. Read it from agent B’s workspace</h3>
-        <p>Give agent B its own workspace and a scoped credential for the same repository.</p>
-        <p>After A’s snapshot is published, B can read the file from shared history:</p>
-        <pre class="sample" data-label="Agent B · command"><span class="prompt">$</span> td file show --ignore-working-copy -r 'agent-a@' hello.txt</pre>
-        <pre class="output sample" data-label="Output"><span class="result">hello from agent-a
-</span></pre>
-        <p class="caption">B reads A’s published file. B’s own working files stay unchanged.</p>
+
+      <section id="architecture" class="section" aria-labelledby="architecture-heading">
+        <div class="section-head">
+          <span class="section-num">03</span>
+          <h2 id="architecture-heading">Architecture</h2>
+        </div>
+        <p class="section-intro">Agents stay fast on local disk while one forge server coordinates durable storage in your bucket.</p>
+
+        <figure class="arch-diagram" aria-label="Tandem system architecture diagram">
+          <div class="arch-row">
+            <div class="arch-node">
+              <strong>Agent A</strong>
+              <span>local workspace</span>
+            </div>
+            <div class="arch-node">
+              <strong>Agent B</strong>
+              <span>local workspace</span>
+            </div>
+            <div class="arch-node">
+              <strong>CI Runner</strong>
+              <span>ephemeral checkout</span>
+            </div>
+          </div>
+
+          <div class="arch-bus arch-bus-top" aria-hidden="true"><span></span><span></span><span></span></div>
+          <div class="arch-stem" aria-hidden="true"></div>
+          <div class="arch-pill-wrap">
+            <span class="arch-pill"><span class="status-dot" aria-hidden="true"></span><span>Tailscale / HTTPS</span></span>
+          </div>
+          <div class="arch-stem" aria-hidden="true"></div>
+
+          <div class="arch-node arch-node-hub">
+            <strong>Tandem Forge</strong>
+            <span>access checks &middot; repo catalog &middot; sync</span>
+          </div>
+
+          <div class="arch-stem" aria-hidden="true"></div>
+          <div class="arch-bus arch-bus-bottom" aria-hidden="true"><span></span><span></span><span></span></div>
+
+          <div class="arch-row">
+            <div class="arch-node">
+              <strong>Local NVMe Cache</strong>
+              <span>disposable &middot; fast reads</span>
+            </div>
+            <div class="arch-node arch-node-accent">
+              <strong>S3 / R2 Bucket</strong>
+              <span>durable source of truth</span>
+            </div>
+            <div class="arch-node arch-node-optional">
+              <strong>GitHub (optional)</strong>
+              <span>one-way push mirror</span>
+            </div>
+          </div>
+
+          <figcaption>Clients never hold bucket or GitHub credentials. Replace the host at any time and rebuild its cache from the bucket.</figcaption>
+        </figure>
+
+        <ul class="takeaways">
+          <li><strong>Bucket is durable truth</strong><span>Published history and the repository catalog live in S3-compatible storage, never only on one host disk.</span></li>
+          <li><strong>Host cache is disposable</strong><span>Local NVMe speeds up active repositories and can be cleared or rebuilt when replacing the server.</span></li>
+          <li><strong>Secrets stay on the server</strong><span>Bucket credentials and the GitHub App key live only on the forge host, never in agent workspaces.</span></li>
+        </ul>
+
+        <a class="more-link" href="/architecture">Read the full architecture &#8594;</a>
       </section>
-      <section id="self-host" aria-labelledby="self-host-heading">
-        <h2 id="self-host-heading">Run your own server</h2>
-        <p>Run the same native Rust host with your own S3-compatible bucket and HTTPS proxy. One supervised process serves the website, installer and repository API. Its local jj caches are disposable; the bucket keeps namespace ownership, the repository catalog and published history.</p>
-        <p>The <a href="https://github.com/laulauland/tandem/blob/main/docs/self-hosting.md">self-hosting guide</a> includes a source build, a systemd service, S3 configuration and a local Docker S3 example. Preserve your signing secret outside the cache and run one active host.</p>
-        <p><a href="/architecture">See the architecture →</a></p>
+
+      <section id="self-host" class="section" aria-labelledby="self-host-heading">
+        <div class="section-head">
+          <span class="section-num">04</span>
+          <h2 id="self-host-heading">Self-host</h2>
+        </div>
+        <p>Run Tandem as one Rust binary under systemd, backed by an S3 or R2 bucket, Tailscale grants, and optional 1-click GitHub App setup. No database server or web UI stack to maintain.</p>
+        <div class="btn-row" style="margin-top: 18px; margin-bottom: 0;">
+          <a class="btn btn-secondary" href="https://github.com/laulauland/tandem/blob/main/docs/self-hosting.md">Self-hosting guide &#8599;</a>
+          <a class="btn btn-ghost" href="/architecture">Architecture &#8594;</a>
+        </div>
       </section>
-    </article>
-    <footer><p><a href="/architecture">Architecture</a> &nbsp;·&nbsp; <a href="https://github.com/laulauland/tandem#readme">Documentation</a> &nbsp;·&nbsp; <a href="https://github.com/laulauland/tandem">Source</a></p><p><i>Native Tandem host</i></p></footer>
-  </main>
+
+      <footer class="page-footer">
+        <span>Tandem</span>
+        <nav aria-label="Footer">
+          <a href="/architecture">Architecture</a>
+          <a href="https://github.com/laulauland/tandem#readme">Docs</a>
+          <a href="https://github.com/laulauland/tandem">GitHub</a>
+        </nav>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var timers = new WeakMap();
+      function copyText(text) {
+        if (navigator.clipboard && window.isSecureContext) {
+          return navigator.clipboard.writeText(text);
+        }
+        return new Promise(function (resolve, reject) {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            document.execCommand("copy") ? resolve() : reject();
+          } catch (err) {
+            reject(err);
+          } finally {
+            document.body.removeChild(ta);
+          }
+        });
+      }
+      document.querySelectorAll("[data-copy]").forEach(function (btn) {
+        btn.dataset.label = btn.textContent;
+        btn.addEventListener("click", function () {
+          copyText(btn.getAttribute("data-copy") || "").then(function () {
+            btn.classList.add("is-copied");
+            btn.textContent = "Copied \u2713";
+            clearTimeout(timers.get(btn));
+            timers.set(btn, setTimeout(function () {
+              btn.classList.remove("is-copied");
+              btn.textContent = btn.dataset.label;
+            }, 1800));
+          });
+        });
+      });
+      var links = Array.prototype.slice.call(document.querySelectorAll('.rail-toc a[href^="#"]'));
+      if (!links.length || !("IntersectionObserver" in window)) return;
+      var byId = {};
+      links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
+      var observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (!entry.isIntersecting) return;
+          links.forEach(function (a) { a.removeAttribute("aria-current"); });
+          var active = byId[entry.target.id];
+          if (active) active.setAttribute("aria-current", "true");
+        });
+      }, { rootMargin: "-15% 0px -70% 0px", threshold: 0 });
+      Object.keys(byId).forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) observer.observe(el);
+      });
+    })();
+  </script>
 </body>
 </html>

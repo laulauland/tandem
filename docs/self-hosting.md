@@ -4,7 +4,7 @@ Run the native Rust forge on your Tailscale node with an independently operated
 S3-compatible bucket. Both `tandem` and `td` share one CLI implementation that
 serves the forge API and acts as the client.
 
-Agents keep working files, builds, and tests locally. The host's jj caches are
+Agents keep working files, builds, and tests locally. The host's local cache is
 disposable; the catalog and published history live in the bucket. See
 [ARCHITECTURE.md](../ARCHITECTURE.md#deployment-shape) and
 [operations.md](operations.md).
@@ -54,9 +54,7 @@ admitting real work.
 
 Under `--auth tailscale` (default), Tandem identifies peers via the local
 `tailscaled` `WhoIs` socket (`/var/run/tailscale/tailscaled.sock`, or
-`tailscale serve` loopback headers) and evaluates `tandem.dev/cap/forge` grants.
-Forwarded non-loopback `X-Forwarded-For` clients are always resolved via `WhoIs`
-so per-repo capability grants apply:
+`tailscale serve` loopback headers) and evaluates `tandem.dev/cap/forge` grants:
 
 ```jsonc
 {
@@ -147,8 +145,8 @@ td clone https://forge.tailnet.ts.net/project ./project --workspace agent-a
 cd project && td daemon
 ```
 
-Keep the daemon running and use ordinary jj operations via `td` from another
-terminal. Additional tailnet peers clone directly using Tailscale identity and
+Keep the daemon running and use normal `td` commands (`td diff`, `td describe`,
+`td log`, `td land`) from another terminal. Additional tailnet peers clone directly using Tailscale identity and
 capability grants; pass `--sparse <path>` for sparse checkouts. On a `tag:ci`
 runner with `statusWrite`, check out without a workspace and report checks:
 
