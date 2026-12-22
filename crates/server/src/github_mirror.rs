@@ -1443,7 +1443,15 @@ mod tests {
             ],
             None,
         );
-        let pkcs1_bytes = run_openssl(&["rsa", "-traditional"], Some(&pkcs8_bytes));
+        // OpenSSL 3 emits PKCS#8 unless given `-traditional`; LibreSSL and
+        // OpenSSL 1.1 emit PKCS#1 by default and LibreSSL rejects `-traditional`.
+        let mut pkcs1_bytes = run_openssl(&["rsa"], Some(&pkcs8_bytes));
+        if !pkcs1_bytes
+            .windows(b"-----BEGIN RSA PRIVATE KEY-----".len())
+            .any(|window| window == b"-----BEGIN RSA PRIVATE KEY-----")
+        {
+            pkcs1_bytes = run_openssl(&["rsa", "-traditional"], Some(&pkcs8_bytes));
+        }
         let pkcs8 = String::from_utf8(pkcs8_bytes).expect("PKCS#8 UTF-8");
         let pkcs1 = String::from_utf8(pkcs1_bytes).expect("PKCS#1 UTF-8");
         assert!(pkcs8.contains("-----BEGIN PRIVATE KEY-----"));
