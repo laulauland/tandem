@@ -7,12 +7,14 @@
 //!   tandem <jj args>                             → stock jj via CliRunner
 
 use jj_tandem_client::{
-    forge_create_repo, forge_delete_repo_with_purge, forge_import_git_bundle,
-    forge_import_local_git, forge_list_repos, forge_whoami, LandRequest, TandemClient,
+    forge_create_repo, forge_delete_repo_with_purge, forge_github_app_disconnect,
+    forge_github_app_status, forge_import_git_bundle, forge_import_github, forge_import_local_git,
+    forge_list_repos, forge_whoami, LandRequest, TandemClient,
 };
 use jj_tandem_protocol::forge::{
     validate_github_owner, validate_github_repo, CheckRun, CheckStatus, ForgeRole,
-    MirrorSyncState, ReportCheckRequest, SetGitHubMirrorRequest,
+    GitHubAppSource, GitHubAppStatusResponse, ImportGitHubRequest, MirrorSyncState,
+    ReportCheckRequest, SetGitHubMirrorRequest,
 };
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_server::{self as server, control, resolve_control_socket};
@@ -94,6 +96,10 @@ ENVIRONMENT:
                             Interval in seconds for background GitHub mirror
                             reconciliation in `td serve` (defaults to 30;
                             0 disables background mirroring)
+    TANDEM_STATE_DIR        Directory where `td serve` persists runtime state
+                            such as manifest-configured GitHub App credentials
+                            (defaults to $STATE_DIRECTORY, else
+                            <repo>/.tandem-host)
 
 SETUP:
     # Start a multi-repository forge authenticated by Tailscale
@@ -103,8 +109,14 @@ SETUP:
     td whoami --server forge.ts.net
     td repo create --server forge.ts.net monorepo
 
+    # Connect, inspect, or disconnect the server's GitHub App
+    td github setup --server forge.ts.net --open --wait
+    td github status --server forge.ts.net
+    td github disconnect --server forge.ts.net
+
     # Import a local Git repo over HTTP (or --server-local on the host), export back to Git
     td repo import --server forge.ts.net ./existing-git project
+    td repo import --server forge.ts.net github:<owner>/<repo> --mirror
     td repo export --server forge.ts.net/project ./exported-git
 
     # Configure, inspect, sync, and remove a one-way GitHub push mirror
@@ -293,6 +305,9 @@ enum Commands {
         /// Interval in seconds for background GitHub push mirror sync (0 disables)
         #[arg(long, env = "TANDEM_MIRROR_INTERVAL_SECS", default_value_t = 30)]
         mirror_interval_secs: u64,
+        /// Directory for persistent server state (GitHub App manifest credentials, etc.)
+        #[arg(long, env = "TANDEM_STATE_DIR")]
+        state_dir: Option<std::path::PathBuf>,
     },
 
     /// Initialize a tandem-backed workspace
@@ -419,6 +434,12 @@ enum Commands {
         json: bool,
     },
 
+    /// Manage the server's GitHub App connection
+    Github {
+        #[command(subcommand)]
+        command: GithubCommands,
+    },
+
     /// Manage forge repositories
     Repo {
         #[command(subcommand)]
@@ -491,6 +512,46 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum GithubCommands {
+    /// Show the server's GitHub App configuration status
+    Status {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start GitHub App manifest setup on the server
+    Setup {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+        /// Create the GitHub App under this organization instead of your personal account
+        #[arg(long)]
+        org: Option<String>,
+        /// Custom GitHub App display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Best-effort open the setup URL in a browser
+        #[arg(long)]
+        open: bool,
+        /// Poll until the GitHub App is created and installed
+        #[arg(long)]
+        wait: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disconnect the server's manifest-configured GitHub App
+    Disconnect {
+        /// Server address (host:port or URL)
+        #[arg(long, env = "TANDEM_SERVER")]
+        server: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum RepoCommands {
     /// List repositories visible to this identity
     List {
@@ -526,21 +587,33 @@ enum RepoCommands {
         #[arg(long)]
         purge: bool,
     },
-    /// Import a local Git repository as a named forge repository
+    /// Import a local or GitHub Git repository as a named forge repository
     Import {
         /// Server address (host:port or URL)
         #[arg(long, env = "TANDEM_SERVER")]
         server: String,
-        /// Path to the local Git repository
+        /// Local Git repository path, or github:<owner>/<repo>[.git] / https://github.com/<owner>/<repo>[.git]
         path: String,
-        /// Repository name on the forge
-        name: String,
+        /// Repository name on the forge (required for local paths; defaults to GitHub repo name)
+        name: Option<String>,
         /// Git branch to import (defaults to the default branch)
         #[arg(long)]
         branch: Option<String>,
         /// Read the Git repository directly from the server's filesystem instead of uploading a bundle
         #[arg(long)]
         server_local: bool,
+        /// Configure a one-way GitHub push mirror after importing from GitHub
+        #[arg(long)]
+        mirror: bool,
+        /// Bookmark to mirror when --mirror is set (repeatable)
+        #[arg(long = "bookmark")]
+        bookmarks: Vec<String>,
+        /// Override the GitHub App installation ID for the import and mirror
+        #[arg(long)]
+        installation_id: Option<u64>,
+        /// Force-push mirrored branches when --mirror is set
+        #[arg(long)]
+        force: bool,
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -760,8 +833,8 @@ pub fn main() -> ExitCode {
         None
         | Some(
             "serve" | "init" | "clone" | "checkout" | "search" | "workspaces" | "checks" | "land"
-            | "whoami" | "repo" | "daemon" | "watch" | "up" | "down" | "server" | "--help" | "-h"
-            | "--version" | "-V",
+            | "whoami" | "github" | "repo" | "daemon" | "watch" | "up" | "down" | "server"
+            | "--help" | "-h" | "--version" | "-V",
         ) => {}
         _ => return run_jj(),
     }
@@ -788,6 +861,7 @@ pub fn main() -> ExitCode {
             single_repo,
             compact_interval_secs,
             mirror_interval_secs,
+            state_dir,
         }) => run_serve(
             &listen,
             &repo,
@@ -803,6 +877,7 @@ pub fn main() -> ExitCode {
             single_repo,
             compact_interval_secs,
             mirror_interval_secs,
+            state_dir,
         ),
         Some(Commands::Init {
             server,
@@ -901,6 +976,18 @@ pub fn main() -> ExitCode {
             json,
         ),
         Some(Commands::Whoami { server, json }) => run_whoami(&server, json),
+        Some(Commands::Github { command }) => match command {
+            GithubCommands::Status { server, json } => run_github_status(&server, json),
+            GithubCommands::Setup {
+                server,
+                org,
+                name,
+                open,
+                wait,
+                json,
+            } => run_github_setup(&server, org.as_deref(), name.as_deref(), open, wait, json),
+            GithubCommands::Disconnect { server } => run_github_disconnect(&server),
+        },
         Some(Commands::Repo { command }) => match command {
             RepoCommands::List { server, json } => run_repo_list(&server, json),
             RepoCommands::Create {
@@ -920,8 +1007,23 @@ pub fn main() -> ExitCode {
                 name,
                 branch,
                 server_local,
+                mirror,
+                bookmarks,
+                installation_id,
+                force,
                 json,
-            } => run_repo_import(&server, &path, &name, branch.as_deref(), server_local, json),
+            } => run_repo_import(
+                &server,
+                &path,
+                name.as_deref(),
+                branch.as_deref(),
+                server_local,
+                mirror,
+                bookmarks,
+                installation_id,
+                force,
+                json,
+            ),
             RepoCommands::Export {
                 server,
                 name,
@@ -1131,20 +1233,352 @@ fn run_repo_delete(server_addr: &str, name: &str, purge: bool) -> ExitCode {
     }
 }
 
+fn github_app_source_name(source: GitHubAppSource) -> &'static str {
+    match source {
+        GitHubAppSource::None => "none",
+        GitHubAppSource::Env => "env",
+        GitHubAppSource::Manifest => "manifest",
+    }
+}
+
+fn print_github_app_status(status: &GitHubAppStatusResponse) {
+    println!("configured: {}", status.configured);
+    println!("source: {}", github_app_source_name(status.source));
+    if let Some(app_id) = status.app_id {
+        println!("app_id: {app_id}");
+    }
+    if let Some(slug) = status.slug.as_deref() {
+        println!("slug: {slug}");
+    }
+    if let Some(name) = status.name.as_deref() {
+        println!("name: {name}");
+    }
+    if let Some(html_url) = status.html_url.as_deref() {
+        println!("html_url: {html_url}");
+    }
+    if let Some(install_url) = status.install_url.as_deref() {
+        println!("install_url: {install_url}");
+    }
+    if let Some(installation_id) = status.default_installation_id {
+        println!("default_installation_id: {installation_id}");
+    }
+    if let Some(setup_url) = status.setup_url.as_deref() {
+        println!("setup_url: {setup_url}");
+    }
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(char::from(HEX_UPPER[(byte >> 4) as usize]));
+            out.push(char::from(HEX_UPPER[(byte & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+fn build_github_setup_url(
+    base_setup_url: &str,
+    org: Option<&str>,
+    name: Option<&str>,
+) -> String {
+    let mut url = base_setup_url.to_string();
+    let mut params = Vec::new();
+    if let Some(org) = org {
+        params.push(format!("org={}", encode_query_component(org)));
+    }
+    if let Some(name) = name {
+        params.push(format!("name={}", encode_query_component(name)));
+    }
+    if !params.is_empty() {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push(sep);
+        url.push_str(&params.join("&"));
+    }
+    url
+}
+
+fn open_url_best_effort(url: &str) {
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(target_os = "macos"))]
+    let opener = "xdg-open";
+
+    if let Err(error) = std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        eprintln!("note: could not open browser with {opener}: {error}");
+    }
+}
+
+fn run_github_status(server_addr: &str, json: bool) -> ExitCode {
+    match forge_github_app_status(server_addr, None) {
+        Ok(status) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status).unwrap());
+            } else {
+                print_github_app_status(&status);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_github_setup(
+    server_addr: &str,
+    org: Option<&str>,
+    name: Option<&str>,
+    open: bool,
+    wait: bool,
+    json: bool,
+) -> ExitCode {
+    if let Some(org_name) = org {
+        if let Err(error) = validate_github_owner(org_name) {
+            eprintln!("error: invalid --org: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let status = match forge_github_app_status(server_addr, None) {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if status.source == GitHubAppSource::Env {
+        eprintln!(
+            "error: GitHub App at {server_addr} is configured via TANDEM_GITHUB_APP_* environment variables; unset them to use manifest setup"
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let base_setup_url = match status.setup_url.as_deref() {
+        Some(url) => url.to_string(),
+        None => match CloneTarget::parse(server_addr) {
+            Ok(target) => format!("{}/api/github/setup", target.forge_url),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let setup_url = build_github_setup_url(&base_setup_url, org, name);
+
+    if json && !wait {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "setupUrl": setup_url,
+                "status": status,
+            }))
+            .unwrap()
+        );
+    } else if json {
+        eprintln!("setup url: {setup_url}");
+    } else {
+        println!("setup url: {setup_url}");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
+
+    if open {
+        open_url_best_effort(&setup_url);
+    }
+
+    if wait {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let connected = loop {
+            match forge_github_app_status(server_addr, None) {
+                Ok(current) if current.configured && current.default_installation_id.is_some() => {
+                    break current;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("error: {error:#}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                eprintln!(
+                    "error: timed out waiting for GitHub App setup and installation on {server_addr}"
+                );
+                return ExitCode::FAILURE;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "setupUrl": setup_url,
+                    "status": connected,
+                }))
+                .unwrap()
+            );
+        } else {
+            println!("connected GitHub App");
+            print_github_app_status(&connected);
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_github_disconnect(server_addr: &str) -> ExitCode {
+    match forge_github_app_disconnect(server_addr, None) {
+        Ok(()) => {
+            println!("disconnected GitHub App");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn is_local_git_repository(path: &Path) -> bool {
     path.exists()
         && (path.join(".git").exists()
             || (path.join("HEAD").is_file() && path.join("objects").is_dir()))
 }
 
+fn parse_github_import_source(raw: &str) -> Result<Option<(String, String)>, String> {
+    let raw = raw.trim();
+    if raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("github:"))
+    {
+        let rest = &raw[7..];
+        if rest.contains("://") || rest.contains('?') || rest.contains('#') {
+            return Err(format!(
+                "invalid GitHub import source {raw:?}: expected github:<owner>/<repo>[.git]"
+            ));
+        }
+        return parse_github_mirror_target(rest)
+            .map(Some)
+            .map_err(|error| format!("invalid GitHub import source {raw:?}: {error}"));
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if host.eq_ignore_ascii_case("github.com") {
+                return parse_github_mirror_target(raw)
+                    .map(Some)
+                    .map_err(|error| format!("invalid GitHub import source {raw:?}: {error}"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_repo_import(
     server_addr: &str,
     path: &str,
-    name: &str,
+    name: Option<&str>,
     branch: Option<&str>,
     server_local: bool,
+    mirror: bool,
+    bookmarks: Vec<String>,
+    installation_id: Option<u64>,
+    force: bool,
     json: bool,
 ) -> ExitCode {
+    let github_source = match parse_github_import_source(path) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some((owner, repo)) = github_source {
+        if server_local {
+            eprintln!("error: --server-local cannot be used with a GitHub import source");
+            return ExitCode::FAILURE;
+        }
+        let repo_name_raw = name
+            .map(str::to_string)
+            .unwrap_or_else(|| repo.to_ascii_lowercase());
+        let repo_name = match RepositoryName::parse(&repo_name_raw) {
+            Ok(repo_name) => repo_name,
+            Err(error) => {
+                eprintln!("error: invalid repository name {repo_name_raw:?}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let req = ImportGitHubRequest {
+            owner,
+            repo,
+            branch: branch.map(str::to_string),
+            installation_id,
+            mirror,
+            bookmarks: if bookmarks.is_empty() {
+                None
+            } else {
+                Some(bookmarks)
+            },
+            force,
+        };
+        return match forge_import_github(server_addr, repo_name.as_str(), &req, None) {
+            Ok(imported) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&imported).unwrap());
+                } else {
+                    println!("imported repository {}", imported.repo.name);
+                    if !imported.imported_bookmarks.is_empty() {
+                        println!("bookmarks: {}", imported.imported_bookmarks.join(", "));
+                    }
+                    if let Some(head) = imported.head_commit_id.as_deref() {
+                        println!("head: {head}");
+                    }
+                    if let Some(mirror_cfg) = imported.mirror.as_ref() {
+                        println!(
+                            "mirror: {}/{} (bookmarks: {})",
+                            mirror_cfg.owner,
+                            mirror_cfg.repo,
+                            mirror_cfg.bookmarks.join(", ")
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let Some(name) = name else {
+        eprintln!(
+            "error: repository name is required when importing a local Git repository (usage: td repo import --server <addr> <path> <name>)"
+        );
+        return ExitCode::FAILURE;
+    };
+    if mirror {
+        eprintln!(
+            "error: --mirror is only supported when importing from GitHub; for local imports run `td repo mirror set` after importing"
+        );
+        return ExitCode::FAILURE;
+    }
+
     let result = if server_local {
         forge_import_local_git(server_addr, name, path, branch, None)
     } else {
@@ -1806,6 +2240,7 @@ fn run_watch(server_addr: &str) -> ExitCode {
 
 // ─── Server mode ──────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn run_serve(
     listen_addr: &str,
     repo_path: &str,
@@ -1821,6 +2256,7 @@ fn run_serve(
     single_repo: bool,
     compact_interval_secs: u64,
     mirror_interval_secs: u64,
+    state_dir: Option<std::path::PathBuf>,
 ) -> ExitCode {
     // In daemon mode, stdout/stderr are already redirected to the log file
     // by `run_up` before spawning this process. Nothing extra needed here.
@@ -1853,6 +2289,7 @@ fn run_serve(
         single_repo,
         compact_interval_secs,
         mirror_interval_secs,
+        state_dir,
     };
 
     if let Err(err) = rt.block_on(server::run_serve(opts)) {
@@ -3388,6 +3825,276 @@ mod tests {
             assert!(
                 parse_github_mirror_target(invalid).is_err(),
                 "expected invalid target {invalid:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_github_commands_and_serve_state_dir() {
+        let status = Cli::try_parse_from([
+            "td",
+            "github",
+            "status",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--json",
+        ])
+        .expect("parse github status");
+        match status.command {
+            Some(Commands::Github {
+                command: GithubCommands::Status { server, json },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert!(json);
+            }
+            _ => panic!("expected github status"),
+        }
+
+        let setup = Cli::try_parse_from([
+            "td",
+            "github",
+            "setup",
+            "--server",
+            "http://127.0.0.1:13013",
+            "--org",
+            "acme",
+            "--name",
+            "Acme Forge",
+            "--open",
+            "--wait",
+            "--json",
+        ])
+        .expect("parse github setup");
+        match setup.command {
+            Some(Commands::Github {
+                command:
+                    GithubCommands::Setup {
+                        server,
+                        org,
+                        name,
+                        open,
+                        wait,
+                        json,
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(org.as_deref(), Some("acme"));
+                assert_eq!(name.as_deref(), Some("Acme Forge"));
+                assert!(open);
+                assert!(wait);
+                assert!(json);
+            }
+            _ => panic!("expected github setup"),
+        }
+
+        let disconnect = Cli::try_parse_from([
+            "td",
+            "github",
+            "disconnect",
+            "--server",
+            "http://127.0.0.1:13013",
+        ])
+        .expect("parse github disconnect");
+        match disconnect.command {
+            Some(Commands::Github {
+                command: GithubCommands::Disconnect { server },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+            }
+            _ => panic!("expected github disconnect"),
+        }
+
+        let serve = Cli::try_parse_from([
+            "td",
+            "serve",
+            "--listen",
+            "127.0.0.1:13013",
+            "--repo",
+            "/tmp/repo",
+            "--state-dir",
+            "/var/lib/tandem",
+        ])
+        .expect("parse serve --state-dir");
+        match serve.command {
+            Some(Commands::Serve { state_dir, .. }) => {
+                assert_eq!(
+                    state_dir.as_deref(),
+                    Some(Path::new("/var/lib/tandem"))
+                );
+            }
+            _ => panic!("expected serve"),
+        }
+    }
+
+    #[test]
+    fn build_github_setup_url_encodes_query_parameters() {
+        assert_eq!(
+            build_github_setup_url("https://forge.ts.net/api/github/setup", None, None),
+            "https://forge.ts.net/api/github/setup"
+        );
+        assert_eq!(
+            build_github_setup_url(
+                "https://forge.ts.net/api/github/setup",
+                Some("acme-org"),
+                Some("My Forge & CI")
+            ),
+            "https://forge.ts.net/api/github/setup?org=acme-org&name=My%20Forge%20%26%20CI"
+        );
+        assert_eq!(
+            build_github_setup_url(
+                "https://forge.ts.net/api/github/setup?existing=1",
+                Some("acme"),
+                None
+            ),
+            "https://forge.ts.net/api/github/setup?existing=1&org=acme"
+        );
+    }
+
+    #[test]
+    fn cli_parses_github_import_and_mirror_flags() {
+        let import_default = Cli::try_parse_from([
+            "td",
+            "repo",
+            "import",
+            "--server",
+            "http://127.0.0.1:13013",
+            "github:acme/Widget",
+        ])
+        .expect("parse github import without explicit name");
+        match import_default.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Import {
+                        server,
+                        path,
+                        name,
+                        branch,
+                        server_local,
+                        mirror,
+                        bookmarks,
+                        installation_id,
+                        force,
+                        json,
+                    },
+            }) => {
+                assert_eq!(server, "http://127.0.0.1:13013");
+                assert_eq!(path, "github:acme/Widget");
+                assert!(name.is_none());
+                assert!(branch.is_none());
+                assert!(!server_local);
+                assert!(!mirror);
+                assert!(bookmarks.is_empty());
+                assert!(installation_id.is_none());
+                assert!(!force);
+                assert!(!json);
+            }
+            _ => panic!("expected repo import"),
+        }
+
+        let import_mirror = Cli::try_parse_from([
+            "td",
+            "repo",
+            "import",
+            "--server",
+            "http://127.0.0.1:13013",
+            "https://github.com/acme/widget.git",
+            "custom-name",
+            "--branch",
+            "main",
+            "--mirror",
+            "--bookmark",
+            "main",
+            "--bookmark",
+            "release",
+            "--installation-id",
+            "4242",
+            "--force",
+            "--json",
+        ])
+        .expect("parse github import with mirror flags");
+        match import_mirror.command {
+            Some(Commands::Repo {
+                command:
+                    RepoCommands::Import {
+                        path,
+                        name,
+                        branch,
+                        mirror,
+                        bookmarks,
+                        installation_id,
+                        force,
+                        json,
+                        ..
+                    },
+            }) => {
+                assert_eq!(path, "https://github.com/acme/widget.git");
+                assert_eq!(name.as_deref(), Some("custom-name"));
+                assert_eq!(branch.as_deref(), Some("main"));
+                assert!(mirror);
+                assert_eq!(bookmarks, vec!["main".to_string(), "release".to_string()]);
+                assert_eq!(installation_id, Some(4242));
+                assert!(force);
+                assert!(json);
+            }
+            _ => panic!("expected repo import"),
+        }
+    }
+
+    #[test]
+    fn parse_github_import_source_accepts_github_and_local_and_rejects_malformed() {
+        for (raw, expected_owner, expected_repo) in [
+            ("github:acme/widget", "acme", "widget"),
+            ("github:acme/widget.git", "acme", "widget"),
+            ("GITHUB:my-org/my.repo_1.git", "my-org", "my.repo_1"),
+            ("https://github.com/acme/widget", "acme", "widget"),
+            ("https://github.com/acme/widget.git", "acme", "widget"),
+            ("http://github.com/acme/widget", "acme", "widget"),
+            ("http://github.com/acme/widget.git", "acme", "widget"),
+        ] {
+            let parsed = parse_github_import_source(raw)
+                .unwrap_or_else(|e| panic!("{raw:?}: {e}"))
+                .unwrap_or_else(|| panic!("expected Some for {raw:?}"));
+            assert_eq!(
+                parsed,
+                (expected_owner.to_string(), expected_repo.to_string()),
+                "input {raw:?}"
+            );
+        }
+
+        for local in [
+            "./existing-git",
+            "/srv/git/demo",
+            "../my-repo",
+            "my-repo",
+            "café/repo",
+            "https://gitlab.com/acme/widget.git",
+        ] {
+            assert_eq!(
+                parse_github_import_source(local).unwrap_or_else(|e| panic!("{local:?}: {e}")),
+                None,
+                "expected local path {local:?} to return None"
+            );
+        }
+
+        for invalid in [
+            "github:",
+            "github:acme",
+            "github:acme/",
+            "github:/widget",
+            "github:acme/widget/extra",
+            "github:https://github.com/acme/widget",
+            "github:acme/widget?tab=readme",
+            "github:acme/widget#top",
+            "github:-bad/widget",
+            "https://github.com",
+            "https://github.com/acme",
+            "https://github.com/acme/widget/tree/main",
+            "https://github.com/acme/widget?tab=readme",
+            "http://github.com/acme/widget#top",
+        ] {
+            assert!(
+                parse_github_import_source(invalid).is_err(),
+                "expected malformed GitHub import source {invalid:?} to fail"
             );
         }
     }

@@ -337,6 +337,37 @@ export interface MirrorSyncResponse {
   status: MirrorSyncStatus;
 }
 
+export type GitHubAppSource = "none" | "env" | "manifest";
+
+export interface GitHubAppStatusResponse {
+  configured: boolean;
+  source: GitHubAppSource;
+  appId?: number;
+  slug?: string;
+  name?: string;
+  htmlUrl?: string;
+  installUrl?: string;
+  defaultInstallationId?: number;
+  setupUrl?: string;
+}
+
+export interface ImportGitHubRequest {
+  owner: string;
+  repo: string;
+  branch?: string;
+  installationId?: number;
+  mirror?: boolean;
+  bookmarks?: string[];
+  force?: boolean;
+}
+
+export interface ImportGitHubResponse {
+  repo: RepoSummary;
+  importedBookmarks: string[];
+  headCommitId: string | null;
+  mirror?: GitHubMirrorConfig;
+}
+
 // ─── Events ─────────────────────────────────────────────────────────────────
 
 export type ForgeEvent =

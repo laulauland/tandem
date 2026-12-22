@@ -635,6 +635,62 @@ pub struct MirrorSyncResponse {
     pub status: MirrorSyncStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitHubAppSource {
+    None,
+    Env,
+    Manifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubAppStatusResponse {
+    pub configured: bool,
+    pub source: GitHubAppSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_installation_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportGitHubRequest {
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub installation_id: Option<u64>,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default)]
+    pub bookmarks: Option<Vec<String>>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportGitHubResponse {
+    pub repo: RepoSummary,
+    pub imported_bookmarks: Vec<String>,
+    pub head_commit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<GitHubMirrorConfig>,
+}
+
 // ─── Events ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1489,6 +1545,100 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<MirrorSyncResponse>(sync_json).unwrap(),
             sync_resp
+        );
+    }
+
+    #[test]
+    fn github_app_status_and_import_dtos_defaults_and_roundtrips() {
+        for (source, text) in [
+            (GitHubAppSource::None, "\"none\""),
+            (GitHubAppSource::Env, "\"env\""),
+            (GitHubAppSource::Manifest, "\"manifest\""),
+        ] {
+            assert_eq!(serde_json::to_string(&source).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<GitHubAppSource>(text).unwrap(),
+                source
+            );
+        }
+
+        let unconfigured = GitHubAppStatusResponse {
+            configured: false,
+            source: GitHubAppSource::None,
+            app_id: None,
+            slug: None,
+            name: None,
+            html_url: None,
+            install_url: None,
+            default_installation_id: None,
+            setup_url: None,
+        };
+        let json = serde_json::to_value(&unconfigured).unwrap();
+        assert_eq!(json["configured"], false);
+        assert_eq!(json["source"], "none");
+        assert!(json.get("appId").is_none());
+        assert!(json.get("installUrl").is_none());
+        assert!(json.get("defaultInstallationId").is_none());
+        assert!(json.get("setupUrl").is_none());
+        assert_eq!(
+            serde_json::from_value::<GitHubAppStatusResponse>(json).unwrap(),
+            unconfigured
+        );
+
+        let configured = GitHubAppStatusResponse {
+            configured: true,
+            source: GitHubAppSource::Manifest,
+            app_id: Some(12345),
+            slug: Some("tandem-forge".to_string()),
+            name: Some("Tandem Forge".to_string()),
+            html_url: Some("https://github.com/apps/tandem-forge".to_string()),
+            install_url: Some(
+                "https://github.com/apps/tandem-forge/installations/new".to_string(),
+            ),
+            default_installation_id: Some(67890),
+            setup_url: Some("https://forge.ts.net/api/github/setup".to_string()),
+        };
+        let json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(json["appId"], 12345);
+        assert_eq!(json["defaultInstallationId"], 67890);
+        assert_eq!(json["installUrl"], "https://github.com/apps/tandem-forge/installations/new");
+        assert_eq!(
+            serde_json::from_value::<GitHubAppStatusResponse>(json).unwrap(),
+            configured
+        );
+
+        let import_req: ImportGitHubRequest =
+            serde_json::from_str(r#"{"owner":"acme","repo":"widget"}"#).unwrap();
+        assert_eq!(
+            import_req,
+            ImportGitHubRequest {
+                owner: "acme".to_string(),
+                repo: "widget".to_string(),
+                branch: None,
+                installation_id: None,
+                mirror: false,
+                bookmarks: None,
+                force: false,
+            }
+        );
+
+        let import_resp = ImportGitHubResponse {
+            repo: RepoSummary {
+                name: "widget".to_string(),
+                description: None,
+                created_at: 99,
+            },
+            imported_bookmarks: vec!["main".to_string()],
+            head_commit_id: Some("abcd".to_string()),
+            mirror: None,
+        };
+        let json = serde_json::to_value(&import_resp).unwrap();
+        assert_eq!(json["importedBookmarks"], serde_json::json!(["main"]));
+        assert_eq!(json["headCommitId"], "abcd");
+        assert!(json.get("mirror").is_none());
+        assert_eq!(
+            serde_json::from_value::<ImportGitHubResponse>(json).unwrap(),
+            import_resp
         );
     }
 }

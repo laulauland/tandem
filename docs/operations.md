@@ -88,7 +88,8 @@ repositories with new publishes, WAL entries, or unpacked shards (`0` disables).
 Never delete bucket objects or apply lifecycle rules outside this protocol.
 
 - `td repo import`: uploads a local Git bundle by default (`--server-local` for
-  a Git directory on the server host).
+  a Git directory on the server host), or imports a GitHub repository via
+  `github:<owner>/<repo>` (add `--mirror` to enable one-way push mirroring).
 - `td repo export`: downloads a Git bundle (`GET /api/export/git-bundle`) and
   unpacks bookmarks (or `--rev` into `--branch`), or saves `--bundle`.
 - `td repo delete`: removes the repo from `_forge/catalog.json` and deletes the
@@ -96,6 +97,8 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
 - `td repo mirror status` / `td repo mirror sync`: inspects or triggers
   one-way GitHub push mirroring (admin access required to configure, sync, or
   remove a mirror).
+- `td github status`: inspects whether the host-side GitHub App is configured
+  and its source (`/var/lib/tandem` or `TANDEM_GITHUB_APP_*` env override).
 
 ## Backups
 
@@ -107,10 +110,11 @@ publishes and compaction during manual copies. Mark-before-sweep GC removes
 stale objects only after publishing the new manifest, keeping older versioned
 snapshots consistent.
 
-Back up Git remote config, `/etc/tandem/github-app.pem` (alongside other host
-credentials), service unit, Tailscale ACL policy, and S3 credentials outside the
-host—never in the bucket or repository. Periodically restore into an isolated
-empty directory and verify operation-log walks and exact file bytes.
+Back up `/etc/tandem/host.env`, `/var/lib/tandem` (`github-app.pem` and
+`github-app.json`, or `/etc/tandem/github-app.pem` if using the env override),
+Git remote config, service unit, Tailscale ACL policy, and S3 credentials
+outside the host—never in the bucket or repository. Periodically restore into
+an isolated empty directory and verify operation-log walks and exact file bytes.
 
 ## Recover a lost server disk
 

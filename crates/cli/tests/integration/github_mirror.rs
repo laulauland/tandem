@@ -9,7 +9,7 @@ use crate::common;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -20,7 +20,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use jj_tandem_client::{FileChange, FileChangeAction, SnapshotRequest, TandemClient};
 use jj_tandem_protocol::forge::{
-    GitHubMirrorResponse, MirrorSyncResponse, MirrorSyncState,
+    GitHubAppSource, GitHubAppStatusResponse, GitHubMirrorResponse, ImportGitHubResponse,
+    MirrorSyncResponse, MirrorSyncState,
 };
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::wire;
@@ -60,6 +61,47 @@ impl ForgeProcess {
         ];
         let mut child =
             common::spawn_forge_server_with_log(repo, addr, &args, env, home, Some(&log_path));
+        common::wait_for_forge_server(addr, &mut child);
+        Self {
+            child,
+            addr: addr.to_string(),
+            log_path,
+        }
+    }
+
+    fn start_with_args(
+        repo: &Path,
+        addr: &str,
+        args: &[&str],
+        home: &Path,
+        env: &[(&str, &str)],
+        log_path: PathBuf,
+    ) -> Self {
+        std::fs::create_dir_all(repo).unwrap();
+        let mut cmd = Command::new(common::tandem_bin());
+        cmd.args(["serve", "--listen", addr, "--repo"])
+            .arg(repo)
+            .args(args);
+        common::isolate_env(&mut cmd, home);
+        for key in [
+            "TANDEM_GITHUB_APP_ID",
+            "TANDEM_GITHUB_APP_PRIVATE_KEY_PATH",
+            "TANDEM_GITHUB_APP_PRIVATE_KEY",
+            "TANDEM_GITHUB_APP_INSTALLATION_ID",
+            "TANDEM_GITHUB_API_BASE",
+            "TANDEM_GITHUB_WEB_BASE",
+            "STATE_DIRECTORY",
+        ] {
+            cmd.env_remove(key);
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let log_file = std::fs::File::create(&log_path).expect("create server log file");
+        let stderr_file = log_file.try_clone().expect("clone server log file");
+        cmd.stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr_file));
+        let mut child = cmd.spawn().expect("spawn forge server");
         common::wait_for_forge_server(addr, &mut child);
         Self {
             child,
@@ -216,11 +258,21 @@ fn verify_mock_github_headers(headers: &HeaderMap, expected_app_id: u64) {
 struct MockGitHubState {
     bare_repo: PathBuf,
     app_id: u64,
+    expected_repo: String,
+    expected_installation_id: u64,
     installation_hits: Arc<AtomicUsize>,
     token_hits: Arc<AtomicUsize>,
+    clone_hits: Arc<AtomicUsize>,
     push_hits: Arc<AtomicUsize>,
+    conversion_hits: Arc<AtomicUsize>,
+    install_verify_hits: Arc<AtomicUsize>,
     fail_push: Arc<AtomicBool>,
     tokens: Arc<Mutex<Vec<String>>>,
+    manifest_code: Option<String>,
+    manifest_pem: Option<String>,
+    manifest_slug: String,
+    manifest_name: String,
+    web_base: Arc<OnceLock<String>>,
 }
 
 fn check_git_basic_auth(headers: &HeaderMap, state: &MockGitHubState) -> Result<(), Response> {
@@ -262,9 +314,47 @@ async fn mock_get_installation(
 ) -> Response {
     verify_mock_github_headers(&headers, state.app_id);
     assert_eq!(owner, GITHUB_OWNER);
-    assert_eq!(repo, GITHUB_REPO);
+    assert_eq!(repo, state.expected_repo);
     state.installation_hits.fetch_add(1, Ordering::AcqRel);
-    Json(serde_json::json!({ "id": INSTALLATION_ID })).into_response()
+    Json(serde_json::json!({ "id": state.expected_installation_id })).into_response()
+}
+
+async fn mock_verify_installation(
+    State(state): State<MockGitHubState>,
+    AxumPath(installation_id): AxumPath<u64>,
+    headers: HeaderMap,
+) -> Response {
+    verify_mock_github_headers(&headers, state.app_id);
+    assert_eq!(installation_id, state.expected_installation_id);
+    state.install_verify_hits.fetch_add(1, Ordering::AcqRel);
+    Json(serde_json::json!({ "id": installation_id })).into_response()
+}
+
+async fn mock_app_manifest_conversion(
+    State(state): State<MockGitHubState>,
+    AxumPath(code): AxumPath<String>,
+) -> Response {
+    let expected_code = state
+        .manifest_code
+        .as_deref()
+        .expect("manifest_code configured on mock");
+    assert_eq!(code, expected_code);
+    let pem = state
+        .manifest_pem
+        .clone()
+        .expect("manifest_pem configured on mock");
+    let web_base = state.web_base.get().expect("mock web_base initialized");
+    state.conversion_hits.fetch_add(1, Ordering::AcqRel);
+    Json(serde_json::json!({
+        "id": state.app_id,
+        "slug": state.manifest_slug,
+        "name": state.manifest_name,
+        "html_url": format!("{web_base}/apps/{}", state.manifest_slug),
+        "pem": pem,
+        "client_secret": "DISCARD_CLIENT_SECRET_E2E",
+        "webhook_secret": "DISCARD_WEBHOOK_SECRET_E2E",
+    }))
+    .into_response()
 }
 
 async fn mock_create_token(
@@ -274,11 +364,11 @@ async fn mock_create_token(
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     verify_mock_github_headers(&headers, state.app_id);
-    assert_eq!(installation_id, INSTALLATION_ID);
+    assert_eq!(installation_id, state.expected_installation_id);
     assert_eq!(
         body,
         serde_json::json!({
-            "repositories": [GITHUB_REPO],
+            "repositories": [state.expected_repo],
             "permissions": { "contents": "write" }
         })
     );
@@ -301,34 +391,81 @@ async fn mock_git_info_refs(
     headers: HeaderMap,
 ) -> Response {
     assert_eq!(owner, GITHUB_OWNER);
-    assert_eq!(repo_git, format!("{GITHUB_REPO}.git"));
-    assert_eq!(raw_query.as_deref(), Some("service=git-receive-pack"));
+    assert_eq!(repo_git, format!("{}.git", state.expected_repo));
+    let (service, subcommand) = match raw_query.as_deref() {
+        Some("service=git-receive-pack") => ("git-receive-pack", "receive-pack"),
+        Some("service=git-upload-pack") => ("git-upload-pack", "upload-pack"),
+        other => panic!("unexpected git info/refs query: {other:?}"),
+    };
     if let Err(response) = check_git_basic_auth(&headers, &state) {
         return response;
     }
     let output = Command::new("git")
-        .arg("receive-pack")
+        .arg(subcommand)
         .arg("--stateless-rpc")
         .arg("--advertise-refs")
         .arg(&state.bare_repo)
         .output()
-        .expect("git receive-pack --advertise-refs");
+        .unwrap_or_else(|error| panic!("git {subcommand} --advertise-refs: {error}"));
     assert!(
         output.status.success(),
-        "advertise-refs failed: {}",
+        "{subcommand} advertise-refs failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let announce = b"# service=git-receive-pack\n";
+    let announce = format!("# service={service}\n");
     let mut payload = format!("{:04x}", announce.len() + 4).into_bytes();
-    payload.extend_from_slice(announce);
+    payload.extend_from_slice(announce.as_bytes());
     payload.extend_from_slice(b"0000");
     payload.extend_from_slice(&output.stdout);
     (
         [(
             header::CONTENT_TYPE,
-            "application/x-git-receive-pack-advertisement",
+            format!("application/x-{service}-advertisement"),
         )],
         payload,
+    )
+        .into_response()
+}
+
+async fn mock_git_upload_pack(
+    State(state): State<MockGitHubState>,
+    AxumPath((owner, repo_git)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    assert_eq!(owner, GITHUB_OWNER);
+    assert_eq!(repo_git, format!("{}.git", state.expected_repo));
+    if let Err(response) = check_git_basic_auth(&headers, &state) {
+        return response;
+    }
+    state.clone_hits.fetch_add(1, Ordering::AcqRel);
+    let mut child = Command::new("git")
+        .arg("upload-pack")
+        .arg("--stateless-rpc")
+        .arg(&state.bare_repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git upload-pack");
+    {
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("upload-pack stdin")
+            .write_all(&body)
+            .expect("write upload-pack body");
+    }
+    let output = child.wait_with_output().expect("wait git upload-pack");
+    assert!(
+        output.status.success(),
+        "upload-pack failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
+        output.stdout,
     )
         .into_response()
 }
@@ -340,7 +477,7 @@ async fn mock_git_receive_pack(
     body: Bytes,
 ) -> Response {
     assert_eq!(owner, GITHUB_OWNER);
-    assert_eq!(repo_git, format!("{GITHUB_REPO}.git"));
+    assert_eq!(repo_git, format!("{}.git", state.expected_repo));
     if let Err(response) = check_git_basic_auth(&headers, &state) {
         return response;
     }
@@ -385,15 +522,59 @@ struct MockGitHubServer {
 
 impl MockGitHubServer {
     fn start(bare_repo: PathBuf) -> Self {
-        let state = MockGitHubState {
+        Self::start_with_state(MockGitHubState {
             bare_repo,
             app_id: APP_ID,
+            expected_repo: GITHUB_REPO.to_string(),
+            expected_installation_id: INSTALLATION_ID,
             installation_hits: Arc::new(AtomicUsize::new(0)),
             token_hits: Arc::new(AtomicUsize::new(0)),
+            clone_hits: Arc::new(AtomicUsize::new(0)),
             push_hits: Arc::new(AtomicUsize::new(0)),
+            conversion_hits: Arc::new(AtomicUsize::new(0)),
+            install_verify_hits: Arc::new(AtomicUsize::new(0)),
             fail_push: Arc::new(AtomicBool::new(false)),
             tokens: Arc::new(Mutex::new(Vec::new())),
-        };
+            manifest_code: None,
+            manifest_pem: None,
+            manifest_slug: "tandem-e2e".to_string(),
+            manifest_name: "Tandem E2E".to_string(),
+            web_base: Arc::new(OnceLock::new()),
+        })
+    }
+
+    fn start_for_manifest(
+        bare_repo: PathBuf,
+        app_id: u64,
+        expected_repo: &str,
+        expected_installation_id: u64,
+        manifest_code: &str,
+        manifest_pem: String,
+        manifest_slug: &str,
+        manifest_name: &str,
+    ) -> Self {
+        Self::start_with_state(MockGitHubState {
+            bare_repo,
+            app_id,
+            expected_repo: expected_repo.to_string(),
+            expected_installation_id,
+            installation_hits: Arc::new(AtomicUsize::new(0)),
+            token_hits: Arc::new(AtomicUsize::new(0)),
+            clone_hits: Arc::new(AtomicUsize::new(0)),
+            push_hits: Arc::new(AtomicUsize::new(0)),
+            conversion_hits: Arc::new(AtomicUsize::new(0)),
+            install_verify_hits: Arc::new(AtomicUsize::new(0)),
+            fail_push: Arc::new(AtomicBool::new(false)),
+            tokens: Arc::new(Mutex::new(Vec::new())),
+            manifest_code: Some(manifest_code.to_string()),
+            manifest_pem: Some(manifest_pem),
+            manifest_slug: manifest_slug.to_string(),
+            manifest_name: manifest_name.to_string(),
+            web_base: Arc::new(OnceLock::new()),
+        })
+    }
+
+    fn start_with_state(state: MockGitHubState) -> Self {
         let router_state = state.clone();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -405,6 +586,14 @@ impl MockGitHubServer {
             rt.block_on(async move {
                 let router = Router::new()
                     .route(
+                        "/app-manifests/{code}/conversions",
+                        post(mock_app_manifest_conversion),
+                    )
+                    .route(
+                        "/app/installations/{installation_id}",
+                        get(mock_verify_installation),
+                    )
+                    .route(
                         "/repos/{owner}/{repo}/installation",
                         get(mock_get_installation),
                     )
@@ -413,6 +602,10 @@ impl MockGitHubServer {
                         post(mock_create_token),
                     )
                     .route("/{owner}/{repo_git}/info/refs", get(mock_git_info_refs))
+                    .route(
+                        "/{owner}/{repo_git}/git-upload-pack",
+                        post(mock_git_upload_pack),
+                    )
                     .route(
                         "/{owner}/{repo_git}/git-receive-pack",
                         post(mock_git_receive_pack),
@@ -432,8 +625,10 @@ impl MockGitHubServer {
             });
         });
         let addr = addr_rx.recv().expect("receive mock GitHub addr");
+        let base_url = format!("http://{addr}");
+        let _ = state.web_base.set(base_url.clone());
         Self {
-            base_url: format!("http://{addr}"),
+            base_url,
             state,
             shutdown: Some(shutdown_tx),
             handle: Some(handle),
@@ -941,4 +1136,395 @@ fn github_mirror_cli_cold_recovery_background_sync_auth_and_redaction() {
         let text = String::from_utf8_lossy(&bytes);
         assert_no_secrets(&format!("bucket file {}", file.display()), &text, &secrets);
     }
+}
+
+fn unescape_html_attr(input: &str) -> String {
+    input
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn seed_bare_git_repo(work_dir: &Path, bare_repo: &Path, file_name: &str, bytes: &[u8]) {
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    std::fs::create_dir_all(work_dir).expect("create seed work dir");
+    run_git(work_dir, &["init", "-b", "main", "-q"]);
+    run_git(work_dir, &["config", "user.name", "Seed Bot"]);
+    run_git(work_dir, &["config", "user.email", "seed@example.test"]);
+    std::fs::write(work_dir.join(file_name), bytes).expect("write seed file");
+    run_git(work_dir, &["add", file_name]);
+    run_git(work_dir, &["commit", "-q", "-m", "seed widget"]);
+    let clone = Command::new("git")
+        .args(["clone", "--bare", "-q"])
+        .arg(work_dir)
+        .arg(bare_repo)
+        .output()
+        .expect("git clone --bare");
+    assert!(
+        clone.status.success(),
+        "git clone --bare failed: {}",
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    run_git(bare_repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+}
+
+#[test]
+fn github_manifest_setup_hot_reload_import_and_mirror_round_trip() {
+    const MANIFEST_APP_ID: u64 = 9191;
+    const MANIFEST_INSTALL_ID: u64 = 4242;
+    const MANIFEST_REPO: &str = "widget";
+    const MANIFEST_SLUG: &str = "tandem-widget-app";
+    const MANIFEST_NAME: &str = "Tandem Widget App";
+    const MANIFEST_CODE: &str = "manifest-code-1";
+
+    let tmp = TempDir::new().unwrap();
+    let home = common::isolated_home(tmp.path());
+    let bucket = tmp.path().join("bucket");
+    let state_dir = tmp.path().join("state");
+    let repo_dir = tmp.path().join("server-repo");
+    let seed_work = tmp.path().join("seed-work");
+    let bare_repo = tmp.path().join("widget.git");
+    std::fs::create_dir_all(&bucket).unwrap();
+
+    let original_bytes = b"seeded widget bytes \x00\xff\n".to_vec();
+    seed_bare_git_repo(&seed_work, &bare_repo, "README.txt", &original_bytes);
+
+    let pem = generate_ephemeral_rsa_key_pem();
+    let pem_fingerprint = pem_body_fingerprint(&pem);
+    let mock = MockGitHubServer::start_for_manifest(
+        bare_repo.clone(),
+        MANIFEST_APP_ID,
+        MANIFEST_REPO,
+        MANIFEST_INSTALL_ID,
+        MANIFEST_CODE,
+        pem,
+        MANIFEST_SLUG,
+        MANIFEST_NAME,
+    );
+
+    let bucket_str = bucket.to_string_lossy().into_owned();
+    let state_dir_str = state_dir.to_string_lossy().into_owned();
+    let serve_args = [
+        "--auth",
+        "none",
+        "--bucket",
+        bucket_str.as_str(),
+        "--state-dir",
+        state_dir_str.as_str(),
+        "--mirror-interval-secs",
+        "2",
+    ];
+    let server_env = [
+        ("TANDEM_GITHUB_API_BASE", mock.base_url.as_str()),
+        ("TANDEM_GITHUB_WEB_BASE", mock.base_url.as_str()),
+    ];
+
+    // 1. Start forge with NO TANDEM_GITHUB_APP_* env vars.
+    let first_addr = common::free_addr();
+    let mut forge = ForgeProcess::start_with_args(
+        &repo_dir,
+        &first_addr,
+        &serve_args,
+        &home,
+        &server_env,
+        tmp.path().join("manifest-server-1.log"),
+    );
+    let base = format!("http://{}", forge.addr());
+
+    // 2. Confirm unconfigured status via CLI.
+    let initial_status: GitHubAppStatusResponse = serde_json::from_value(parse_json(
+        &common::run_tandem_in(
+            tmp.path(),
+            &["github", "status", "--server", &base, "--json"],
+            &home,
+        ),
+        "td github status (initial)",
+    ))
+    .expect("decode initial GitHubAppStatusResponse");
+    assert!(!initial_status.configured);
+    assert_eq!(initial_status.source, GitHubAppSource::None);
+
+    let http = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+
+    // 3. Fetch /api/github/setup and verify HTML form action + manifest JSON.
+    let setup_resp = http
+        .get(format!("{base}/api/github/setup"))
+        .send()
+        .expect("GET /api/github/setup");
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_html = setup_resp.text().expect("setup HTML body");
+    let action_start = setup_html.find("action=\"").expect("form action attr") + 8;
+    let action_end = setup_html[action_start..]
+        .find('"')
+        .expect("end action attr")
+        + action_start;
+    let action_url = unescape_html_attr(&setup_html[action_start..action_end]);
+    assert!(
+        action_url.starts_with(&format!("{}/settings/apps/new?state=", mock.base_url)),
+        "unexpected form action URL: {action_url}"
+    );
+    let state_token = action_url
+        .split("state=")
+        .nth(1)
+        .expect("state query parameter")
+        .to_string();
+    let manifest_start = setup_html
+        .find("name=\"manifest\" value=\"")
+        .expect("manifest input attr")
+        + 23;
+    let manifest_end = setup_html[manifest_start..]
+        .find('"')
+        .expect("end manifest input attr")
+        + manifest_start;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&unescape_html_attr(&setup_html[manifest_start..manifest_end]))
+            .expect("decode manifest JSON");
+    assert_eq!(manifest["public"], false);
+    assert_eq!(manifest["default_permissions"]["contents"], "write");
+    assert_eq!(manifest["hook_attributes"]["active"], false);
+    assert_eq!(manifest["redirect_url"], format!("{base}/api/github/callback"));
+    assert_eq!(manifest["setup_url"], format!("{base}/api/github/installed"));
+
+    // 4. Complete manifest callback and verify 303 redirect + 0600 secret-free state files.
+    let callback_resp = http
+        .get(format!(
+            "{base}/api/github/callback?code={MANIFEST_CODE}&state={state_token}"
+        ))
+        .send()
+        .expect("GET /api/github/callback");
+    assert_eq!(callback_resp.status(), StatusCode::SEE_OTHER);
+    let location = callback_resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .expect("Location header on 303");
+    assert_eq!(
+        location,
+        format!("{}/apps/{MANIFEST_SLUG}/installations/new", mock.base_url)
+    );
+    assert_eq!(mock.state.conversion_hits.load(Ordering::Acquire), 1);
+
+    let pem_path = state_dir.join("github-app.pem");
+    let meta_path = state_dir.join("github-app.json");
+    assert!(pem_path.is_file(), "missing {}", pem_path.display());
+    assert!(meta_path.is_file(), "missing {}", meta_path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&pem_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let meta_text = std::fs::read_to_string(&meta_path).expect("read github-app.json");
+    assert_no_secrets(
+        "github-app.json",
+        &meta_text,
+        &[
+            pem_fingerprint.clone(),
+            "DISCARD_CLIENT_SECRET_E2E".to_string(),
+            "DISCARD_WEBHOOK_SECRET_E2E".to_string(),
+        ],
+    );
+
+    // 5. Complete installation callback and confirm hot reload with ZERO server restart.
+    let installed_resp = http
+        .get(format!(
+            "{base}/api/github/installed?installation_id={MANIFEST_INSTALL_ID}&setup_action=install"
+        ))
+        .send()
+        .expect("GET /api/github/installed");
+    assert_eq!(installed_resp.status(), StatusCode::OK);
+    let installed_html = installed_resp.text().expect("installed HTML body");
+    assert!(installed_html.contains(MANIFEST_NAME));
+    assert!(installed_html.contains(&MANIFEST_APP_ID.to_string()));
+    assert!(installed_html.contains(&MANIFEST_INSTALL_ID.to_string()));
+    assert_eq!(mock.state.install_verify_hits.load(Ordering::Acquire), 1);
+
+    let hot_status: GitHubAppStatusResponse = serde_json::from_value(parse_json(
+        &common::run_tandem_in(
+            tmp.path(),
+            &["github", "status", "--server", &base, "--json"],
+            &home,
+        ),
+        "td github status after hot reload",
+    ))
+    .expect("decode hot-reloaded GitHubAppStatusResponse");
+    assert!(hot_status.configured);
+    assert_eq!(hot_status.source, GitHubAppSource::Manifest);
+    assert_eq!(hot_status.app_id, Some(MANIFEST_APP_ID));
+    assert_eq!(hot_status.default_installation_id, Some(MANIFEST_INSTALL_ID));
+
+    // 6. Import GitHub repo over Smart HTTP with --mirror; assert exact bytes and synced status.
+    let imported: ImportGitHubResponse = serde_json::from_value(parse_json(
+        &common::run_tandem_in(
+            tmp.path(),
+            &[
+                "repo",
+                "import",
+                "--server",
+                &base,
+                &format!("github:{GITHUB_OWNER}/{MANIFEST_REPO}"),
+                "--mirror",
+                "--json",
+            ],
+            &home,
+        ),
+        "td repo import github:acme/widget --mirror",
+    ))
+    .expect("decode ImportGitHubResponse");
+    assert_eq!(imported.repo.name, MANIFEST_REPO);
+    assert!(mock.state.clone_hits.load(Ordering::Acquire) >= 1);
+    let mirror_cfg = imported.mirror.expect("auto-configured mirror");
+    assert_eq!(mirror_cfg.owner, GITHUB_OWNER);
+    assert_eq!(mirror_cfg.repo, MANIFEST_REPO);
+    assert!(mirror_cfg.enabled);
+
+    let repo_url = format!("{base}/{MANIFEST_REPO}");
+    let repo_base_url = format!("{base}/repos/{MANIFEST_REPO}");
+    let mirror_status: GitHubMirrorResponse = serde_json::from_value(parse_json(
+        &common::run_tandem_in(
+            tmp.path(),
+            &["repo", "mirror", "status", "--server", &repo_url, "--json"],
+            &home,
+        ),
+        "td repo mirror status after import",
+    ))
+    .expect("decode mirror status after import");
+    assert!(mirror_status.app_configured);
+    assert_eq!(
+        mirror_status.status.as_ref().map(|s| s.state),
+        Some(MirrorSyncState::Synced)
+    );
+
+    let checkout_dir = tmp.path().join("checkout");
+    let checked_out = common::run_tandem_in(
+        tmp.path(),
+        &[
+            "checkout",
+            &repo_url,
+            checkout_dir.to_str().unwrap(),
+            "--rev",
+            "main",
+        ],
+        &home,
+    );
+    common::assert_ok(&checked_out, "td checkout imported main");
+    assert_eq!(
+        std::fs::read(checkout_dir.join("README.txt")).expect("read imported README.txt"),
+        original_bytes
+    );
+
+    // 7. Land a new commit chained from main and wait for automatic background mirror push.
+    let pushes_before = mock.state.push_hits.load(Ordering::Acquire);
+    let landed_bytes = b"added after github import \x01\xfe\n".to_vec();
+    snapshot_and_land(
+        tmp.path(),
+        &home,
+        &repo_url,
+        &repo_base_url,
+        "agent-import",
+        Some("main"),
+        "added.txt",
+        &landed_bytes,
+        "commit pushed by background mirror",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(actual) = git_show_optional(&bare_repo, "refs/heads/main:added.txt") {
+            assert_eq!(actual, landed_bytes);
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "background mirror did not push added.txt before deadline (pushes before={pushes_before}, now={})\nserver logs:\n{}",
+                mock.state.push_hits.load(Ordering::Acquire),
+                forge.logs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        git_bytes(&bare_repo, &["show", "refs/heads/main:README.txt"]),
+        original_bytes
+    );
+    assert_eq!(
+        git_bytes(&bare_repo, &["show", "refs/heads/main:added.txt"]),
+        landed_bytes
+    );
+    assert!(mock.state.push_hits.load(Ordering::Acquire) > pushes_before);
+
+    // 8. Restart server against the same --state-dir (still NO TANDEM_GITHUB_APP_* env vars).
+    forge.stop();
+    drop(forge);
+    let second_addr = common::free_addr();
+    let forge = ForgeProcess::start_with_args(
+        &repo_dir,
+        &second_addr,
+        &serve_args,
+        &home,
+        &server_env,
+        tmp.path().join("manifest-server-2.log"),
+    );
+    let restarted_base = format!("http://{}", forge.addr());
+
+    let reloaded_status: GitHubAppStatusResponse = serde_json::from_value(parse_json(
+        &common::run_tandem_in(
+            tmp.path(),
+            &["github", "status", "--server", &restarted_base, "--json"],
+            &home,
+        ),
+        "td github status after restart",
+    ))
+    .expect("decode reloaded GitHubAppStatusResponse");
+    assert!(reloaded_status.configured);
+    assert_eq!(reloaded_status.source, GitHubAppSource::Manifest);
+    assert_eq!(reloaded_status.app_id, Some(MANIFEST_APP_ID));
+    assert_eq!(
+        reloaded_status.default_installation_id,
+        Some(MANIFEST_INSTALL_ID)
+    );
+
+    // 9. Disconnect and verify state files are deleted and status reports unconfigured.
+    let disconnected = common::run_tandem_in(
+        tmp.path(),
+        &["github", "disconnect", "--server", &restarted_base],
+        &home,
+    );
+    common::assert_ok(&disconnected, "td github disconnect");
+    assert!(!pem_path.exists(), "github-app.pem should be deleted");
+    assert!(!meta_path.exists(), "github-app.json should be deleted");
+
+    let final_status: GitHubAppStatusResponse = serde_json::from_value(parse_json(
+        &common::run_tandem_in(
+            tmp.path(),
+            &["github", "status", "--server", &restarted_base, "--json"],
+            &home,
+        ),
+        "td github status after disconnect",
+    ))
+    .expect("decode final GitHubAppStatusResponse");
+    assert!(!final_status.configured);
+    assert_eq!(final_status.source, GitHubAppSource::None);
 }

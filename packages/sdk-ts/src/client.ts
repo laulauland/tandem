@@ -8,7 +8,10 @@ import type {
   DescribeRequest,
   DiffResponse,
   ForgeEvent,
+  GitHubAppStatusResponse,
   GitHubMirrorResponse,
+  ImportGitHubRequest,
+  ImportGitHubResponse,
   ImportLocalGitRequest,
   ImportLocalGitResponse,
   LandRequest,
@@ -443,6 +446,28 @@ export class TandemClient {
       await this.transport.failResponse(response);
     }
     return (await response.json()) as ImportLocalGitResponse;
+  }
+
+  importGithub(
+    name: string,
+    req: ImportGitHubRequest,
+  ): Promise<ImportGitHubResponse> {
+    return this.transport.request<ImportGitHubResponse>(
+      "POST",
+      `/api/repos/${encodeURIComponent(name)}/import-github`,
+      { body: req },
+    );
+  }
+
+  githubAppStatus(): Promise<GitHubAppStatusResponse> {
+    return this.transport.request<GitHubAppStatusResponse>(
+      "GET",
+      "/api/github/app",
+    );
+  }
+
+  async disconnectGithubApp(): Promise<void> {
+    await this.transport.requestVoid("DELETE", "/api/github/app");
   }
 
   openApiSpec(): Promise<Record<string, unknown>> {

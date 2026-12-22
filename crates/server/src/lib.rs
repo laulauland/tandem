@@ -40,7 +40,7 @@ pub struct Server {
     body_admission: Arc<tokio::sync::Semaphore>,
     control_body_admission: Arc<tokio::sync::Semaphore>,
     publish_admission: PublishAdmission,
-    pub(crate) github_app: Option<Arc<github_mirror::GitHubAppAuth>>,
+    pub(crate) github_app: Arc<github_mirror::GitHubAppSlot>,
     pub(crate) mirror_notify: Arc<tokio::sync::Notify>,
     mirror_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -233,7 +233,7 @@ impl Server {
             body_admission,
             control_body_admission,
             publish_admission: PublishAdmission::new(host_publish),
-            github_app: None,
+            github_app: Arc::new(github_mirror::GitHubAppSlot::empty(PathBuf::new())),
             mirror_notify: Arc::new(tokio::sync::Notify::new()),
             mirror_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -243,7 +243,15 @@ impl Server {
         mut self,
         github_app: Option<Arc<github_mirror::GitHubAppAuth>>,
     ) -> Self {
-        self.github_app = github_app;
+        self.github_app = match github_app {
+            Some(auth) => Arc::new(github_mirror::GitHubAppSlot::from_auth(auth)),
+            None => Arc::new(github_mirror::GitHubAppSlot::empty(PathBuf::new())),
+        };
+        self
+    }
+
+    pub fn with_github_app_slot(mut self, slot: Arc<github_mirror::GitHubAppSlot>) -> Self {
+        self.github_app = slot;
         self
     }
 
@@ -466,7 +474,7 @@ impl Server {
 
     pub fn get_github_mirror_sync(&self) -> Result<GitHubMirrorResponse> {
         Ok(GitHubMirrorResponse {
-            app_configured: self.github_app.is_some(),
+            app_configured: self.github_app.current().is_some(),
             config: self.repository.get_github_mirror_config_sync()?,
             status: self.repository.get_github_mirror_status_sync()?,
         })
@@ -479,7 +487,7 @@ impl Server {
         let config = self.repository.set_github_mirror_config_sync(req)?;
         let status = self.repository.get_github_mirror_status_sync()?;
         Ok(GitHubMirrorResponse {
-            app_configured: self.github_app.is_some(),
+            app_configured: self.github_app.current().is_some(),
             config: Some(config),
             status,
         })
@@ -532,7 +540,7 @@ impl Server {
             });
         }
 
-        let Some(github_app) = self.github_app.clone() else {
+        let Some(github_app) = self.github_app.current() else {
             return Err(anyhow::Error::new(jj_tandem_repository::InvalidRequest(
                 "GitHub App credentials are not configured on this server".to_string(),
             )));
@@ -755,6 +763,7 @@ pub struct ServeOptions {
     pub single_repo: bool,
     pub compact_interval_secs: u64,
     pub mirror_interval_secs: u64,
+    pub state_dir: Option<PathBuf>,
 }
 
 pub async fn run_serve(opts: ServeOptions) -> Result<()> {
@@ -774,27 +783,31 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         tracing::debug!(log_file = %path, "serve log file argument");
     }
 
-    let github_app = match github_mirror::GitHubAppConfig::from_env()? {
-        Some(config) => {
-            tracing::info!(
-                app_id = config.app_id,
-                api_base = %config.api_base,
-                web_base = %config.web_base,
-                default_installation_id = config.default_installation_id,
-                "GitHub App mirror integration enabled"
-            );
-            Some(Arc::new(github_mirror::GitHubAppAuth::from_config(config)?))
-        }
-        None => None,
-    };
+    let cache_root = PathBuf::from(&opts.repo_path);
+    let state_dir = opts
+        .state_dir
+        .clone()
+        .or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
+        .unwrap_or_else(|| cache_root.join(".tandem-host"));
+    let github_slot = Arc::new(github_mirror::GitHubAppSlot::from_env_or_state_dir(
+        state_dir,
+    )?);
+    let github_status = github_slot.status(None);
+    if github_status.configured {
+        tracing::info!(
+            app_id = ?github_status.app_id,
+            source = ?github_status.source,
+            default_installation_id = ?github_status.default_installation_id,
+            "GitHub App mirror integration enabled"
+        );
+    }
     let mirror_notify = Arc::new(tokio::sync::Notify::new());
 
-    let cache_root = PathBuf::from(&opts.repo_path);
     let auth_mode = opts.auth.into_mode();
     let (router, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
         let server = Arc::new(
             Server::new(cache_root, opts.bucket.as_deref(), auth_mode)?
-                .with_github_app(github_app.clone())
+                .with_github_app_slot(Arc::clone(&github_slot))
                 .with_mirror_notify(Arc::clone(&mirror_notify)),
         );
         let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
@@ -808,7 +821,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         });
         let forge = Arc::new(
             forge::ForgeServer::new(cache_root, bucket_spec.clone(), auth_mode)?
-                .with_github_app(github_app.clone())
+                .with_github_app_slot(Arc::clone(&github_slot))
                 .with_mirror_notify(Arc::clone(&mirror_notify)),
         );
         let bucket_status = control::BucketStatus {
@@ -915,9 +928,10 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         None
     };
     let (mirror_stop_tx, mut mirror_stop_rx) = tokio::sync::watch::channel(false);
-    let mirror_task = if github_app.is_some() && opts.mirror_interval_secs > 0 {
+    let mirror_task = if opts.mirror_interval_secs > 0 {
         let interval_secs = opts.mirror_interval_secs;
         let notify = Arc::clone(&mirror_notify);
+        let github_slot = Arc::clone(&github_slot);
         tracing::info!(interval_secs, "starting background GitHub mirror loop");
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
@@ -944,6 +958,9 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
                 }
                 if *mirror_stop_rx.borrow() {
                     break;
+                }
+                if github_slot.current().is_none() {
+                    continue;
                 }
                 if let Some(forge) = &forge_mirror_server {
                     let synced = forge.sync_due_mirrors().await;

@@ -17,8 +17,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use jj_tandem_protocol::forge::{
-    CreateRepoRequest, ImportLocalGitRequest, ImportLocalGitResponse, ListReposResponse,
-    RepoSummary,
+    validate_github_owner, validate_github_repo, CreateRepoRequest, ImportGitHubRequest,
+    ImportGitHubResponse, ImportLocalGitRequest, ImportLocalGitResponse, ListReposResponse,
+    MirrorSyncState, MirrorSyncStatus, RepoSummary, SetGitHubMirrorRequest,
 };
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_protocol::wire;
@@ -81,7 +82,7 @@ pub struct ForgeServer {
     staging_budget: Arc<jj_tandem_repository::StagingBudget>,
     public_url: String,
     max_resident_engines: usize,
-    github_app: Option<Arc<crate::github_mirror::GitHubAppAuth>>,
+    github_app: Arc<crate::github_mirror::GitHubAppSlot>,
     mirror_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -116,6 +117,9 @@ impl ForgeServer {
             .trim_end_matches('/')
             .to_string();
         let max_resident_engines = DEFAULT_MAX_RESIDENT_ENGINES;
+        let github_app = Arc::new(crate::github_mirror::GitHubAppSlot::empty(
+            cache_root.join(".tandem-host"),
+        ));
         Ok(Self {
             cache_root,
             bucket_spec,
@@ -132,7 +136,7 @@ impl ForgeServer {
             staging_budget: Arc::new(jj_tandem_repository::StagingBudget::default()),
             public_url,
             max_resident_engines,
-            github_app: None,
+            github_app,
             mirror_notify: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -140,6 +144,19 @@ impl ForgeServer {
     pub fn with_github_app(
         mut self,
         github_app: Option<Arc<crate::github_mirror::GitHubAppAuth>>,
+    ) -> Self {
+        self.github_app = match github_app {
+            Some(auth) => Arc::new(crate::github_mirror::GitHubAppSlot::from_auth(auth)),
+            None => Arc::new(crate::github_mirror::GitHubAppSlot::empty(
+                self.cache_root.join(".tandem-host"),
+            )),
+        };
+        self
+    }
+
+    pub fn with_github_app_slot(
+        mut self,
+        github_app: Arc<crate::github_mirror::GitHubAppSlot>,
     ) -> Self {
         self.github_app = github_app;
         self
@@ -287,7 +304,7 @@ impl ForgeServer {
                     self.control_body_admission.clone(),
                     self.publish_admission.clone(),
                 )
-                .with_github_app(self.github_app.clone())
+                .with_github_app_slot(Arc::clone(&self.github_app))
                 .with_mirror_notify(Arc::clone(&self.mirror_notify)),
             );
             if initialize {
@@ -339,7 +356,7 @@ impl ForgeServer {
                 self.control_body_admission.clone(),
                 self.publish_admission.clone(),
             )
-            .with_github_app(self.github_app.clone())
+            .with_github_app_slot(Arc::clone(&self.github_app))
             .with_mirror_notify(Arc::clone(&self.mirror_notify)),
         );
         Ok((server, summary))
@@ -371,7 +388,7 @@ impl ForgeServer {
                 self.control_body_admission.clone(),
                 self.publish_admission.clone(),
             )
-            .with_github_app(self.github_app.clone())
+            .with_github_app_slot(Arc::clone(&self.github_app))
             .with_mirror_notify(Arc::clone(&self.mirror_notify)),
         );
         Ok((server, summary))
@@ -443,7 +460,7 @@ impl ForgeServer {
     /// Sync enabled GitHub mirrors across Ready repositories without loading
     /// non-mirrored or disabled repositories into memory.
     pub async fn sync_due_mirrors(self: &Arc<Self>) -> usize {
-        if self.github_app.is_none() {
+        if self.github_app.current().is_none() {
             return 0;
         }
         let repo_names = match blocking(Arc::clone(self), |server| {
@@ -783,10 +800,15 @@ pub fn router(server: Arc<ForgeServer>) -> Router {
         .route("/site.css", get(site_css))
         .route("/api/whoami", get(whoami))
         .route("/api/openapi.json", get(openapi_json))
+        .route("/api/github/app", get(get_github_app).delete(delete_github_app))
+        .route("/api/github/setup", get(github_setup))
+        .route("/api/github/callback", get(github_callback))
+        .route("/api/github/installed", get(github_installed))
         .route("/api/repos", get(list_repos).post(create_repo))
         .route("/api/repos/{name}", delete(delete_repo))
         .route("/api/repos/{name}/import-local", post(import_local_repo))
         .route("/api/repos/{name}/import-bundle", post(import_bundle_repo))
+        .route("/api/repos/{name}/import-github", post(import_github_repo))
         .fallback(forward_repository)
         .layer(axum::extract::DefaultBodyLimit::max(
             wire::MAX_REQUEST_BODY_BYTES,
@@ -811,6 +833,37 @@ impl ForgeError {
 
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(axum::http::StatusCode::BAD_REQUEST, message)
+    }
+
+    fn from_error(error: anyhow::Error) -> Self {
+        if error
+            .downcast_ref::<crate::github_mirror::ManifestConflictError>()
+            .is_some()
+        {
+            return Self::new(axum::http::StatusCode::CONFLICT, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+            .is_some()
+            || error
+                .downcast_ref::<jj_tandem_repository::MalformedId>()
+                .is_some()
+        {
+            return Self::new(axum::http::StatusCode::BAD_REQUEST, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<crate::github_mirror::MirrorPushError>()
+            .is_some()
+        {
+            return Self::new(axum::http::StatusCode::BAD_GATEWAY, format!("{error:#}"));
+        }
+        if error
+            .downcast_ref::<jj_tandem_repository::NotFound>()
+            .is_some()
+        {
+            return Self::new(axum::http::StatusCode::NOT_FOUND, format!("{error:#}"));
+        }
+        Self::internal(error)
     }
 
     fn internal(error: impl std::fmt::Display) -> Self {
@@ -965,6 +1018,288 @@ fn escape_html(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn first_header_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn derive_request_origin(server: &ForgeServer, headers: &axum::http::HeaderMap) -> String {
+    if !server.public_url.is_empty() {
+        return server.public_url.clone();
+    }
+    let host = first_header_value(headers, "x-forwarded-host")
+        .or_else(|| first_header_value(headers, "host"))
+        .unwrap_or("127.0.0.1");
+    let host_without_port = host
+        .rsplit_once(':')
+        .and_then(|(h, p)| p.bytes().all(|b| b.is_ascii_digit()).then_some(h))
+        .unwrap_or(host);
+    let proto = first_header_value(headers, "x-forwarded-proto")
+        .filter(|value| matches!(*value, "http" | "https"))
+        .unwrap_or_else(|| {
+            if host_without_port.ends_with(".ts.net") {
+                "https"
+            } else {
+                "http"
+            }
+        });
+    format!("{proto}://{host}")
+}
+
+// ─── GitHub App manifest setup handlers ──────────────────────────────────────
+
+#[derive(Deserialize, Default)]
+struct GitHubSetupQuery {
+    #[serde(default)]
+    org: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct GitHubInstalledQuery {
+    #[serde(default)]
+    installation_id: Option<u64>,
+    #[serde(default)]
+    setup_action: Option<String>,
+}
+
+async fn get_github_app(
+    State(server): State<Arc<ForgeServer>>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let _context = authenticate(&server, connect_info, &headers, None).await?;
+    let origin = derive_request_origin(&server, &headers);
+    let status = server
+        .github_app
+        .status(Some(format!("{origin}/api/github/setup")));
+    Ok(Json(status).into_response())
+}
+
+async fn delete_github_app(
+    State(server): State<Arc<ForgeServer>>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let context = authenticate(&server, connect_info, &headers, None).await?;
+    require_admin(&context)?;
+    let removed = server
+        .github_app
+        .disconnect()
+        .map_err(ForgeError::from_error)?;
+    if removed {
+        Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ForgeError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            "GitHub App is not configured",
+        ))
+    }
+}
+
+async fn github_setup(
+    State(server): State<Arc<ForgeServer>>,
+    Query(query): Query<GitHubSetupQuery>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let context = authenticate(&server, connect_info, &headers, None).await?;
+    require_admin(&context)?;
+    let origin = derive_request_origin(&server, &headers);
+    let (action_url, manifest) = server
+        .github_app
+        .begin_manifest(&origin, query.org.as_deref(), query.name.as_deref())
+        .map_err(ForgeError::from_error)?;
+    let manifest_json = serde_json::to_string(&manifest).map_err(ForgeError::internal)?;
+    let escaped_action = escape_html(&action_url);
+    let escaped_manifest = escape_html(&manifest_json);
+    let html = format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+  <title>Connect GitHub App — Tandem</title>\n\
+  <link rel=\"stylesheet\" href=\"/site.css\">\n\
+</head>\n\
+<body>\n\
+  <main class=\"card\">\n\
+    <h1>Connect GitHub App</h1>\n\
+    <p>Redirecting to GitHub to create your private Tandem App&hellip;</p>\n\
+    <form id=\"manifest-form\" method=\"post\" action=\"{escaped_action}\">\n\
+      <input type=\"hidden\" name=\"manifest\" value=\"{escaped_manifest}\">\n\
+      <button type=\"submit\">Create GitHub App</button>\n\
+    </form>\n\
+  </main>\n\
+  <script>document.getElementById(\"manifest-form\").submit();</script>\n\
+</body>\n\
+</html>\n"
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response())
+}
+
+async fn github_callback(
+    State(server): State<Arc<ForgeServer>>,
+    Query(query): Query<GitHubCallbackQuery>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let context = authenticate(&server, connect_info, &headers, None).await?;
+    require_admin(&context)?;
+    let code = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ForgeError::bad_request("missing required query parameter 'code'"))?;
+    let state = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ForgeError::bad_request("missing required query parameter 'state'"))?;
+    let status = server
+        .github_app
+        .complete_manifest_callback(code, state)
+        .await
+        .map_err(ForgeError::from_error)?;
+    server.mirror_notify.notify_one();
+    if let Some(install_url) = status.install_url {
+        let mut response = axum::http::StatusCode::SEE_OTHER.into_response();
+        let location = axum::http::HeaderValue::from_str(&install_url)
+            .map_err(ForgeError::internal)?;
+        response.headers_mut().insert(header::LOCATION, location);
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return Ok(response);
+    }
+    let app_name = escape_html(
+        status
+            .name
+            .as_deref()
+            .or(status.slug.as_deref())
+            .unwrap_or("GitHub App"),
+    );
+    let app_id = status.app_id.unwrap_or(0);
+    let html = format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <title>GitHub App Connected — Tandem</title>\n\
+  <link rel=\"stylesheet\" href=\"/site.css\">\n\
+</head>\n\
+<body>\n\
+  <main class=\"card\">\n\
+    <h1>GitHub App Connected</h1>\n\
+    <p>Connected <strong>{app_name}</strong> (App ID <code>{app_id}</code>).</p>\n\
+    <p>Install the App on the GitHub repositories you want Tandem to import or mirror.</p>\n\
+  </main>\n\
+</body>\n\
+</html>\n"
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response())
+}
+
+async fn github_installed(
+    State(server): State<Arc<ForgeServer>>,
+    Query(query): Query<GitHubInstalledQuery>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let context = authenticate(&server, connect_info, &headers, None).await?;
+    require_admin(&context)?;
+    let installation_id = query.installation_id.ok_or_else(|| {
+        ForgeError::bad_request("missing required query parameter 'installation_id'")
+    })?;
+    let status = server
+        .github_app
+        .record_installation(installation_id)
+        .await
+        .map_err(ForgeError::from_error)?;
+    server.mirror_notify.notify_one();
+    let origin = derive_request_origin(&server, &headers);
+    let escaped_origin = escape_html(&origin);
+    let app_name = escape_html(
+        status
+            .name
+            .as_deref()
+            .or(status.slug.as_deref())
+            .unwrap_or("GitHub App"),
+    );
+    let app_id = status.app_id.unwrap_or(0);
+    let action_note = query
+        .setup_action
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(|action| format!("<p>Setup action: <code>{}</code></p>\n", escape_html(action)))
+        .unwrap_or_default();
+    let import_cmd = escape_html(&format!(
+        "td repo import --server {origin} github:<owner>/<repo> --mirror"
+    ));
+    let mirror_cmd = escape_html(&format!(
+        "td repo mirror set --server {origin} --repo <name> <owner>/<repo>"
+    ));
+    let html = format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+  <title>GitHub App Installed — Tandem</title>\n\
+  <link rel=\"stylesheet\" href=\"/site.css\">\n\
+</head>\n\
+<body>\n\
+  <main class=\"card\">\n\
+    <h1>GitHub App Installed</h1>\n\
+    <p><strong>{app_name}</strong> is ready on <code>{escaped_origin}</code>.</p>\n\
+    <p>App ID: <code>{app_id}</code> &middot; Installation ID: <code>{installation_id}</code></p>\n\
+    {action_note}\
+    <h2>Next steps</h2>\n\
+    <pre><code>{import_cmd}\n{mirror_cmd}</code></pre>\n\
+  </main>\n\
+</body>\n\
+</html>\n"
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        html,
+    )
+        .into_response())
 }
 
 // ─── Identity and repository catalog handlers ─────────────────────────────────
@@ -1351,6 +1686,290 @@ async fn import_bundle_repo(
         repo: repo_summary(&record),
         imported_bookmarks: summary.imported_bookmarks,
         head_commit_id: summary.head_commit_id,
+    };
+    Ok((axum::http::StatusCode::CREATED, Json(response)).into_response())
+}
+
+async fn cleanup_failed_github_import(server: Arc<ForgeServer>, name: String, purge_bucket: bool) {
+    let cleanup_name = name.clone();
+    let result = blocking(server, move |server| {
+        if let Err(error) = server.remove_provisioning_record(&cleanup_name) {
+            tracing::warn!(
+                %error,
+                repository = %cleanup_name,
+                "failed to remove provisioning catalog entry"
+            );
+        }
+        server.remove_cache_dir(&cleanup_name);
+        if purge_bucket {
+            let prefix = format!("repos/{cleanup_name}/");
+            if let Ok(keys) = server.bucket.list_prefix(&prefix) {
+                for key in keys {
+                    if let Err(error) = server.bucket.delete(&key) {
+                        tracing::warn!(
+                            %error,
+                            repository = %cleanup_name,
+                            key = %key,
+                            "failed to purge bucket object after failed GitHub import"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, repository = %name, "failed to clean up GitHub import state");
+    }
+}
+
+fn select_import_mirror_bookmarks(
+    explicit: Option<Vec<String>>,
+    branch: Option<&str>,
+    imported_bookmarks: &[String],
+) -> Vec<String> {
+    if let Some(list) = explicit.filter(|list| !list.is_empty()) {
+        return list;
+    }
+    if let Some(branch) = branch {
+        return vec![branch.to_string()];
+    }
+    if imported_bookmarks.iter().any(|b| b == "main") {
+        return vec!["main".to_string()];
+    }
+    if imported_bookmarks.iter().any(|b| b == "master") {
+        return vec!["master".to_string()];
+    }
+    if let Some(first) = imported_bookmarks.first() {
+        return vec![first.clone()];
+    }
+    vec!["main".to_string()]
+}
+
+struct TempCloneDir(PathBuf);
+
+impl TempCloneDir {
+    fn new() -> Result<Self> {
+        use ring::rand::{SecureRandom as _, SystemRandom};
+        let mut nonce = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("generate temporary directory nonce failed"))?;
+        let path = std::env::temp_dir().join(format!(
+            "tandem-github-import-{}-{}",
+            std::process::id(),
+            jj_tandem_protocol::hex::to_hex(&nonce)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .with_context(|| format!("create temporary clone directory {}", path.display()))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempCloneDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn import_github_repo(
+    State(server): State<Arc<ForgeServer>>,
+    AxumPath(name): AxumPath<String>,
+    request: Request,
+) -> ForgeResult<Response> {
+    let (connect_info, headers) = auth_inputs(&request);
+    let context = authenticate(&server, connect_info, &headers, None).await?;
+    require_admin(&context)?;
+    let name = RepositoryName::parse(&name)
+        .map_err(|error| ForgeError::bad_request(error.to_string()))?;
+    let body = request_body(request).await?;
+    let req: ImportGitHubRequest = parse_json(&body)?;
+    validate_github_owner(&req.owner).map_err(ForgeError::bad_request)?;
+    validate_github_repo(&req.repo).map_err(ForgeError::bad_request)?;
+
+    let exists = blocking(Arc::clone(&server), {
+        let name = name.as_str().to_string();
+        move |server| {
+            Ok(server
+                .read_catalog()?
+                .0
+                .repos
+                .contains_key(&name))
+        }
+    })
+    .await
+    .map_err(ForgeError::internal)?;
+    if exists {
+        return Err(ForgeError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} already exists"),
+        ));
+    }
+
+    let Some(github_app) = server.github_app.current() else {
+        return Err(ForgeError::bad_request(
+            "GitHub App is not configured; run `td github setup` or set TANDEM_GITHUB_APP_ID",
+        ));
+    };
+
+    let installation_id = github_app
+        .resolve_installation_id(&req.owner, &req.repo, req.installation_id)
+        .await
+        .map_err(ForgeError::from_error)?;
+    let token = github_app
+        .installation_token(&req.owner, &req.repo, installation_id)
+        .await
+        .map_err(ForgeError::from_error)?;
+
+    let temp_dir = TempCloneDir::new().map_err(ForgeError::internal)?;
+    let bare_dir = temp_dir.path().join("source.git");
+    let app_for_clone = Arc::clone(&github_app);
+    let owner_for_clone = req.owner.clone();
+    let repo_for_clone = req.repo.clone();
+    let bare_dir_for_clone = bare_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        app_for_clone.clone_bare_sync(
+            &owner_for_clone,
+            &repo_for_clone,
+            &token,
+            &bare_dir_for_clone,
+        )
+    })
+    .await
+    .map_err(|error| ForgeError::internal(format!("git clone task failed: {error}")))?
+    .map_err(ForgeError::from_error)?;
+
+    let record = CatalogRepo {
+        name: name.as_str().to_string(),
+        description: None,
+        created_at: unix_now(),
+        state: RepoState::Provisioning,
+    };
+    let inserted = blocking(Arc::clone(&server), {
+        let record = record.clone();
+        move |server| server.insert_provisioning(record)
+    })
+    .await
+    .map_err(ForgeError::internal)?;
+    if matches!(inserted, CatalogInsert::AlreadyExists) {
+        return Err(ForgeError::new(
+            axum::http::StatusCode::CONFLICT,
+            format!("repository {name} already exists"),
+        ));
+    }
+
+    let import_result = blocking(Arc::clone(&server), {
+        let name = name.as_str().to_string();
+        let source = bare_dir.clone();
+        let branch = req.branch.clone();
+        move |server| server.import_engine(&name, &source, branch.as_deref())
+    })
+    .await;
+    drop(temp_dir);
+    let (engine, summary) = match import_result {
+        Ok(imported) => imported,
+        Err(error) => {
+            cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
+                .await;
+            return Err(ForgeError::from_error(error));
+        }
+    };
+
+    let mirror_config = if req.mirror {
+        let bookmarks = select_import_mirror_bookmarks(
+            req.bookmarks.clone(),
+            req.branch.as_deref(),
+            &summary.imported_bookmarks,
+        );
+        let mirror_request = SetGitHubMirrorRequest {
+            owner: req.owner.clone(),
+            repo: req.repo.clone(),
+            installation_id: Some(installation_id),
+            bookmarks: Some(bookmarks),
+            force: req.force,
+            enabled: Some(true),
+        };
+        let engine_for_mirror = Arc::clone(&engine);
+        let mirror_result = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mirror_response = engine_for_mirror.set_github_mirror_sync(mirror_request)?;
+            let config = mirror_response
+                .config
+                .ok_or_else(|| anyhow::anyhow!("mirror configuration missing after save"))?;
+            let pushed_refs = engine_for_mirror
+                .repository
+                .resolve_mirror_bookmarks_sync(&config.bookmarks)?;
+            let now = crate::github_mirror::now_unix_secs();
+            let initial_status = MirrorSyncStatus {
+                state: MirrorSyncState::Synced,
+                last_attempt_at: Some(now),
+                last_success_at: Some(now),
+                last_error: None,
+                pushed_refs,
+            };
+            engine_for_mirror
+                .repository
+                .record_github_mirror_status_sync(&initial_status)?;
+            Ok(config)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("mirror setup task failed: {error}"))
+        .and_then(|inner| inner);
+        match mirror_result {
+            Ok(config) => Some(config),
+            Err(error) => {
+                drop(engine);
+                cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
+                    .await;
+                return Err(ForgeError::from_error(error));
+            }
+        }
+    } else {
+        None
+    };
+
+    let marked_result = blocking(Arc::clone(&server), {
+        let name = name.as_str().to_string();
+        move |server| server.mark_ready(&name)
+    })
+    .await;
+    match marked_result {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(engine);
+            cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
+                .await;
+            return Err(ForgeError::new(
+                axum::http::StatusCode::CONFLICT,
+                format!("repository {name} disappeared from the catalog while importing"),
+            ));
+        }
+        Err(error) => {
+            drop(engine);
+            cleanup_failed_github_import(Arc::clone(&server), name.as_str().to_string(), true)
+                .await;
+            return Err(ForgeError::internal(error));
+        }
+    }
+    server.install_engine(name.as_str(), engine);
+    server.mirror_notify.notify_one();
+
+    let response = ImportGitHubResponse {
+        repo: repo_summary(&record),
+        imported_bookmarks: summary.imported_bookmarks,
+        head_commit_id: summary.head_commit_id,
+        mirror: mirror_config,
     };
     Ok((axum::http::StatusCode::CREATED, Json(response)).into_response())
 }
@@ -2278,9 +2897,14 @@ mod tests {
         for path in [
             "/healthz",
             "/api/whoami",
+            "/api/github/app",
+            "/api/github/setup",
+            "/api/github/callback",
+            "/api/github/installed",
             "/api/repos",
             "/api/repos/{name}",
             "/api/repos/{name}/import-local",
+            "/api/repos/{name}/import-github",
             "/api/openapi.json",
             "/api/land",
             "/api/checks",
@@ -2291,6 +2915,17 @@ mod tests {
             assert!(
                 doc["paths"].get(path).is_some(),
                 "OpenAPI document is missing path {path}"
+            );
+        }
+        for schema in [
+            "GitHubAppSource",
+            "GitHubAppStatusResponse",
+            "ImportGitHubRequest",
+            "ImportGitHubResponse",
+        ] {
+            assert!(
+                doc["components"]["schemas"].get(schema).is_some(),
+                "OpenAPI document is missing schema {schema}"
             );
         }
     }
@@ -2758,5 +3393,614 @@ mod tests {
         // sync_due_mirrors must skip both without loading either engine.
         assert_eq!(harness.forge.sync_due_mirrors().await, 0);
         assert_eq!(harness.forge.engines.len(), 0);
+    }
+
+    fn unescape_html_attr(value: &str) -> String {
+        value
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+
+    fn generate_test_rsa_pem() -> String {
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("spawn openssl");
+        assert!(key_out.status.success());
+        String::from_utf8(key_out.stdout).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn github_manifest_routes_enforce_admin_and_complete_setup_flow() {
+        use axum::routing::post as axum_post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pem = generate_test_rsa_pem();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let conversion_hits = Arc::new(AtomicUsize::new(0));
+        let install_hits = Arc::new(AtomicUsize::new(0));
+        let conversion_hits_clone = Arc::clone(&conversion_hits);
+        let install_hits_clone = Arc::clone(&install_hits);
+        let base_for_mock = base_url.clone();
+        let mock_router = Router::new()
+            .route(
+                "/app-manifests/{code}/conversions",
+                axum_post(move |AxumPath(code): AxumPath<String>| {
+                    let pem = pem.clone();
+                    let base = base_for_mock.clone();
+                    let hits = Arc::clone(&conversion_hits_clone);
+                    async move {
+                        assert_eq!(code, "cb-code-1");
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        Json(serde_json::json!({
+                            "id": 6060,
+                            "slug": "tandem-test",
+                            "name": "Tandem Test",
+                            "html_url": format!("{base}/apps/tandem-test"),
+                            "pem": pem,
+                            "client_secret": "DISCARD_CLIENT_SECRET",
+                            "webhook_secret": "DISCARD_WEBHOOK_SECRET",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/app/installations/{installation_id}",
+                get(move |AxumPath(id): AxumPath<u64>, headers: HeaderMap| {
+                    let hits = Arc::clone(&install_hits_clone);
+                    async move {
+                        assert!(headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.starts_with("Bearer ")));
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        Json(serde_json::json!({ "id": id }))
+                    }
+                }),
+            );
+        let mock_server = tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let bucket = dir.path().join("bucket");
+        let state_dir = dir.path().join("state");
+        let forge = ForgeServer::new(
+            cache_root.clone(),
+            bucket.to_string_lossy().to_string(),
+            AuthMode::None,
+        )
+        .unwrap()
+        .with_github_app_slot(Arc::new(
+            crate::github_mirror::GitHubAppSlot::for_test(
+                state_dir.clone(),
+                base_url.clone(),
+                base_url.clone(),
+            ),
+        ));
+        let harness = harness_with_forge(forge, dir, cache_root);
+        let router = &harness.router;
+
+        // Readers can inspect status; origin derives https for .ts.net hosts.
+        for actor in ["readonly", "workspace:agent-a", "admin"] {
+            let (status, body) = call_simple(
+                router,
+                Method::GET,
+                "/api/github/app",
+                None,
+                &[("x-tandem-as", actor), ("host", "my-forge.ts.net")],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let app: jj_tandem_protocol::forge::GitHubAppStatusResponse =
+                serde_json::from_slice(&body).unwrap();
+            assert!(!app.configured);
+            assert_eq!(app.source, jj_tandem_protocol::forge::GitHubAppSource::None);
+            assert_eq!(
+                app.setup_url.as_deref(),
+                Some("https://my-forge.ts.net/api/github/setup")
+            );
+        }
+
+        // Non-admin callers are forbidden on all mutating/setup GitHub App routes.
+        for actor in ["readonly", "workspace:agent-a"] {
+            for (method, uri, body) in [
+                (Method::GET, "/api/github/setup", None),
+                (Method::GET, "/api/github/callback?code=abc&state=xyz", None),
+                (Method::GET, "/api/github/installed?installation_id=777", None),
+                (Method::DELETE, "/api/github/app", None),
+                (
+                    Method::POST,
+                    "/api/repos/demo/import-github",
+                    Some(serde_json::json!({ "owner": "acme", "repo": "demo" })),
+                ),
+            ] {
+                let (status, _) =
+                    call_simple(router, method.clone(), uri, body, &[("x-tandem-as", actor)])
+                        .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} as {actor}");
+            }
+        }
+
+        // Admin starts manifest flow; form contains escaped action URL and manifest JSON.
+        let (status, headers, body) = call(
+            router,
+            build_request(
+                Method::GET,
+                "/api/github/setup?org=acme&name=My!Forge",
+                None,
+                &[
+                    ("x-forwarded-host", "forge.example.test, proxy.internal"),
+                    ("x-forwarded-proto", "https"),
+                ],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        let action_start = html.find("action=\"").unwrap() + 8;
+        let action_end = html[action_start..].find('"').unwrap() + action_start;
+        let action_url = unescape_html_attr(&html[action_start..action_end]);
+        assert!(action_url.starts_with(&format!(
+            "{base_url}/organizations/acme/settings/apps/new?state="
+        )));
+        let state = action_url.split("state=").nth(1).unwrap().to_string();
+        let manifest_start = html.find("name=\"manifest\" value=\"").unwrap() + 23;
+        let manifest_end = html[manifest_start..].find('"').unwrap() + manifest_start;
+        let manifest: serde_json::Value =
+            serde_json::from_str(&unescape_html_attr(&html[manifest_start..manifest_end]))
+                .unwrap();
+        assert_eq!(manifest["name"], "MyForge");
+        assert_eq!(manifest["url"], "https://forge.example.test");
+
+        // Callback exchanges code and redirects 303 to install_url.
+        let (status, headers, _) = call(
+            router,
+            build_request(
+                Method::GET,
+                &format!("/api/github/callback?code=cb-code-1&state={state}"),
+                None,
+                &[],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers[header::LOCATION],
+            format!("{base_url}/apps/tandem-test/installations/new")
+        );
+        assert_eq!(conversion_hits.load(Ordering::Acquire), 1);
+
+        // Reused state is rejected with 400.
+        let (status, _) = call_simple(
+            router,
+            Method::GET,
+            &format!("/api/github/callback?code=cb-code-1&state={state}"),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Installed callback verifies installation and renders commands.
+        let (status, headers, body) = call(
+            router,
+            build_request(
+                Method::GET,
+                "/api/github/installed?installation_id=777&setup_action=install",
+                None,
+                &[("host", "my-forge.ts.net")],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        let installed_html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(installed_html.contains("Tandem Test"));
+        assert!(installed_html.contains("6060"));
+        assert!(installed_html.contains("777"));
+        assert!(installed_html.contains("td repo import --server https://my-forge.ts.net github:&lt;owner&gt;/&lt;repo&gt; --mirror"));
+        assert!(installed_html.contains("td repo mirror set --server https://my-forge.ts.net --repo &lt;name&gt; &lt;owner&gt;/&lt;repo&gt;"));
+        assert_eq!(install_hits.load(Ordering::Acquire), 1);
+
+        let (status, body) =
+            call_simple(router, Method::GET, "/api/github/app", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let app: jj_tandem_protocol::forge::GitHubAppStatusResponse =
+            serde_json::from_slice(&body).unwrap();
+        assert!(app.configured);
+        assert_eq!(
+            app.source,
+            jj_tandem_protocol::forge::GitHubAppSource::Manifest
+        );
+        assert_eq!(app.app_id, Some(6060));
+        assert_eq!(app.default_installation_id, Some(777));
+
+        // Disconnect returns 204, then 404.
+        let (status, _) =
+            call_simple(router, Method::DELETE, "/api/github/app", None, &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) =
+            call_simple(router, Method::DELETE, "/api/github/app", None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Env-managed slot returns 409 Conflict on setup, callback, and disconnect.
+        let env_dir = tempfile::tempdir().unwrap();
+        let env_auth = Arc::new(
+            crate::github_mirror::GitHubAppAuth::from_config(
+                crate::github_mirror::GitHubAppConfig {
+                    app_id: 9090,
+                    private_key_pem: generate_test_rsa_pem(),
+                    default_installation_id: None,
+                    api_base: base_url.clone(),
+                    web_base: base_url,
+                },
+            )
+            .unwrap(),
+        );
+        let env_forge = ForgeServer::new(
+            env_dir.path().join("cache"),
+            env_dir.path().join("bucket").to_string_lossy().to_string(),
+            AuthMode::None,
+        )
+        .unwrap()
+        .with_github_app(Some(env_auth));
+        let env_router = super::router(Arc::new(env_forge));
+        for (method, uri) in [
+            (Method::GET, "/api/github/setup"),
+            (Method::GET, "/api/github/callback?code=c&state=s"),
+            (Method::DELETE, "/api/github/app"),
+        ] {
+            let (status, _) = call_simple(&env_router, method.clone(), uri, None, &[]).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method} {uri}");
+        }
+
+        mock_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_github_with_mirror_imports_exact_bytes_and_seeds_synced_status() {
+        use axum::routing::post as axum_post;
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine as _;
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (work_repo, expected_bytes, tip) = create_source_git(temp.path());
+        let bare_repo = temp.path().join("acme-demo.git");
+        let clone_out = Command::new("git")
+            .args(["clone", "--bare", "-q"])
+            .arg(&work_repo)
+            .arg(&bare_repo)
+            .output()
+            .expect("create bare source repo");
+        assert!(clone_out.status.success());
+
+        let pem = generate_test_rsa_pem();
+        let token = "ghs_import_mirror_secret_token_42".to_string();
+        let expected_b64 = BASE64_STANDARD.encode(format!("x-access-token:{token}"));
+        let push_hits = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct SmartGitMock {
+            bare_repo: PathBuf,
+            token: String,
+            expected_b64: String,
+            push_hits: Arc<AtomicUsize>,
+        }
+
+        #[derive(Deserialize)]
+        struct GitServiceQuery {
+            service: Option<String>,
+        }
+
+        fn check_auth(headers: &HeaderMap, expected_b64: &str) -> Result<(), Response> {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != format!("basic {expected_b64}") {
+                return Err((StatusCode::UNAUTHORIZED, "bad auth").into_response());
+            }
+            Ok(())
+        }
+
+        let mock_state = SmartGitMock {
+            bare_repo,
+            token: token.clone(),
+            expected_b64: expected_b64.clone(),
+            push_hits: Arc::clone(&push_hits),
+        };
+        let mock_router = Router::new()
+            .route(
+                "/repos/{owner}/{repo}/installation",
+                get(|AxumPath((owner, repo)): AxumPath<(String, String)>| async move {
+                    assert_eq!(owner, "acme");
+                    assert_eq!(repo, "demo");
+                    Json(serde_json::json!({ "id": 4242 }))
+                }),
+            )
+            .route(
+                "/app/installations/{id}/access_tokens",
+                axum_post(
+                    |State(state): State<SmartGitMock>, AxumPath(id): AxumPath<u64>| async move {
+                        assert_eq!(id, 4242);
+                        let expires_at =
+                            (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3600))
+                                .to_string();
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "token": state.token,
+                                "expires_at": expires_at,
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/{owner}/{repo_git}/info/refs",
+                get(
+                    |State(state): State<SmartGitMock>,
+                     Query(query): Query<GitServiceQuery>,
+                     headers: HeaderMap| async move {
+                        if let Err(resp) = check_auth(&headers, &state.expected_b64) {
+                            return resp;
+                        }
+                        let service = query.service.expect("service query param");
+                        let subcmd = service.strip_prefix("git-").expect("git- prefix");
+                        let output = Command::new("git")
+                            .arg(subcmd)
+                            .arg("--stateless-rpc")
+                            .arg("--advertise-refs")
+                            .arg(&state.bare_repo)
+                            .output()
+                            .expect("git advertise-refs");
+                        assert!(output.status.success());
+                        let announce = format!("# service={service}\n");
+                        let mut payload = format!("{:04x}", announce.len() + 4).into_bytes();
+                        payload.extend_from_slice(announce.as_bytes());
+                        payload.extend_from_slice(b"0000");
+                        payload.extend_from_slice(&output.stdout);
+                        (
+                            [(
+                                header::CONTENT_TYPE,
+                                format!("application/x-{service}-advertisement"),
+                            )],
+                            payload,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/{owner}/{repo_git}/git-upload-pack",
+                axum_post(
+                    |State(state): State<SmartGitMock>, headers: HeaderMap, body: Bytes| async move {
+                        if let Err(resp) = check_auth(&headers, &state.expected_b64) {
+                            return resp;
+                        }
+                        let mut child = Command::new("git")
+                            .args(["upload-pack", "--stateless-rpc"])
+                            .arg(&state.bare_repo)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .expect("spawn git upload-pack");
+                        {
+                            use std::io::Write as _;
+                            child.stdin.take().unwrap().write_all(&body).unwrap();
+                        }
+                        let output = child.wait_with_output().unwrap();
+                        assert!(output.status.success());
+                        (
+                            [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
+                            output.stdout,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/{owner}/{repo_git}/git-receive-pack",
+                axum_post(
+                    |State(state): State<SmartGitMock>, headers: HeaderMap, body: Bytes| async move {
+                        if let Err(resp) = check_auth(&headers, &state.expected_b64) {
+                            return resp;
+                        }
+                        state.push_hits.fetch_add(1, Ordering::AcqRel);
+                        let mut child = Command::new("git")
+                            .args(["receive-pack", "--stateless-rpc"])
+                            .arg(&state.bare_repo)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped())
+                            .spawn()
+                            .expect("spawn git receive-pack");
+                        {
+                            use std::io::Write as _;
+                            child.stdin.take().unwrap().write_all(&body).unwrap();
+                        }
+                        let output = child.wait_with_output().unwrap();
+                        assert!(output.status.success());
+                        (
+                            [(header::CONTENT_TYPE, "application/x-git-receive-pack-result")],
+                            output.stdout,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(mock_state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let mock_server = tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        // Unconfigured forge returns 400 naming setup command / env var.
+        let unconfigured = harness();
+        let (status, body) = call_simple(
+            &unconfigured.router,
+            Method::POST,
+            "/api/repos/gh-demo/import-github",
+            Some(serde_json::json!({ "owner": "acme", "repo": "demo" })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err_text = String::from_utf8_lossy(&body);
+        assert!(err_text.contains("td github setup") || err_text.contains("TANDEM_GITHUB_APP_ID"));
+
+        // Configured forge imports repo with mirror enabled.
+        let dir = tempfile::tempdir().unwrap();
+        let cache_root = dir.path().join("cache");
+        let bucket = dir.path().join("bucket");
+        let auth = Arc::new(
+            crate::github_mirror::GitHubAppAuth::from_config(
+                crate::github_mirror::GitHubAppConfig {
+                    app_id: 7171,
+                    private_key_pem: pem,
+                    default_installation_id: None,
+                    api_base: base_url.clone(),
+                    web_base: base_url,
+                },
+            )
+            .unwrap(),
+        );
+        let forge = ForgeServer::new(
+            cache_root.clone(),
+            bucket.to_string_lossy().to_string(),
+            AuthMode::None,
+        )
+        .unwrap()
+        .with_github_app(Some(auth));
+        let harness = harness_with_forge(forge, dir, cache_root);
+        let router = &harness.router;
+
+        // Invalid owner / repo return 400.
+        for payload in [
+            serde_json::json!({ "owner": "bad--owner", "repo": "demo" }),
+            serde_json::json!({ "owner": "acme", "repo": "demo.git" }),
+        ] {
+            let (status, _) = call_simple(
+                router,
+                Method::POST,
+                "/api/repos/gh-demo/import-github",
+                Some(payload),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        let (status, body) = call_simple(
+            router,
+            Method::POST,
+            "/api/repos/gh-demo/import-github",
+            Some(serde_json::json!({
+                "owner": "acme",
+                "repo": "demo",
+                "mirror": true,
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "import-github body: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let imported: ImportGitHubResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(imported.repo.name, "gh-demo");
+        assert!(imported.imported_bookmarks.contains(&"main".to_string()));
+        assert_eq!(imported.head_commit_id.as_deref(), Some(tip.as_str()));
+        let mirror_cfg = imported.mirror.expect("auto-configured mirror");
+        assert_eq!(mirror_cfg.owner, "acme");
+        assert_eq!(mirror_cfg.repo, "demo");
+        assert_eq!(mirror_cfg.installation_id, Some(4242));
+        assert_eq!(mirror_cfg.bookmarks, vec!["main".to_string()]);
+        assert!(mirror_cfg.enabled);
+
+        // Duplicate import returns 409 Conflict.
+        let (status, _) = call_simple(
+            router,
+            Method::POST,
+            "/api/repos/gh-demo/import-github",
+            Some(serde_json::json!({ "owner": "acme", "repo": "demo" })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Exact file bytes match the imported Git commit.
+        let (status, file_bytes) = call_simple(
+            router,
+            Method::GET,
+            "/repos/gh-demo/api/files/hello.txt?rev=main",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(file_bytes.as_ref(), expected_bytes.as_slice());
+
+        // Mirror status starts synced with main == head commit ID.
+        let (status, mirror_body) = call_simple(
+            router,
+            Method::GET,
+            "/repos/gh-demo/api/mirror/github",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mirror_resp: jj_tandem_protocol::forge::GitHubMirrorResponse =
+            serde_json::from_slice(&mirror_body).unwrap();
+        assert!(mirror_resp.app_configured);
+        let mirror_status = mirror_resp.status.expect("seeded mirror status");
+        assert_eq!(mirror_status.state, MirrorSyncState::Synced);
+        assert_eq!(
+            mirror_status.pushed_refs.get("main").map(String::as_str),
+            Some(tip.as_str())
+        );
+
+        // Background sync skips immediately without pushing because initial status is synced.
+        assert_eq!(harness.forge.sync_due_mirrors().await, 0);
+        assert_eq!(push_hits.load(Ordering::Acquire), 0);
+
+        // Verify zero secrets in bucket JSON files.
+        for key in [
+            "_forge/catalog.json",
+            "repos/gh-demo/mirror/github.json",
+            "repos/gh-demo/mirror/status.json",
+        ] {
+            let bytes = harness.forge.bucket.get(key).unwrap().expect(key);
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(&token), "{key} leaked token");
+            assert!(!text.contains(&expected_b64), "{key} leaked auth header");
+            assert!(!text.contains("PRIVATE KEY"), "{key} leaked private key");
+        }
+
+        mock_server.abort();
     }
 }

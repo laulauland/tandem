@@ -20,6 +20,7 @@ if [ -e "${ENV_FILE}" ]; then
 else
   echo "No ${ENV_FILE} found; copy deploy/self-hosted/host.env.example to ${ENV_FILE} with mode 0600."
 fi
+echo "Persistent host state (/var/lib/tandem) is managed by systemd StateDirectory=tandem."
 
 if [ -S "${TAILSCALE_SOCKET}" ]; then
   if [ -r "${TAILSCALE_SOCKET}" ] && [ -w "${TAILSCALE_SOCKET}" ]; then

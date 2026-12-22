@@ -5,18 +5,23 @@
 //! bucket state, or logs).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use ring::rand::SystemRandom;
+use jj_tandem_protocol::forge::{
+    validate_github_owner, GitHubAppSource, GitHubAppStatusResponse,
+};
+use jj_tandem_protocol::hex::to_hex;
+use jj_tandem_repository::InvalidRequest;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::rsa::KeyPair;
 use ring::signature::{KeyPair as _, RSA_PKCS1_SHA256};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_GITHUB_WEB_BASE: &str = "https://github.com";
@@ -26,8 +31,13 @@ const TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(300);
 const DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BODY_BYTES: usize = 512;
+const MANIFEST_STATE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_PENDING_MANIFESTS: usize = 32;
+const MAX_APP_NAME_LEN: usize = 34;
+const GITHUB_APP_PEM_FILE: &str = "github-app.pem";
+const GITHUB_APP_META_FILE: &str = "github-app.json";
 
-/// Error returned when a GitHub API request or `git push` fails.
+/// Error returned when a GitHub API request or `git` subprocess fails.
 ///
 /// The wrapped message is already redacted of any JWT, installation token, or
 /// base64-encoded authorization header.
@@ -41,6 +51,38 @@ impl std::fmt::Display for MirrorPushError {
 }
 
 impl std::error::Error for MirrorPushError {}
+
+/// Error returned when a manifest setup or disconnect action conflicts with
+/// environment-managed GitHub App credentials.
+#[derive(Debug, Clone)]
+pub struct ManifestConflictError(pub String);
+
+impl std::fmt::Display for ManifestConflictError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ManifestConflictError {}
+
+/// Non-secret metadata persisted at `<state_dir>/github-app.json`.
+///
+/// Private keys, client secrets, and webhook secrets are never stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubAppMetadata {
+    pub app_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_installation_id: Option<u64>,
+    #[serde(default)]
+    pub configured_at: u64,
+}
 
 /// Server-wide GitHub App credentials loaded from environment variables.
 #[derive(Clone)]
@@ -158,11 +200,11 @@ struct CachedToken {
     expires_at: Instant,
 }
 
-/// Reusable GitHub App signer, installation-token cache, and Git push runner.
+/// Reusable GitHub App signer, installation-token cache, and Git runner.
 pub struct GitHubAppAuth {
     app_id: u64,
     key_pair: KeyPair,
-    default_installation_id: Option<u64>,
+    default_installation_id: Mutex<Option<u64>>,
     api_base: String,
     web_base: String,
     client: reqwest::Client,
@@ -175,7 +217,7 @@ impl std::fmt::Debug for GitHubAppAuth {
         formatter
             .debug_struct("GitHubAppAuth")
             .field("app_id", &self.app_id)
-            .field("default_installation_id", &self.default_installation_id)
+            .field("default_installation_id", &self.default_installation_id())
             .field("api_base", &self.api_base)
             .field("web_base", &self.web_base)
             .finish()
@@ -194,17 +236,26 @@ struct InstallationTokenResponse {
     expires_at: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ManifestConversionResponse {
+    id: u64,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    pem: String,
+}
+
 impl GitHubAppAuth {
     pub fn from_config(config: GitHubAppConfig) -> Result<Self> {
         let key_pair = parse_rsa_private_key_pem(&config.private_key_pem)?;
-        let client = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .context("build GitHub HTTP client")?;
+        let client = build_http_client()?;
         Ok(Self {
             app_id: config.app_id,
             key_pair,
-            default_installation_id: config.default_installation_id,
+            default_installation_id: Mutex::new(config.default_installation_id),
             api_base: config.api_base.trim_end_matches('/').to_string(),
             web_base: config.web_base.trim_end_matches('/').to_string(),
             client,
@@ -215,6 +266,28 @@ impl GitHubAppAuth {
 
     pub fn app_id(&self) -> u64 {
         self.app_id
+    }
+
+    pub fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    pub fn web_base(&self) -> &str {
+        &self.web_base
+    }
+
+    pub fn default_installation_id(&self) -> Option<u64> {
+        *self
+            .default_installation_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn set_default_installation_id(&self, id: Option<u64>) {
+        *self
+            .default_installation_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = id;
     }
 
     pub fn public_key_der(&self) -> &[u8] {
@@ -259,7 +332,7 @@ impl GitHubAppAuth {
         repo: &str,
         override_id: Option<u64>,
     ) -> Result<u64> {
-        if let Some(id) = override_id.or(self.default_installation_id) {
+        if let Some(id) = override_id.or_else(|| self.default_installation_id()) {
             return Ok(id);
         }
         let cache_key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
@@ -445,14 +518,7 @@ impl GitHubAppAuth {
             ))
         })?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = match (stderr.trim(), stdout.trim()) {
-                ("", "") => format!("exited with status {}", output.status),
-                (err, "") => err.to_string(),
-                ("", out) => out.to_string(),
-                (err, out) => format!("{err}\n{out}"),
-            };
+            let detail = format_git_failure(&output);
             let redacted = redact_secrets(&detail, &[token, basic_b64.as_str()]);
             return Err(mirror_error(format!(
                 "git push to {owner}/{repo} failed: {redacted}"
@@ -460,6 +526,737 @@ impl GitHubAppAuth {
         }
         Ok(())
     }
+
+    /// Clone a GitHub repository into a bare directory using env-only auth.
+    pub fn clone_bare_sync(
+        &self,
+        owner: &str,
+        repo: &str,
+        token: &str,
+        dest_bare_dir: &Path,
+    ) -> Result<()> {
+        let remote_url = format!("{}/{owner}/{repo}.git", self.web_base.trim_end_matches('/'));
+        let basic_b64 = BASE64_STANDARD.encode(format!("x-access-token:{token}"));
+        let auth_header = format!("AUTHORIZATION: basic {basic_b64}");
+
+        let mut command = Command::new("git");
+        command
+            .arg("clone")
+            .arg("--bare")
+            .arg("--quiet")
+            .arg(&remote_url)
+            .arg(dest_bare_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "/bin/true")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("http.{remote_url}.extraHeader"))
+            .env("GIT_CONFIG_VALUE_0", &auth_header)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = command.output().map_err(|error| {
+            mirror_error(format!(
+                "spawn git clone of {owner}/{repo} failed: {}",
+                redact_secrets(&error.to_string(), &[token, basic_b64.as_str()])
+            ))
+        })?;
+        if !output.status.success() {
+            let detail = format_git_failure(&output);
+            let redacted = redact_secrets(&detail, &[token, basic_b64.as_str()]);
+            return Err(mirror_error(format!(
+                "git clone of {owner}/{repo} failed: {redacted}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct LoadedGitHubApp {
+    auth: Arc<GitHubAppAuth>,
+    source: GitHubAppSource,
+    metadata: GitHubAppMetadata,
+}
+
+struct PendingManifest {
+    expires_at: Instant,
+    #[allow(dead_code)]
+    org: Option<String>,
+}
+
+/// Hot-swappable server-wide GitHub App credentials slot.
+///
+/// Credentials supplied via `TANDEM_GITHUB_APP_*` take precedence and cannot
+/// be replaced or disconnected through the manifest flow. Manifest-provisioned
+/// credentials persist in `<state_dir>/github-app.pem` and
+/// `<state_dir>/github-app.json` (both mode `0600`).
+pub struct GitHubAppSlot {
+    state_dir: PathBuf,
+    api_base: String,
+    web_base: String,
+    loaded: RwLock<Option<LoadedGitHubApp>>,
+    pending_manifests: Mutex<HashMap<String, PendingManifest>>,
+    client: reqwest::Client,
+}
+
+impl std::fmt::Debug for GitHubAppSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GitHubAppSlot")
+            .field("state_dir", &self.state_dir)
+            .field("api_base", &self.api_base)
+            .field("web_base", &self.web_base)
+            .field("source", &self.source())
+            .finish()
+    }
+}
+
+impl GitHubAppSlot {
+    pub fn empty(state_dir: PathBuf) -> Self {
+        let (api_base, web_base) = env_github_bases(|name| std::env::var(name).ok());
+        Self::with_bases(state_dir, api_base, web_base)
+    }
+
+    pub fn from_auth(auth: Arc<GitHubAppAuth>) -> Self {
+        let api_base = auth.api_base().to_string();
+        let web_base = auth.web_base().to_string();
+        let metadata = GitHubAppMetadata {
+            app_id: auth.app_id(),
+            slug: None,
+            name: None,
+            html_url: None,
+            default_installation_id: auth.default_installation_id(),
+            configured_at: now_unix_secs(),
+        };
+        Self {
+            state_dir: PathBuf::new(),
+            api_base,
+            web_base,
+            loaded: RwLock::new(Some(LoadedGitHubApp {
+                auth,
+                source: GitHubAppSource::Env,
+                metadata,
+            })),
+            pending_manifests: Mutex::new(HashMap::new()),
+            client: build_http_client_infallible(),
+        }
+    }
+
+    pub fn from_env_or_state_dir(state_dir: PathBuf) -> Result<Self> {
+        Self::from_lookup_and_state_dir(state_dir, |name| std::env::var(name).ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(state_dir: PathBuf, api_base: String, web_base: String) -> Self {
+        Self::with_bases(state_dir, api_base, web_base)
+    }
+
+    fn with_bases(state_dir: PathBuf, api_base: String, web_base: String) -> Self {
+        Self {
+            state_dir,
+            api_base: api_base.trim_end_matches('/').to_string(),
+            web_base: web_base.trim_end_matches('/').to_string(),
+            loaded: RwLock::new(None),
+            pending_manifests: Mutex::new(HashMap::new()),
+            client: build_http_client_infallible(),
+        }
+    }
+
+    fn from_lookup_and_state_dir(
+        state_dir: PathBuf,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let (api_base, web_base) = env_github_bases(&lookup);
+        let client = build_http_client()?;
+
+        if let Some(config) = GitHubAppConfig::from_lookup(&lookup)? {
+            let cfg_api_base = config.api_base.clone();
+            let cfg_web_base = config.web_base.clone();
+            let app_id = config.app_id;
+            let default_installation_id = config.default_installation_id;
+            let auth = Arc::new(GitHubAppAuth::from_config(config)?);
+            let metadata = GitHubAppMetadata {
+                app_id,
+                slug: None,
+                name: None,
+                html_url: None,
+                default_installation_id,
+                configured_at: now_unix_secs(),
+            };
+            return Ok(Self {
+                state_dir,
+                api_base: cfg_api_base,
+                web_base: cfg_web_base,
+                loaded: RwLock::new(Some(LoadedGitHubApp {
+                    auth,
+                    source: GitHubAppSource::Env,
+                    metadata,
+                })),
+                pending_manifests: Mutex::new(HashMap::new()),
+                client,
+            });
+        }
+
+        let meta_path = state_dir.join(GITHUB_APP_META_FILE);
+        let pem_path = state_dir.join(GITHUB_APP_PEM_FILE);
+        let loaded = if meta_path.exists() && pem_path.exists() {
+            let meta_bytes = std::fs::read(&meta_path)
+                .with_context(|| format!("read GitHub App metadata {}", meta_path.display()))?;
+            let metadata: GitHubAppMetadata = serde_json::from_slice(&meta_bytes)
+                .with_context(|| format!("decode GitHub App metadata {}", meta_path.display()))?;
+            if metadata.app_id == 0 {
+                bail!("persisted GitHub App metadata has app_id 0");
+            }
+            let private_key_pem = std::fs::read_to_string(&pem_path)
+                .with_context(|| format!("read GitHub App private key {}", pem_path.display()))?;
+            let auth = Arc::new(GitHubAppAuth::from_config(GitHubAppConfig {
+                app_id: metadata.app_id,
+                private_key_pem,
+                default_installation_id: metadata.default_installation_id,
+                api_base: api_base.clone(),
+                web_base: web_base.clone(),
+            })?);
+            Some(LoadedGitHubApp {
+                auth,
+                source: GitHubAppSource::Manifest,
+                metadata,
+            })
+        } else {
+            if meta_path.exists() != pem_path.exists() {
+                tracing::warn!(
+                    state_dir = %state_dir.display(),
+                    meta_exists = meta_path.exists(),
+                    pem_exists = pem_path.exists(),
+                    "incomplete persisted GitHub App state; treating as unconfigured"
+                );
+            }
+            None
+        };
+
+        Ok(Self {
+            state_dir,
+            api_base,
+            web_base,
+            loaded: RwLock::new(loaded),
+            pending_manifests: Mutex::new(HashMap::new()),
+            client,
+        })
+    }
+
+    pub fn current(&self) -> Option<Arc<GitHubAppAuth>> {
+        self.loaded
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.auth))
+    }
+
+    pub fn source(&self) -> GitHubAppSource {
+        self.loaded
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map_or(GitHubAppSource::None, |entry| entry.source)
+    }
+
+    pub fn status(&self, setup_url: Option<String>) -> GitHubAppStatusResponse {
+        let loaded = self
+            .loaded
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        match loaded.as_ref() {
+            Some(entry) => {
+                let install_url = entry
+                    .metadata
+                    .slug
+                    .as_deref()
+                    .filter(|slug| !slug.is_empty())
+                    .map(|slug| format!("{}/apps/{slug}/installations/new", self.web_base));
+                GitHubAppStatusResponse {
+                    configured: true,
+                    source: entry.source,
+                    app_id: Some(entry.metadata.app_id),
+                    slug: entry.metadata.slug.clone(),
+                    name: entry.metadata.name.clone(),
+                    html_url: entry.metadata.html_url.clone(),
+                    install_url,
+                    default_installation_id: entry.auth.default_installation_id(),
+                    setup_url,
+                }
+            }
+            None => GitHubAppStatusResponse {
+                configured: false,
+                source: GitHubAppSource::None,
+                app_id: None,
+                slug: None,
+                name: None,
+                html_url: None,
+                install_url: None,
+                default_installation_id: None,
+                setup_url,
+            },
+        }
+    }
+
+    /// Begin a GitHub App manifest registration flow and return `(action_url, manifest_json)`.
+    pub fn begin_manifest(
+        &self,
+        origin: &str,
+        org: Option<&str>,
+        app_name: Option<&str>,
+    ) -> Result<(String, serde_json::Value)> {
+        if self.source() == GitHubAppSource::Env {
+            return Err(manifest_conflict(
+                "GitHub App is configured via TANDEM_GITHUB_APP_ID environment variables; unset them to use manifest setup",
+            ));
+        }
+
+        let org = org
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(org_name) = org {
+            validate_github_owner(org_name).map_err(invalid_request)?;
+        }
+
+        let mut state_bytes = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut state_bytes)
+            .map_err(|_| anyhow!("generate GitHub App manifest CSRF state failed"))?;
+        let state = to_hex(&state_bytes);
+
+        {
+            let mut pending = self
+                .pending_manifests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            pending.retain(|_, entry| entry.expires_at > now);
+            if pending.len() >= MAX_PENDING_MANIFESTS {
+                if let Some(oldest_key) = pending
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(key, _)| key.clone())
+                {
+                    pending.remove(&oldest_key);
+                }
+            }
+            pending.insert(
+                state.clone(),
+                PendingManifest {
+                    expires_at: now + MANIFEST_STATE_TTL,
+                    org: org.map(str::to_string),
+                },
+            );
+        }
+
+        let origin = origin.trim_end_matches('/');
+        let name = sanitize_app_name(app_name);
+        let action_url = match org {
+            Some(org_name) => format!(
+                "{}/organizations/{org_name}/settings/apps/new?state={state}",
+                self.web_base
+            ),
+            None => format!("{}/settings/apps/new?state={state}", self.web_base),
+        };
+        let manifest = serde_json::json!({
+            "name": name,
+            "url": origin,
+            "redirect_url": format!("{origin}/api/github/callback"),
+            "setup_url": format!("{origin}/api/github/installed"),
+            "hook_attributes": {
+                "url": format!("{origin}/api/github/webhook"),
+                "active": false,
+            },
+            "public": false,
+            "default_permissions": {
+                "contents": "write",
+                "metadata": "read",
+            },
+            "default_events": [],
+        });
+        Ok((action_url, manifest))
+    }
+
+    /// Exchange a GitHub App manifest callback `code` after verifying and consuming `state`.
+    pub async fn complete_manifest_callback(
+        &self,
+        code: &str,
+        state: &str,
+    ) -> Result<GitHubAppStatusResponse> {
+        if self.source() == GitHubAppSource::Env {
+            return Err(manifest_conflict(
+                "GitHub App is configured via TANDEM_GITHUB_APP_ID environment variables; unset them to use manifest setup",
+            ));
+        }
+
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(invalid_request("manifest callback code is required"));
+        }
+        if code.len() > 512
+            || code.bytes().any(|byte| {
+                byte.is_ascii_control()
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b'/' | b'\\' | b'?' | b'#')
+            })
+        {
+            return Err(invalid_request(
+                "manifest callback code contains invalid characters",
+            ));
+        }
+        let state = state.trim();
+        if state.is_empty() {
+            return Err(invalid_request("manifest callback state is required"));
+        }
+
+        {
+            let mut pending = self
+                .pending_manifests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = Instant::now();
+            pending.retain(|_, entry| entry.expires_at > now);
+            if pending.remove(state).is_none() {
+                return Err(invalid_request(
+                    "manifest callback state is invalid, expired, or already used",
+                ));
+            }
+        }
+
+        let url = format!("{}/app-manifests/{code}/conversions", self.api_base);
+        let response = self
+            .client
+            .post(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| {
+                mirror_error(format!(
+                    "GitHub App manifest conversion failed: {}",
+                    redact_secrets(&error.to_string(), &[code])
+                ))
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_error_body(response, &[code]).await;
+            return Err(mirror_error(format!(
+                "GitHub App manifest conversion returned HTTP {status}{body}"
+            )));
+        }
+
+        let parsed: ManifestConversionResponse = response.json().await.map_err(|_| {
+            mirror_error("decode GitHub App manifest conversion response failed".to_string())
+        })?;
+        if parsed.id == 0 {
+            return Err(mirror_error(
+                "GitHub App manifest conversion returned app id 0".to_string(),
+            ));
+        }
+
+        // Validate the PEM before touching disk.
+        let auth = Arc::new(
+            GitHubAppAuth::from_config(GitHubAppConfig {
+                app_id: parsed.id,
+                private_key_pem: parsed.pem.clone(),
+                default_installation_id: None,
+                api_base: self.api_base.clone(),
+                web_base: self.web_base.clone(),
+            })
+            .map_err(|error| {
+                mirror_error(format!(
+                    "GitHub App manifest conversion returned an invalid private key: {error}"
+                ))
+            })?,
+        );
+
+        let metadata = GitHubAppMetadata {
+            app_id: parsed.id,
+            slug: parsed.slug,
+            name: parsed.name,
+            html_url: parsed.html_url,
+            default_installation_id: None,
+            configured_at: now_unix_secs(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .context("encode GitHub App metadata")?;
+
+        {
+            let mut loaded = self
+                .loaded
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            if loaded
+                .as_ref()
+                .is_some_and(|entry| entry.source == GitHubAppSource::Env)
+            {
+                return Err(manifest_conflict(
+                    "GitHub App is configured via TANDEM_GITHUB_APP_ID environment variables",
+                ));
+            }
+            ensure_private_dir(&self.state_dir)?;
+            let pem_path = self.state_dir.join(GITHUB_APP_PEM_FILE);
+            let meta_path = self.state_dir.join(GITHUB_APP_META_FILE);
+            write_secret_file_atomic(&pem_path, parsed.pem.as_bytes())?;
+            if let Err(error) = write_secret_file_atomic(&meta_path, &meta_bytes) {
+                let _ = std::fs::remove_file(&pem_path);
+                return Err(error);
+            }
+            *loaded = Some(LoadedGitHubApp {
+                auth,
+                source: GitHubAppSource::Manifest,
+                metadata,
+            });
+        }
+
+        Ok(self.status(None))
+    }
+
+    /// Verify `installation_id` belongs to the configured App via JWT and record it as default.
+    pub async fn record_installation(
+        &self,
+        installation_id: u64,
+    ) -> Result<GitHubAppStatusResponse> {
+        if installation_id == 0 {
+            return Err(invalid_request("installation_id must be greater than 0"));
+        }
+
+        let auth = self
+            .current()
+            .ok_or_else(|| {
+                invalid_request("GitHub App is not configured; complete setup first")
+            })?;
+
+        let jwt = auth.mint_jwt()?;
+        let url = format!("{}/app/installations/{installation_id}", self.api_base);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&jwt)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| {
+                mirror_error(format!(
+                    "GitHub App installation verification failed: {}",
+                    redact_secrets(&error.to_string(), &[&jwt])
+                ))
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_error_body(response, &[&jwt]).await;
+            return Err(mirror_error(format!(
+                "GitHub App installation verification returned HTTP {status}{body}"
+            )));
+        }
+
+        let parsed: InstallationResponse = response.json().await.map_err(|error| {
+            mirror_error(format!(
+                "decode GitHub App installation response: {}",
+                redact_secrets(&error.to_string(), &[&jwt])
+            ))
+        })?;
+        if parsed.id != installation_id {
+            return Err(mirror_error(format!(
+                "GitHub App installation verification returned id {}, expected {installation_id}",
+                parsed.id
+            )));
+        }
+
+        {
+            let mut loaded = self
+                .loaded
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(entry) = loaded.as_mut() else {
+                return Err(invalid_request(
+                    "GitHub App is not configured; complete setup first",
+                ));
+            };
+            if !Arc::ptr_eq(&entry.auth, &auth) {
+                return Err(invalid_request(
+                    "GitHub App configuration changed while verifying installation; retry",
+                ));
+            }
+            if entry.source == GitHubAppSource::Manifest {
+                let mut updated_meta = entry.metadata.clone();
+                updated_meta.default_installation_id = Some(installation_id);
+                let meta_bytes = serde_json::to_vec_pretty(&updated_meta)
+                    .context("encode GitHub App metadata")?;
+                write_secret_file_atomic(
+                    &self.state_dir.join(GITHUB_APP_META_FILE),
+                    &meta_bytes,
+                )?;
+                entry.metadata = updated_meta;
+            } else {
+                entry.metadata.default_installation_id = Some(installation_id);
+            }
+            entry.auth.set_default_installation_id(Some(installation_id));
+        }
+
+        Ok(self.status(None))
+    }
+
+    /// Remove persisted manifest credentials and clear the in-memory App.
+    pub fn disconnect(&self) -> Result<bool> {
+        let mut loaded = self
+            .loaded
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if loaded
+            .as_ref()
+            .is_some_and(|entry| entry.source == GitHubAppSource::Env)
+        {
+            return Err(manifest_conflict(
+                "GitHub App is configured via TANDEM_GITHUB_APP_ID environment variables; unset them to disconnect",
+            ));
+        }
+
+        for file_name in [GITHUB_APP_PEM_FILE, GITHUB_APP_META_FILE] {
+            let path = self.state_dir.join(file_name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("remove {}", path.display()));
+                }
+            }
+        }
+        Ok(loaded.take().is_some())
+    }
+}
+
+fn env_github_bases(lookup: impl Fn(&str) -> Option<String>) -> (String, String) {
+    let non_empty = |name: &str| {
+        lookup(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let api_base = non_empty("TANDEM_GITHUB_API_BASE")
+        .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let web_base = non_empty("TANDEM_GITHUB_WEB_BASE")
+        .unwrap_or_else(|| DEFAULT_GITHUB_WEB_BASE.to_string())
+        .trim_end_matches('/')
+        .to_string();
+    (api_base, web_base)
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("build GitHub HTTP client")
+}
+
+fn build_http_client_infallible() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn sanitize_app_name(raw: Option<&str>) -> String {
+    let filtered: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-'))
+        .collect();
+    let truncated: String = filtered.trim().chars().take(MAX_APP_NAME_LEN).collect();
+    let cleaned = truncated.trim();
+    if cleaned.is_empty() {
+        "tandem-forge".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn format_git_failure(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match (stderr.trim(), stdout.trim()) {
+        ("", "") => format!("exited with status {}", output.status),
+        (err, "") => err.to_string(),
+        ("", out) => out.to_string(),
+        (err, out) => format!("{err}\n{out}"),
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create state directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("secret file {} has no parent directory", path.display()))?;
+    ensure_private_dir(parent)?;
+    let mut nonce = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow!("generate temporary file nonce failed"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secret");
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        to_hex(&nonce)
+    ));
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp_path)
+            .with_context(|| format!("create temporary file {}", temp_path.display()))?;
+        use std::io::Write as _;
+        file.write_all(bytes)
+            .with_context(|| format!("write temporary file {}", temp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync temporary file {}", temp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", temp_path.display()))?;
+        }
+        std::fs::rename(&temp_path, path)
+            .with_context(|| format!("atomically replace {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn manifest_conflict(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ManifestConflictError(message.into()))
+}
+
+fn invalid_request(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(InvalidRequest(message.into()))
 }
 
 /// Replace every non-empty secret occurrence in `text` with `[REDACTED]`.
@@ -1206,5 +2003,372 @@ mod tests {
         assert!(!body_text.contains(&b64));
 
         mock_server.abort();
+    }
+
+    #[derive(Clone)]
+    struct MockManifestState {
+        public_key_der: Vec<u8>,
+        app_id: u64,
+        installation_id: u64,
+        pem: String,
+        slug: Option<String>,
+        base_url: String,
+        conversion_hits: Arc<AtomicUsize>,
+        install_verify_hits: Arc<AtomicUsize>,
+    }
+
+    async fn mock_manifest_conversion(
+        State(state): State<MockManifestState>,
+        AxumPath(code): AxumPath<String>,
+        headers: HeaderMap,
+    ) -> Response {
+        assert_eq!(code, "valid-manifest-code");
+        assert_eq!(
+            headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()),
+            Some("application/vnd.github+json")
+        );
+        assert_eq!(
+            headers
+                .get("x-github-api-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(GITHUB_API_VERSION)
+        );
+        assert!(headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| ua.starts_with("tandem-forge/")));
+        state.conversion_hits.fetch_add(1, Ordering::AcqRel);
+        Json(serde_json::json!({
+            "id": state.app_id,
+            "slug": state.slug,
+            "name": "My Tandem",
+            "html_url": format!("{}/apps/my-tandem", state.base_url),
+            "pem": state.pem,
+            "client_secret": "SECRET_CLIENT_VALUE",
+            "webhook_secret": "SECRET_WEBHOOK_VALUE",
+        }))
+        .into_response()
+    }
+
+    async fn mock_get_app_installation(
+        State(state): State<MockManifestState>,
+        AxumPath(installation_id): AxumPath<u64>,
+        headers: HeaderMap,
+    ) -> Response {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("Authorization header");
+        let jwt = auth.strip_prefix("Bearer ").expect("Bearer JWT");
+        verify_jwt(jwt, &state.public_key_der, state.app_id);
+        assert_eq!(installation_id, state.installation_id);
+        state.install_verify_hits.fetch_add(1, Ordering::AcqRel);
+        Json(serde_json::json!({ "id": installation_id })).into_response()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn manifest_lifecycle_persists_0600_files_verifies_installation_reloads_and_disconnects() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let (pkcs8_pem, _) = generate_rsa_pems();
+        let key_pair = parse_rsa_private_key_pem(&pkcs8_pem).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let mock_state = MockManifestState {
+            public_key_der: key_pair.public_key().as_ref().to_vec(),
+            app_id: 8844,
+            installation_id: 9911,
+            pem: pkcs8_pem,
+            slug: Some("my-tandem".to_string()),
+            base_url: base_url.clone(),
+            conversion_hits: Arc::new(AtomicUsize::new(0)),
+            install_verify_hits: Arc::new(AtomicUsize::new(0)),
+        };
+        let mock_router = Router::new()
+            .route(
+                "/app-manifests/{code}/conversions",
+                post(mock_manifest_conversion),
+            )
+            .route(
+                "/app/installations/{installation_id}",
+                get(mock_get_app_installation),
+            )
+            .with_state(mock_state.clone());
+        let mock_server = tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let slot = GitHubAppSlot::with_bases(state_dir.clone(), base_url.clone(), base_url.clone());
+        assert_eq!(slot.source(), GitHubAppSource::None);
+        assert!(slot.current().is_none());
+
+        // Invalid org rejected.
+        let err = slot
+            .begin_manifest("https://forge.ts.net", Some("bad--org"), None)
+            .unwrap_err();
+        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+
+        // Sanitization and org action URL.
+        let (action_url, manifest) = slot
+            .begin_manifest(
+                "https://forge.ts.net/",
+                Some("acme"),
+                Some("  My!App@Name-With-More-Than-Thirty-Four-Chars  "),
+            )
+            .unwrap();
+        assert!(action_url.starts_with(&format!("{base_url}/organizations/acme/settings/apps/new?state=")));
+        let state = action_url.split("state=").nth(1).unwrap().to_string();
+        assert_eq!(state.len(), 32);
+        let name = manifest["name"].as_str().unwrap();
+        assert!(name.len() <= 34);
+        assert!(name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-')));
+        assert_eq!(manifest["url"], "https://forge.ts.net");
+        assert_eq!(manifest["redirect_url"], "https://forge.ts.net/api/github/callback");
+        assert_eq!(manifest["setup_url"], "https://forge.ts.net/api/github/installed");
+        assert_eq!(manifest["hook_attributes"]["url"], "https://forge.ts.net/api/github/webhook");
+        assert_eq!(manifest["hook_attributes"]["active"], false);
+        assert_eq!(manifest["public"], false);
+        assert_eq!(manifest["default_permissions"]["contents"], "write");
+        assert_eq!(manifest["default_permissions"]["metadata"], "read");
+        assert_eq!(manifest["default_events"], serde_json::json!([]));
+
+        // Unknown state rejected.
+        let err = slot
+            .complete_manifest_callback("valid-manifest-code", "00000000000000000000000000000000")
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 0);
+
+        // Fallback name when sanitized empty.
+        let (plain_action, plain_manifest) = slot
+            .begin_manifest("https://forge.ts.net", None, Some("!!!"))
+            .unwrap();
+        assert!(plain_action.starts_with(&format!("{base_url}/settings/apps/new?state=")));
+        assert_eq!(plain_manifest["name"], "tandem-forge");
+
+        // Complete callback succeeds and hot-reloads slot.
+        let status = slot
+            .complete_manifest_callback("valid-manifest-code", &state)
+            .await
+            .unwrap();
+        assert!(status.configured);
+        assert_eq!(status.source, GitHubAppSource::Manifest);
+        assert_eq!(status.app_id, Some(8844));
+        assert_eq!(status.slug.as_deref(), Some("my-tandem"));
+        assert_eq!(status.name.as_deref(), Some("My Tandem"));
+        assert_eq!(
+            status.install_url.as_deref(),
+            Some(format!("{base_url}/apps/my-tandem/installations/new").as_str())
+        );
+        assert_eq!(status.default_installation_id, None);
+        assert!(slot.current().is_some());
+        assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 1);
+
+        // Reusing CSRF state fails with InvalidRequest.
+        let err = slot
+            .complete_manifest_callback("valid-manifest-code", &state)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 1);
+
+        // Verify persisted files exist with mode 0600 (state_dir 0700) and zero leaked secrets in JSON.
+        let pem_path = state_dir.join(GITHUB_APP_PEM_FILE);
+        let meta_path = state_dir.join(GITHUB_APP_META_FILE);
+        assert!(pem_path.exists());
+        assert!(meta_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&pem_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let meta_text = std::fs::read_to_string(&meta_path).unwrap();
+        for forbidden in [
+            "PRIVATE KEY",
+            "\"pem\"",
+            "SECRET_CLIENT_VALUE",
+            "SECRET_WEBHOOK_VALUE",
+            "client_secret",
+            "webhook_secret",
+        ] {
+            assert!(
+                !meta_text.contains(forbidden),
+                "github-app.json must not contain {forbidden}"
+            );
+        }
+
+        // Verify installation via JWT and persist default_installation_id.
+        let installed = slot.record_installation(9911).await.unwrap();
+        assert_eq!(installed.default_installation_id, Some(9911));
+        assert_eq!(slot.current().unwrap().default_installation_id(), Some(9911));
+        assert_eq!(mock_state.install_verify_hits.load(Ordering::Acquire), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Reload in a fresh slot from state_dir.
+        let reloaded = GitHubAppSlot::from_lookup_and_state_dir(state_dir.clone(), |key| match key
+        {
+            "TANDEM_GITHUB_API_BASE" => Some(base_url.clone()),
+            "TANDEM_GITHUB_WEB_BASE" => Some(base_url.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(reloaded.source(), GitHubAppSource::Manifest);
+        let reloaded_status = reloaded.status(Some("https://forge.ts.net/api/github/setup".into()));
+        assert!(reloaded_status.configured);
+        assert_eq!(reloaded_status.app_id, Some(8844));
+        assert_eq!(reloaded_status.slug.as_deref(), Some("my-tandem"));
+        assert_eq!(reloaded_status.default_installation_id, Some(9911));
+        let jwt = reloaded.current().unwrap().mint_jwt().unwrap();
+        verify_jwt(&jwt, &mock_state.public_key_der, 8844);
+
+        // Disconnect removes persisted files and clears memory.
+        assert!(reloaded.disconnect().unwrap());
+        assert_eq!(reloaded.source(), GitHubAppSource::None);
+        assert!(reloaded.current().is_none());
+        assert!(!pem_path.exists());
+        assert!(!meta_path.exists());
+        assert!(!reloaded.disconnect().unwrap());
+
+        mock_server.abort();
+    }
+
+    #[tokio::test]
+    async fn manifest_conflicts_with_env_source_and_rejects_bad_pem() {
+        let (pkcs8_pem, _) = generate_rsa_pems();
+        let auth = Arc::new(
+            GitHubAppAuth::from_config(GitHubAppConfig {
+                app_id: 1001,
+                private_key_pem: pkcs8_pem,
+                default_installation_id: None,
+                api_base: "http://127.0.0.1:1".to_string(),
+                web_base: "http://127.0.0.1:1".to_string(),
+            })
+            .unwrap(),
+        );
+        let env_slot = GitHubAppSlot::from_auth(auth);
+        assert_eq!(env_slot.source(), GitHubAppSource::Env);
+        assert!(env_slot
+            .begin_manifest("https://forge.ts.net", None, None)
+            .unwrap_err()
+            .downcast_ref::<ManifestConflictError>()
+            .is_some());
+        assert!(env_slot
+            .complete_manifest_callback("code", "state")
+            .await
+            .unwrap_err()
+            .downcast_ref::<ManifestConflictError>()
+            .is_some());
+        assert!(env_slot
+            .disconnect()
+            .unwrap_err()
+            .downcast_ref::<ManifestConflictError>()
+            .is_some());
+
+        // Invalid PEM from conversion API must fail before writing disk.
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("bad-pem-state");
+        let bad_router = Router::new().route(
+            "/app-manifests/{code}/conversions",
+            post(|| async {
+                Json(serde_json::json!({
+                    "id": 2002,
+                    "slug": "bad-app",
+                    "name": "Bad App",
+                    "pem": "not a valid rsa key"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, bad_router).await.unwrap();
+        });
+        let slot = GitHubAppSlot::with_bases(state_dir.clone(), base_url.clone(), base_url);
+        let (action, _) = slot
+            .begin_manifest("https://forge.ts.net", None, None)
+            .unwrap();
+        let state = action.split("state=").nth(1).unwrap();
+        let err = slot
+            .complete_manifest_callback("bad-code", state)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<MirrorPushError>().is_some());
+        assert!(!state_dir.join(GITHUB_APP_PEM_FILE).exists());
+        assert!(!state_dir.join(GITHUB_APP_META_FILE).exists());
+        assert!(slot.current().is_none());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clone_bare_sync_redacts_token_and_base64_on_failure() {
+        let token = "ghs_clone_secret_token_xyz";
+        let b64 = BASE64_STANDARD.encode(format!("x-access-token:{token}"));
+        let b64_clone = b64.clone();
+        let mock_router = Router::new().route(
+            "/{owner}/{repo_git}/info/refs",
+            get(move || {
+                let b64_inner = b64_clone.clone();
+                async move {
+                    (
+                        StatusCode::FORBIDDEN,
+                        format!("remote denied token={token} auth={b64_inner}"),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let (pkcs8_pem, _) = generate_rsa_pems();
+        let auth = Arc::new(
+            GitHubAppAuth::from_config(GitHubAppConfig {
+                app_id: 3003,
+                private_key_pem: pkcs8_pem,
+                default_installation_id: Some(7),
+                api_base: base_url.clone(),
+                web_base: base_url,
+            })
+            .unwrap(),
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("cloned.git");
+        let err = tokio::task::spawn_blocking(move || {
+            auth.clone_bare_sync("acme", "demo", token, &dest)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.downcast_ref::<MirrorPushError>().is_some());
+        let message = format!("{err:#}");
+        assert!(message.contains("[REDACTED]"));
+        assert!(!message.contains(token));
+        assert!(!message.contains(&b64));
+        server.abort();
     }
 }

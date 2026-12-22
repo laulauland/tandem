@@ -663,6 +663,20 @@ test(
     expect(compactDenied).toBeInstanceOf(TandemApiError);
     expect((compactDenied as TandemApiError).status).toBe(403);
 
+    const appStatus = await admin.githubAppStatus();
+    expect(appStatus.configured).toBe(false);
+    expect(appStatus.source).toBe("none");
+    expect(typeof appStatus.setupUrl).toBe("string");
+
+    let disconnectDenied: unknown = null;
+    try {
+      await readonly.disconnectGithubApp();
+    } catch (error) {
+      disconnectDenied = error;
+    }
+    expect(disconnectDenied).toBeInstanceOf(TandemApiError);
+    expect((disconnectDenied as TandemApiError).status).toBe(403);
+
     const initialMirror = await adminRepo.githubMirror();
     expect(typeof initialMirror.appConfigured).toBe("boolean");
     expect(initialMirror.config).toBeUndefined();

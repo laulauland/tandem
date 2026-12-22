@@ -74,6 +74,234 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
+            "/api/github/app": {
+                "get": {
+                    "operationId": "getGitHubApp",
+                    "summary": "Read server-wide GitHub App connection status",
+                    "responses": {
+                        "200": {
+                            "description": "GitHub App status",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/GitHubAppStatusResponse"}
+                                }
+                            }
+                        },
+                        "401": {
+                            "description": "Authentication failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                },
+                "delete": {
+                    "operationId": "disconnectGitHubApp",
+                    "summary": "Disconnect a manifest-configured GitHub App",
+                    "responses": {
+                        "204": {"description": "GitHub App disconnected"},
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "404": {
+                            "description": "GitHub App is not configured",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "GitHub App is managed by environment variables",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/github/setup": {
+                "get": {
+                    "operationId": "githubAppSetup",
+                    "summary": "Render the auto-submitting GitHub App manifest registration form",
+                    "parameters": [
+                        {
+                            "name": "org",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "name",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "HTML manifest form page",
+                            "content": {
+                                "text/html": {
+                                    "schema": {"type": "string"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid organization name",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "GitHub App is managed by environment variables",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/github/callback": {
+                "get": {
+                    "operationId": "githubAppCallback",
+                    "summary": "Complete GitHub App manifest registration callback",
+                    "parameters": [
+                        {
+                            "name": "code",
+                            "in": "query",
+                            "required": true,
+                            "schema": {"type": "string"}
+                        },
+                        {
+                            "name": "state",
+                            "in": "query",
+                            "required": true,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Connected confirmation page when no install URL is available",
+                            "content": {
+                                "text/html": {
+                                    "schema": {"type": "string"}
+                                }
+                            }
+                        },
+                        "303": {
+                            "description": "Redirect to GitHub App installation page"
+                        },
+                        "400": {
+                            "description": "Missing code or invalid/expired/reused state",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "GitHub App is managed by environment variables",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "502": {
+                            "description": "GitHub API conversion failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/github/installed": {
+                "get": {
+                    "operationId": "githubAppInstalled",
+                    "summary": "Verify and record the default GitHub App installation ID",
+                    "parameters": [
+                        {
+                            "name": "installation_id",
+                            "in": "query",
+                            "required": true,
+                            "schema": {"type": "integer", "minimum": 1}
+                        },
+                        {
+                            "name": "setup_action",
+                            "in": "query",
+                            "required": false,
+                            "schema": {"type": "string"}
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "HTML confirmation page",
+                            "content": {
+                                "text/html": {
+                                    "schema": {"type": "string"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Missing or invalid installation_id or unconfigured App",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "502": {
+                            "description": "GitHub API installation verification failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             "/api/repos": {
                 "get": {
                     "operationId": "listRepos",
@@ -303,6 +531,70 @@ const OPENAPI_JSON: &str = r##"{
                         },
                         "409": {
                             "description": "Repository already exists",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/repos/{name}/import-github": {
+                "parameters": [
+                    {
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": {"type": "string"}
+                    }
+                ],
+                "post": {
+                    "operationId": "importGitHubRepo",
+                    "summary": "Import a repository from GitHub using the configured GitHub App",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/ImportGitHubRequest"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Repository imported",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ImportGitHubResponse"}
+                                }
+                            }
+                        },
+                        "400": {
+                            "description": "Invalid request or GitHub App is not configured",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Admin authority required",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "409": {
+                            "description": "Repository already exists",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "502": {
+                            "description": "GitHub API or git clone failed",
                             "content": {
                                 "application/json": {
                                     "schema": {"$ref": "#/components/schemas/ErrorBody"}
@@ -2032,6 +2324,59 @@ const OPENAPI_JSON: &str = r##"{
                         },
                         "skipped": {"type": "boolean"},
                         "status": {"$ref": "#/components/schemas/MirrorSyncStatus"}
+                    }
+                },
+                "GitHubAppSource": {
+                    "type": "string",
+                    "enum": ["none", "env", "manifest"]
+                },
+                "GitHubAppStatusResponse": {
+                    "type": "object",
+                    "required": ["configured", "source"],
+                    "properties": {
+                        "configured": {"type": "boolean"},
+                        "source": {"$ref": "#/components/schemas/GitHubAppSource"},
+                        "appId": {"type": ["integer", "null"], "minimum": 1},
+                        "slug": {"type": ["string", "null"]},
+                        "name": {"type": ["string", "null"]},
+                        "htmlUrl": {"type": ["string", "null"]},
+                        "installUrl": {"type": ["string", "null"]},
+                        "defaultInstallationId": {"type": ["integer", "null"], "minimum": 1},
+                        "setupUrl": {"type": ["string", "null"]}
+                    }
+                },
+                "ImportGitHubRequest": {
+                    "type": "object",
+                    "required": ["owner", "repo"],
+                    "properties": {
+                        "owner": {"type": "string"},
+                        "repo": {"type": "string"},
+                        "branch": {"type": ["string", "null"]},
+                        "installationId": {"type": ["integer", "null"], "minimum": 1},
+                        "mirror": {"type": "boolean", "default": false},
+                        "bookmarks": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"}
+                        },
+                        "force": {"type": "boolean", "default": false}
+                    }
+                },
+                "ImportGitHubResponse": {
+                    "type": "object",
+                    "required": ["repo", "importedBookmarks", "headCommitId"],
+                    "properties": {
+                        "repo": {"$ref": "#/components/schemas/RepoSummary"},
+                        "importedBookmarks": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        },
+                        "headCommitId": {"type": ["string", "null"]},
+                        "mirror": {
+                            "oneOf": [
+                                {"$ref": "#/components/schemas/GitHubMirrorConfig"},
+                                {"type": "null"}
+                            ]
+                        }
                     }
                 }
             }

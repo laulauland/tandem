@@ -69,6 +69,8 @@ for await (const event of adminRepo.events(controller.signal)) {
 
 `repo.storageStats()` returns checkpoint and segment statistics, `repo.compact({ gc: true })` compacts storage with mark-before-sweep garbage collection, and `repo.exportGitBundle({ rev, branch })` downloads a portable Git bundle.
 
+`client.githubAppStatus()` inspects the GitHub App connection, `client.disconnectGithubApp()` removes it, and `client.importGithub(name, request)` imports a GitHub repository (optionally enabling push mirroring).
+
 `repo.githubMirror()`, `repo.setGithubMirror(config)`, `repo.deleteGithubMirror()`, and `repo.syncGithubMirror({ force })` inspect, configure, remove, and trigger the GitHub push mirror for the repository.
 
 ## Checks

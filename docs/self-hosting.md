@@ -160,27 +160,31 @@ td checks report --server https://forge.tailnet.ts.net/project \
 
 ## Mirror repositories to GitHub
 
-To enable one-way push mirroring from Tandem to GitHub, create a private GitHub
-App with **Repository permissions -> Contents: Read and write**, generate a
-private key (`.pem`), and install the App on your account or organization.
-
-Save the key at `/etc/tandem/github-app.pem` with mode `0600` owned by
-`tandem`, then configure `/etc/tandem/host.env` and restart `tandem`:
-
-```dotenv
-TANDEM_GITHUB_APP_ID=123456
-TANDEM_GITHUB_APP_PRIVATE_KEY_PATH=/etc/tandem/github-app.pem
-# Optional:
-# TANDEM_GITHUB_APP_INSTALLATION_ID=12345678
-# TANDEM_MIRROR_INTERVAL_SECS=30
-```
-
-The private key and minted installation tokens remain on the host and are never
-stored in the bucket.
-
-Configure and operate per-repository mirrors with `td repo mirror`:
+Connect a per-instance private GitHub App with one-click setup:
 
 ```bash
+td github setup --server https://forge.tailnet.ts.net
+```
+
+Open the setup URL, click **Create GitHub App**, and install the App on your
+account or organization. The flow stays private on your tailnet with no public
+webhook endpoint. Tandem saves `github-app.pem` and `github-app.json` under
+`/var/lib/tandem` (mode `0600`, managed by systemd `StateDirectory=tandem` or
+overridden via `TANDEM_STATE_DIR`); the private key and minted installation
+tokens are never stored in the bucket.
+
+Inspect or disconnect the App with:
+
+```bash
+td github status --server https://forge.tailnet.ts.net
+td github disconnect --server https://forge.tailnet.ts.net
+```
+
+Import a GitHub repository and enable mirroring in one step, or configure a
+mirror on an existing Tandem repository:
+
+```bash
+td repo import --server https://forge.tailnet.ts.net github:<owner>/<repo> --mirror
 td repo mirror set --server https://forge.tailnet.ts.net/project my-org/project --bookmark main
 td repo mirror status --server https://forge.tailnet.ts.net/project
 td repo mirror sync --server https://forge.tailnet.ts.net/project
@@ -190,6 +194,23 @@ td repo mirror remove --server https://forge.tailnet.ts.net/project
 Mirrors default to the `main` bookmark and perform one-way Tandem → GitHub
 pushes (non-force by default). Removing a mirror stops mirroring and does not
 delete the GitHub repository.
+
+As an optional declarative override, you can instead create a private GitHub
+App manually with **Repository permissions -> Contents: Read and write**, save
+its `.pem` key at `/etc/tandem/github-app.pem` (mode `0600`, owned by
+`tandem`), configure `/etc/tandem/host.env`, and restart `tandem`:
+
+```dotenv
+TANDEM_GITHUB_APP_ID=123456
+TANDEM_GITHUB_APP_PRIVATE_KEY_PATH=/etc/tandem/github-app.pem
+# Optional:
+# TANDEM_GITHUB_APP_INSTALLATION_ID=12345678
+# TANDEM_MIRROR_INTERVAL_SECS=30
+```
+
+When `TANDEM_GITHUB_APP_*` environment variables are set, they take precedence
+over `/var/lib/tandem` and must be unset before using `td github setup` or
+`td github disconnect`.
 
 ## Try a local S3 instance in Docker
 

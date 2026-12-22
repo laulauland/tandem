@@ -19,7 +19,8 @@ use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
 use jj_tandem_protocol::{
     forge::{
         CheckRun, CompactRequest, CompactResponse, CreateRepoRequest, DescribeRequest,
-        DiffResponse, GitHubMirrorResponse, ImportLocalGitRequest, ImportLocalGitResponse,
+        DiffResponse, GitHubAppStatusResponse, GitHubMirrorResponse, ImportGitHubRequest,
+        ImportGitHubResponse, ImportLocalGitRequest, ImportLocalGitResponse,
         LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse,
         ListReposResponse, ListWorkspacesResponse, LogResponse, MirrorSyncRequest,
         MirrorSyncResponse, NewCommitRequest, PrefetchTreeRequest, RebaseRequest,
@@ -1475,6 +1476,56 @@ pub fn forge_import_local_git(
     .json(&body);
     let response = forge_check(request, server_addr, "import local git repository")?;
     response.json().context("decode import-local response")
+}
+
+pub fn forge_github_app_status(
+    server_addr: &str,
+    as_identity: Option<&str>,
+) -> Result<GitHubAppStatusResponse> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let request = forge_request(
+        &http,
+        reqwest::Method::GET,
+        format!("{}/api/github/app", target.base_url()),
+        as_identity,
+    );
+    let response = forge_check(request, server_addr, "github app status")?;
+    response
+        .json()
+        .context("decode github app status response")
+}
+
+pub fn forge_github_app_disconnect(server_addr: &str, as_identity: Option<&str>) -> Result<()> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+    let request = forge_request(
+        &http,
+        reqwest::Method::DELETE,
+        format!("{}/api/github/app", target.base_url()),
+        as_identity,
+    );
+    forge_check(request, server_addr, "disconnect github app")?;
+    Ok(())
+}
+
+pub fn forge_import_github(
+    server_addr: &str,
+    name: &str,
+    req: &ImportGitHubRequest,
+    as_identity: Option<&str>,
+) -> Result<ImportGitHubResponse> {
+    let target = ConnectorTarget::parse(server_addr)?;
+    let http = build_http_client(Some(BUNDLE_TIMEOUT))?;
+    let request = forge_request(
+        &http,
+        reqwest::Method::POST,
+        format!("{}/api/repos/{name}/import-github", target.base_url()),
+        as_identity,
+    )
+    .json(req);
+    let response = forge_check(request, server_addr, "import github repository")?;
+    response.json().context("decode import-github response")
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -3425,5 +3476,173 @@ mod tests {
         assert_eq!(requests[0].method, "PUT");
         assert_eq!(requests[1].method, "DELETE");
         assert_eq!(requests[2].method, "POST");
+    }
+
+    #[test]
+    fn forge_github_app_status_gets_with_identity_and_propagates_403() {
+        use jj_tandem_protocol::forge::GitHubAppSource;
+
+        let expected = GitHubAppStatusResponse {
+            configured: true,
+            source: GitHubAppSource::Manifest,
+            app_id: Some(12345),
+            slug: Some("tandem-dev".to_string()),
+            name: Some("Tandem Dev".to_string()),
+            html_url: Some("https://github.com/apps/tandem-dev".to_string()),
+            install_url: Some("https://github.com/apps/tandem-dev/installations/new".to_string()),
+            default_installation_id: Some(67890),
+            setup_url: Some("http://127.0.0.1:8080/github/setup".to_string()),
+        };
+        let server = ForgeServer::start(HashMap::from([(
+            ("GET".to_string(), "/api/github/app".to_string()),
+            (200, serde_json::to_vec(&expected).unwrap()),
+        )]));
+
+        let actual = forge_github_app_status(&server.addr, Some("admin")).unwrap();
+        assert_eq!(actual, expected);
+        let requests = server.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/api/github/app");
+        assert_eq!(requests[0].identity.as_deref(), Some("admin"));
+
+        let forbidden_server = ForgeServer::start(HashMap::from([(
+            ("GET".to_string(), "/api/github/app".to_string()),
+            (
+                403,
+                br#"{"error":"admin required to read github app status"}"#.to_vec(),
+            ),
+        )]));
+        let err = forge_github_app_status(&forbidden_server.addr, Some("readonly"))
+            .expect_err("403 github app status");
+        let message = format!("{err:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(
+            message.contains("admin required to read github app status"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn forge_github_app_disconnect_accepts_200_and_204_and_propagates_errors() {
+        for (status, body) in [(200, b"{}".to_vec()), (204, Vec::new())] {
+            let server = ForgeServer::start(HashMap::from([(
+                ("DELETE".to_string(), "/api/github/app".to_string()),
+                (status, body),
+            )]));
+
+            forge_github_app_disconnect(&server.addr, Some("admin")).unwrap();
+            let requests = server.take_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "DELETE");
+            assert_eq!(requests[0].path, "/api/github/app");
+            assert_eq!(requests[0].identity.as_deref(), Some("admin"));
+        }
+
+        for (status, error_text) in [
+            (403, "admin required to disconnect github app"),
+            (409, "github app is managed by environment"),
+        ] {
+            let server = ForgeServer::start(HashMap::from([(
+                ("DELETE".to_string(), "/api/github/app".to_string()),
+                (
+                    status,
+                    serde_json::to_vec(&serde_json::json!({ "error": error_text })).unwrap(),
+                ),
+            )]));
+
+            let err = forge_github_app_disconnect(&server.addr, Some("readonly"))
+                .expect_err("disconnect error");
+            let message = format!("{err:#}");
+            assert!(message.contains(&status.to_string()), "{message}");
+            assert!(message.contains(error_text), "{message}");
+            let requests = server.take_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "DELETE");
+            assert_eq!(requests[0].path, "/api/github/app");
+            assert_eq!(requests[0].identity.as_deref(), Some("readonly"));
+        }
+    }
+
+    #[test]
+    fn forge_import_github_posts_json_with_identity_and_propagates_errors() {
+        use jj_tandem_protocol::forge::GitHubMirrorConfig;
+
+        let req = ImportGitHubRequest {
+            owner: "acme".to_string(),
+            repo: "tandem".to_string(),
+            branch: Some("main".to_string()),
+            installation_id: Some(77),
+            mirror: true,
+            bookmarks: Some(vec!["main".to_string(), "release".to_string()]),
+            force: true,
+        };
+        let expected = ImportGitHubResponse {
+            repo: RepoSummary {
+                name: "demo".to_string(),
+                description: None,
+                created_at: 99,
+            },
+            imported_bookmarks: vec!["main".to_string()],
+            head_commit_id: Some("aa".repeat(20)),
+            mirror: Some(GitHubMirrorConfig {
+                owner: "acme".to_string(),
+                repo: "tandem".to_string(),
+                installation_id: Some(77),
+                bookmarks: vec!["main".to_string(), "release".to_string()],
+                force: true,
+                enabled: true,
+                updated_at: 100,
+            }),
+        };
+
+        for status in [200, 201] {
+            let server = ForgeServer::start(HashMap::from([(
+                (
+                    "POST".to_string(),
+                    "/api/repos/demo/import-github".to_string(),
+                ),
+                (status, serde_json::to_vec(&expected).unwrap()),
+            )]));
+
+            let actual = forge_import_github(&server.addr, "demo", &req, Some("admin")).unwrap();
+            assert_eq!(actual, expected);
+            let requests = server.take_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, "/api/repos/demo/import-github");
+            assert_eq!(requests[0].identity.as_deref(), Some("admin"));
+            let sent: ImportGitHubRequest = serde_json::from_str(&requests[0].body).unwrap();
+            assert_eq!(sent, req);
+            let sent_json: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+            assert_eq!(sent_json["installationId"], serde_json::json!(77));
+        }
+
+        for (status, error_text) in [
+            (403, "admin required to import github repository"),
+            (409, "repository demo already exists"),
+        ] {
+            let server = ForgeServer::start(HashMap::from([(
+                (
+                    "POST".to_string(),
+                    "/api/repos/demo/import-github".to_string(),
+                ),
+                (
+                    status,
+                    serde_json::to_vec(&serde_json::json!({ "error": error_text })).unwrap(),
+                ),
+            )]));
+
+            let err = forge_import_github(&server.addr, "demo", &req, Some("readonly"))
+                .expect_err("import github error");
+            let message = format!("{err:#}");
+            assert!(message.contains(&status.to_string()), "{message}");
+            assert!(message.contains(error_text), "{message}");
+            let requests = server.take_requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, "/api/repos/demo/import-github");
+            assert_eq!(requests[0].identity.as_deref(), Some("readonly"));
+        }
     }
 }
