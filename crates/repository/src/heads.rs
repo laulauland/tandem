@@ -19,12 +19,8 @@ impl Repository {
     /// The merge is not made a head. jj's `load_at_head` would do that, but
     /// here it would let a read, or a publish that then fails, change the live
     /// heads ahead of the bucket. A publish on top of the merge replaces the
-    /// merged heads itself, so `load_heads` returns them too.
+    /// merged heads itself.
     pub(super) fn load_head_repo(&self) -> Result<Arc<ReadonlyRepo>> {
-        Ok(self.load_heads()?.1)
-    }
-
-    pub(super) fn load_heads(&self) -> Result<(Vec<OperationId>, Arc<ReadonlyRepo>)> {
         let mut heads = self.op_head_ids()?;
         if heads.len() != 1 {
             // Another thread may be replacing a head just now. A settled read
@@ -33,18 +29,21 @@ impl Repository {
                 .map_err(|e| anyhow!("lock op heads: {e}"))?;
             heads = self.op_head_ids()?;
         }
-        if let [head] = &heads[..] {
-            let repo = self.load_repo_at(head)?;
-            return Ok((heads, repo));
+        self.load_repo_at_heads(&heads)
+    }
+
+    /// `heads` are sorted.
+    pub(super) fn load_repo_at_heads(&self, heads: &[OperationId]) -> Result<Arc<ReadonlyRepo>> {
+        if let [head] = heads {
+            return self.load_repo_at(head);
         }
 
         // The merge is a new operation with its own time, and it may rebase
         // commits. Everybody who reads the same heads must see the same one.
         // Loading and merging may read the bucket, so the lock is not held for
         // them. Of several threads that merge the same heads, the first wins.
-        if let Some(merge) = self.known_merge(&heads)? {
-            let repo = self.load_repo_at(&merge)?;
-            return Ok((heads, repo));
+        if let Some(merge) = self.known_merge(heads)? {
+            return self.load_repo_at(&merge);
         }
         let operations = heads
             .iter()
@@ -52,15 +51,14 @@ impl Repository {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| anyhow!("load operation head: {e}"))?;
         let (repo, _) = pollster::block_on(self.repo_loader.merge_operations(
-            super::order_op_heads(operations, None)?,
+            super::order_op_heads(operations, &[])?,
             None,
             Some("reconcile divergent operations"),
             [],
         ))
         .map_err(|e| anyhow!("merge operation heads: {e}"))?;
-        let first = self.remember_merge(&heads, repo.op_id())?;
-        let repo = self.load_repo_at(&first)?;
-        Ok((heads, repo))
+        let first = self.remember_merge(heads, repo.op_id())?;
+        self.load_repo_at(&first)
     }
 
     /// The merge of exactly `heads` that readers see, if one is made.

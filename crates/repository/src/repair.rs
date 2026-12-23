@@ -40,7 +40,7 @@ impl Repository {
     ///
     /// `order_op_heads` pins the arriving operation last, which settles the
     /// case where this server is the one merging and the leftover is what just
-    /// arrived. It cannot settle the other two. `reconcile_jj_op_heads` is
+    /// arrived. It cannot settle the other two. `reconcile_op_heads` is
     /// best-effort and documented to leave heads unmerged when it cannot order
     /// or merge them; the leftover then survives as a sibling head, and the
     /// next merge — this server's, with some *other* operation arriving, or a
@@ -240,7 +240,7 @@ impl Repository {
     pub(super) fn repair_placeholder_merges(&self, heads: &[String]) -> Vec<String> {
         let op_store = self.repo_loader.op_store().clone();
         let mut settled: Vec<String> = heads.to_vec();
-        for head_hex in heads {
+        for (head_hex, settled) in heads.iter().zip(&mut settled) {
             let Ok(bytes) = from_hex(head_hex) else {
                 continue;
             };
@@ -262,20 +262,7 @@ impl Repository {
                     continue;
                 }
             };
-            if let Err(err) = pollster::block_on(
-                self.op_heads_store
-                    .update_op_heads(std::slice::from_ref(&op_id), repaired.id()),
-            ) {
-                tracing::warn!(op_id = %head_hex, error = %err, "could not record the restored operation as a head");
-                continue;
-            }
-            settled = match self.read_jj_op_heads() {
-                Ok(heads) => heads,
-                Err(err) => {
-                    tracing::warn!(error = %err, "could not re-read the op heads after a restore");
-                    return settled;
-                }
-            };
+            *settled = repaired.id().hex();
         }
         settled
     }

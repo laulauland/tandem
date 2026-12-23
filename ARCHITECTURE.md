@@ -169,6 +169,39 @@ A head goes away only in favour of its child: a publish replaces the parents of
 its operation, whatever the client asks. A repeated publish of an operation below
 the heads changes nothing and gets the present heads.
 
+### Publish lane
+
+Each repository has one lane for its publishes, lands, and bookmark changes. The
+callers wait in a bounded queue, and take turns. A repository can also take only a
+part of the places that the host has for waiting publishes, and who waits holds no
+memory for a request body. What waits becomes one group:
+
+1. **Plan.** Each member applies to the result of the one before it. A land or a
+   bookmark change therefore reads the target at its turn and does not lose a
+   race inside the server. The heads that remain are merged with the merge of jj.
+2. **Store.** The entries of all members go to the bucket at the same time.
+3. **Write.** One compare-and-swap of the index makes the group durable: all of it
+   or nothing. It advances the version by one.
+4. **Apply** locally, and then answer each member.
+
+A write without a clear answer is decided by a read of the index. If the index
+did not change, the server repeats the write; if another host changed it, the
+server plans the group again. Both have a limit. When one member makes a group
+fail, each member is tried alone, so it gets only its own error.
+
+After a panic the lane takes nothing until a restart. The members of the group get
+an answer that says what is known: not published, published, or unknown.
+
+`crates/repository/src/lane.rs` decides all of this without I/O, and
+`crates/repository/src/group.rs` does the work.
+
+The version in a publish does not have to be the current one. An operation
+replaces only its own parents, so a publish from an older version is one more
+head beside the others, and the server merges it in the same group. Only a version
+that the repository never had is refused, with HTTP 412.
+
+Workspace snapshots over HTTP do not use the lane, because they change no head.
+
 On a cold start with an empty disk, the forge installs the latest checkpoint
 and replays only newer entries (or full history without a checkpoint). It gives
 all operations of the checkpoint one common jj index, so that a later operation

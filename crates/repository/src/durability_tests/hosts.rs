@@ -2,6 +2,7 @@
 //! what it says when it cannot follow.
 
 use super::*;
+use crate::lane::MAX_PLANS;
 use crate::Lag;
 
 #[test]
@@ -21,6 +22,45 @@ fn a_host_follows_a_compaction_of_another_host() {
     let _ = publish_at(&repo, &op, 0);
     repo.catch_up().unwrap();
     assert_eq!(read(&repo, &rev, "note"), Ok(b"two".to_vec()));
+}
+
+/// Another host publishes before each index write of this one. The client gets
+/// the refusal that it repeats on its own, and the repeat loses nothing.
+#[test]
+fn a_publish_that_is_overtaken_each_time_is_a_conflict() {
+    let host = Host::new();
+    let faults = Arc::new(FaultPoints::default());
+    let repo = host.start_with(faults.clone());
+    let other = host.start_on_new_disk().unwrap();
+    let start = initial_op(&repo);
+    let commit = upload_commit(&repo, 1, None, &[("note", &upload_file(&repo, b"mine"))]);
+    let op = upload_operation(&repo, &start, &commit);
+    let theirs = upload_file(&other, b"theirs");
+
+    let mut revs = vec![(to_hex(&commit), b"mine".to_vec())];
+    let refused = std::thread::scope(|scope| {
+        faults.hold_next_wal_write();
+        let publish = scope.spawn(|| publish_at(&repo, &op, 0).unwrap());
+        for turn in 1..=MAX_PLANS as u8 {
+            faults.wait_for_held_wal_write();
+            other.catch_up().unwrap();
+            let (_, rev) = save_note(&other, &start, 1 + turn, &theirs);
+            revs.push((rev, b"theirs".to_vec()));
+            faults.release_wal_write();
+            if turn < MAX_PLANS as u8 {
+                faults.hold_next_wal_write();
+            }
+        }
+        publish.join().unwrap()
+    });
+    assert!(!refused.ok);
+    assert_eq!(refused.version, index(&repo).version);
+
+    assert!(publish_at(&repo, &op, refused.version).unwrap().ok);
+    let cold = host.start_on_new_disk().unwrap();
+    for (rev, bytes) in revs {
+        assert_eq!(read(&cold, &rev, "note"), Ok(bytes));
+    }
 }
 
 /// A host in step does not see by itself that another one moved the index.
@@ -75,9 +115,10 @@ fn a_lost_index_race_wakes_the_watchers() {
     let mine = upload_file(&repo, b"mine");
     let commit = upload_commit(&repo, 3, None, &[("note", &mine)]);
     let op = upload_operation(&repo, &parent, &commit);
-    assert!(!publish_at(&repo, &op, 0).unwrap().ok);
-    assert_eq!(repo.get_heads_sync().unwrap().version, 1);
-    assert_eq!(watch.try_recv(), Ok(1));
+    let answer = publish_at(&repo, &op, 0).unwrap();
+    assert!(answer.ok, "the lane plans it again on the new heads");
+    assert_eq!((answer.version, answer.heads.len()), (2, 1));
+    assert_eq!([watch.try_recv(), watch.try_recv()], [Ok(1), Ok(2)]);
 }
 
 /// A restore of an old bucket copy, for example. The host knows the version from

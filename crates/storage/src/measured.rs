@@ -1,4 +1,5 @@
-//! The one place where bucket calls are timed, counted, and logged.
+//! The one place where bucket calls are timed, counted, and logged, and where
+//! their errors get the mark [`BucketUnavailable`].
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::metrics::Metrics;
-use crate::{CasError, ObjectStore};
+use crate::{BucketUnavailable, CasError, ObjectStore};
 
 /// Report every call through the returned store to `metrics`, and as a debug
 /// event that also names the repository.
@@ -115,6 +116,17 @@ impl MeasuredObjectStore {
         );
         result
     }
+
+    fn call<T>(
+        &self,
+        operation: &'static str,
+        key: &str,
+        call: impl FnOnce(&dyn ObjectStore) -> Result<T>,
+        summarize: impl FnOnce(&Result<T>) -> Done,
+    ) -> Result<T> {
+        self.measure(operation, key, call, summarize)
+            .map_err(|error| error.context(BucketUnavailable))
+    }
 }
 
 impl ObjectStore for MeasuredObjectStore {
@@ -127,7 +139,7 @@ impl ObjectStore for MeasuredObjectStore {
     }
 
     fn put_immutable(&self, key: &str, data: &[u8]) -> Result<bool> {
-        let result = self.measure(
+        let result = self.call(
             "put_immutable",
             key,
             |store| store.put_immutable(key, data),
@@ -141,11 +153,11 @@ impl ObjectStore for MeasuredObjectStore {
     }
 
     fn exists(&self, key: &str) -> Result<bool> {
-        self.measure("exists", key, |store| store.exists(key), Done::new)
+        self.call("exists", key, |store| store.exists(key), Done::new)
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        self.measure(
+        self.call(
             "get",
             key,
             |store| store.get(key),
@@ -154,7 +166,7 @@ impl ObjectStore for MeasuredObjectStore {
     }
 
     fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
-        self.measure(
+        self.call(
             "get_with_etag",
             key,
             |store| store.get_with_etag(key),
@@ -163,7 +175,7 @@ impl ObjectStore for MeasuredObjectStore {
     }
 
     fn put_overwrite(&self, key: &str, data: &[u8]) -> Result<String> {
-        self.measure(
+        self.call(
             "put_overwrite",
             key,
             |store| store.put_overwrite(key, data),
@@ -191,10 +203,14 @@ impl ObjectStore for MeasuredObjectStore {
                 write_bytes: data.len(),
             },
         )
+        .map_err(|error| match error {
+            CasError::Conflict => CasError::Conflict,
+            CasError::Other(error) => CasError::Other(error.context(BucketUnavailable)),
+        })
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        self.measure(
+        self.call(
             "list_prefix",
             prefix,
             |store| store.list_prefix(prefix),
@@ -203,7 +219,7 @@ impl ObjectStore for MeasuredObjectStore {
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        self.measure("delete", key, |store| store.delete(key), Done::new)
+        self.call("delete", key, |store| store.delete(key), Done::new)
     }
 }
 

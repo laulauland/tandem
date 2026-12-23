@@ -149,8 +149,11 @@ Metrics that matter, and when to alert:
 | `tandem_repositories_behind{state}` | `state=~"blocked\|poisoned"` is more than 0 for 2 minutes: these repositories take no writes. The log names them. |
 | `tandem_damaged_caches` | It is more than 0: see [Damaged host caches](#damaged-host-caches). |
 | `tandem_http_requests_total{route,method,status}` | The share of `5xx` is more than 1% for 10 minutes. |
-| `tandem_publish_rejected_total{repository}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503` because the queue is full. |
-| `tandem_publish_wait_seconds`, `tandem_publish_hold_seconds` | p95 wait is more than 5 seconds. A high hold time is the cause; a high wait alone is contention. |
+| `tandem_publish_rejected_total{repository,reason}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503`, or `500` for `closed`. `queue_full` and `peer_full` are too much load, for the repository or from one identity. `host_full`: too many publishes wait on this host, and this repository has its share. `outage` is the bucket. |
+| `tandem_publish_lane_closed{repository}` | It is more than 0: a publish had a panic, and the server needs a restart. |
+| `tandem_publish_group_age_seconds{repository}` | It is more than 30: the publishes of this repository wait for a step that hangs. It is 0 when no group is in progress. |
+| `tandem_publish_wait_seconds` | p95 is more than 5 seconds. See below for the cause. |
+| `tandem_body_admission_wait_seconds` | p95 is more than 1 second: the uploads of this host wait for memory. |
 | `tandem_object_streams_rejected_total` | `rate(...[5m]) > 0` for 10 minutes: clones and updates come back later, because `tandem_object_streams_active` is at `tandem_object_streams_limit`. A high `tandem_object_stream_hold_seconds` means slow readers or slow reads. |
 | `tandem_history_streams_rejected_total` | The same for the operations that clients read before a save or a command. These streams have places of their own. While they are refused, saves are slow. |
 | `tandem_bucket_operation_duration_seconds{operation,outcome}` | `outcome="error"` increases, or p99 leaves its normal range. `conflict` is a lost compare-and-swap: some are normal. |
@@ -159,6 +162,32 @@ Metrics that matter, and when to alert:
 | `tandem_compaction_duration_seconds`, `tandem_repository_lock_hold_seconds{operation="compact"}` | It approaches the publish wait that you accept: compaction blocks publishes. |
 | `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: publishes and landings get `503` at 1. |
 | `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
+
+The publishes of one repository wait in one queue and go to the bucket in groups:
+[how a group works](../ARCHITECTURE.md#publish-lane). How to see what is wrong:
+
+- **Overload:** `tandem_publish_queued` does not get to 0. A group takes 32 at
+  most. At 256 new publishes get `queue_full`. The queue can still grow to 287,
+  because a failed group goes back to it.
+- **Greedy peer:** `reason="peer_full"`: one identity has 128 publishes in the
+  queue. The log line `publishes are refused` names the largest identity.
+- **Hanging step:** `tandem_publish_group_age_seconds` grows. The log line
+  `a step of a publish group is slow` names the repository and the step after 10
+  to 30 seconds, once for each step.
+- **Slow bucket:** `tandem_publish_phase_seconds` is high for `store`, `write` or
+  `read`.
+- **Slow disk:** the same metric is high for `plan` or `apply`: jj syncs each file
+  of the operation that a land makes. If all phases are short and the wait is
+  long, see the lock time of `compact`.
+- **Closed lane:** `tandem_publish_lane_closed` is 1. The log has the panic. The
+  publishes get `500`, because only a restart helps.
+- **Slow uploads:** all request bodies of one repository take two thirds of the
+  body memory of the host at most. A body that sends nothing for 30 seconds ends
+  with `408`.
+
+A `503` always has `Retry-After`. A client can repeat the same publish: if it
+already arrived, it changes no head. The exception is the delete of a bookmark: when the
+first one worked, the repeat gets `404`, and its text says so.
 
 Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
 `tandem_object_stream_bytes_total`, `tandem_history_stream_bytes_total`,

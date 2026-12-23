@@ -304,17 +304,16 @@ fn abandoned_publish(index_write_failure: bool) -> anyhow::Result<()> {
     let (abandoned_op, _, _) = abandoned.prepare_files(&[], "abandoned work")?;
 
     if index_write_failure {
-        cluster.faults.fail_index_writes(1);
+        cluster.faults.fail_index_writes(schedule::INDEX_WRITES);
         let err = abandoned
             .publish_once(&cluster, &abandoned_op)
             .expect_err("index write must fail");
-        assert!(
-            err.to_string().contains("injected bucket failure"),
-            "{err:#}"
-        );
+        assert!(err.to_string().contains("can still arrive"), "{err:#}");
     } else {
-        cluster.faults.set_index_cas_conflicts(1);
-        assert!(!abandoned.publish_once(&cluster, &abandoned_op)?);
+        cluster
+            .faults
+            .set_index_cas_conflicts(schedule::INDEX_WRITES);
+        abandoned.publish_once(&cluster, &abandoned_op).unwrap_err();
     }
     abandoned_op.leave_unpublished();
     assert!(survivor.publish_once(&cluster, &surviving_op)?);
@@ -350,6 +349,23 @@ fn fresh_seeds() {
         .map(|step| base.wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
         .collect();
     in_parallel(seeds, run_seed);
+}
+
+#[test]
+fn agents_that_publish_together() {
+    let base = std::env::var("TANDEM_DST_SEED").ok();
+    let base = base.and_then(|value| value.parse().ok());
+    let base = base.unwrap_or_else(support::rng::arbitrary_seed);
+    eprintln!("dst: schedules together from base seed {base}");
+    in_parallel(
+        (0..6).map(|step| base.wrapping_add(step)).collect(),
+        |seed| {
+            let schedule = schedule::generate_together(seed);
+            if let Err(error) = schedule::run(&schedule) {
+                panic!("reproduce with TANDEM_DST_SEED={seed}: {schedule:?}\n\n{error:#}");
+            }
+        },
+    );
 }
 
 /// Every crash window, every run.
@@ -904,10 +920,10 @@ fn run_seed(seed: u64) {
     }
 }
 
-/// A lost reply to the second index write of a commit hits the one for the merge
-/// of the heads. The host then serves the committed heads.
+/// A lost reply to the index write says nothing about the write. The host reads
+/// the index, and then serves the heads that it names.
 #[test]
-fn a_lost_reply_for_the_merged_heads_leaves_the_committed_heads() -> anyhow::Result<()> {
+fn a_publish_with_a_lost_reply_is_acknowledged() -> anyhow::Result<()> {
     use jj_tandem_wal::{IndexObject, INDEX_KEY};
     use support::{agent::Agent, cluster::Cluster, oracle};
     let cluster = Cluster::start()?;
@@ -921,7 +937,7 @@ fn a_lost_reply_for_the_merged_heads_leaves_the_committed_heads() -> anyhow::Res
         "agent 0 writes a.txt",
     )?;
     oracle::check(&cluster, &agents, "before fault")?;
-    cluster.faults.lose_index_reply(2);
+    cluster.faults.lose_index_reply(1);
     oracle::check(&cluster, &agents, "armed")?;
     agents[1].commit_files(
         &[("b.txt".into(), b"during the fault\n".to_vec())],
@@ -931,7 +947,8 @@ fn a_lost_reply_for_the_merged_heads_leaves_the_committed_heads() -> anyhow::Res
     let index = IndexObject::decode(&std::fs::read(cluster.bucket.join(INDEX_KEY))?)?;
     assert_eq!(local.version, index.version);
     let local_heads: Vec<_> = local.heads.into_iter().collect();
-    assert_ne!(local_heads, index.op_heads, "the bucket has the merge");
+    assert_eq!(local_heads, index.op_heads);
+    oracle::check(&cluster, &agents, "a lost reply")?;
     Ok(())
 }
 

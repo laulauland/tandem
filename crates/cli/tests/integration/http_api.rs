@@ -306,11 +306,11 @@ fn heads_carry_an_etag_and_a_stale_if_match_is_a_conflict() {
 
     let head_id = heads["heads"][0].as_str().expect("a head").to_string();
 
-    // A publish against a version that has moved on is a 412 carrying the
-    // state the caller lost the race to.
-    let stale = client
+    // A version that this repository never had is a 412 with the state that it
+    // has. An older one is a publish beside the others.
+    let unknown = client
         .post(common::api_url(&fx.addr, "/api/heads"))
-        .header(reqwest::header::IF_MATCH, "\"0\"")
+        .header(reqwest::header::IF_MATCH, format!("\"{}\"", version + 1))
         .json(&serde_json::json!({
             "oldIds": [head_id],
             "newId": head_id,
@@ -318,12 +318,12 @@ fn heads_carry_an_etag_and_a_stale_if_match_is_a_conflict() {
         }))
         .send()
         .unwrap();
-    assert_eq!(stale.status().as_u16(), 412);
-    let conflict: serde_json::Value = stale.json().unwrap();
+    assert_eq!(unknown.status().as_u16(), 412);
+    let conflict: serde_json::Value = unknown.json().unwrap();
     assert_eq!(
         conflict["version"].as_u64().unwrap(),
         version,
-        "a conflict reports the version that won"
+        "a conflict reports the version that is current"
     );
 
     // A publish with no If-Match at all is refused outright.

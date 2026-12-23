@@ -104,9 +104,15 @@ impl Failure {
         match self {
             Self::At(window) => faults.fail_at(Some(window)),
             Self::WalWrite => faults.fail_wal_writes(1),
-            Self::IndexWrite => faults.fail_index_writes(1),
+            // All attempts of the lane.
+            Self::IndexWrite => faults.fail_index_writes(3),
             Self::IndexReply => faults.lose_index_reply(1),
         }
+    }
+
+    /// Whether the lane finds out by itself that the publish is committed.
+    fn is_absorbed(self) -> bool {
+        matches!(self, Self::IndexReply)
     }
 
     /// Whether the bucket has the publish that failed this way.
@@ -196,7 +202,8 @@ fn no_failure_makes_a_later_publish_drop_the_failed_one() {
                     .map(|name| repo.commit(&[], name, vec![write(name, name.as_bytes())]));
 
                 failure.arm(&repo.faults);
-                publisher.publish(&repo, "first", &first).expect_err(&case);
+                let result = publisher.publish(&repo, "first", &first);
+                assert_eq!(result.is_ok(), failure.is_absorbed(), "{case}: {result:?}");
                 if restart {
                     drop(repo);
                     repo = bucket.reopen();
@@ -225,27 +232,25 @@ fn no_failure_makes_a_later_publish_drop_the_failed_one() {
 }
 
 #[test]
-fn a_client_that_read_the_old_heads_is_told_the_committed_ones() {
+fn a_client_that_read_the_old_heads_publishes_beside_the_committed_ones() {
     let bucket = Bucket::new();
     let repo = bucket.open();
     let [a, b] = ["a", "b"].map(|name| repo.commit(&[], name, vec![write(name, b"x")]));
-    repo.faults.lose_index_reply(1);
+    repo.faults.fail_at(Some(CrashWindow::AfterIndexWrite));
     repo.set_bookmark_sync("a", &a, &ADMIN).unwrap_err();
 
     let version = repo.get_heads_sync().unwrap().version;
     let base = repo.load_head_repo().unwrap();
     let answer = publish_on(&repo, &base, version, "b", &b).unwrap();
-    assert!(!answer.ok);
-    assert_eq!(answer.version, version + 1);
-    assert_in_step(&repo);
-    let answer = publish_on(&repo, &base, answer.version, "b", &b).unwrap();
     assert!(answer.ok);
+    assert_eq!((answer.version, answer.heads.len()), (version + 2, 1));
+    assert_in_step(&repo);
     drop(repo);
     let cold = bucket.open();
     assert_eq!((cold.bookmark("a"), cold.bookmark("b")), (Some(a), Some(b)));
 }
 
-/// The server merges two committed heads here, and stops before the index names
+/// v0.5.0 merged two committed heads here, and stopped before the index named
 /// the merge. The next start finds both heads in the index beside their merge.
 #[test]
 fn heads_that_are_merged_here_do_not_come_back_from_the_bucket() {
@@ -259,12 +264,11 @@ fn heads_that_are_merged_here_do_not_come_back_from_the_bucket() {
         let commit = repo.commit_by_hex(id).unwrap();
         repo.publish_as_client(&base, |tx| set_bookmark(tx, name, &commit));
     }
-    let metadata = repo.read_heads_metadata().unwrap();
-    assert_eq!(repo.read_jj_op_heads().unwrap().len(), 2);
-    let merged = repo
-        .reconcile_jj_op_heads(&metadata.workspace_heads, None)
-        .unwrap();
+    let divergent = repo.get_heads_sync().unwrap();
+    assert_eq!(divergent.heads.len(), 2);
+    let merged = repo.settle_heads(&divergent.heads, &divergent.workspace_heads, &[]);
     assert_eq!(merged.len(), 1);
+    repo.set_op_heads_exact(&merged).unwrap();
     drop(repo);
 
     let repo = bucket.reopen();
@@ -373,33 +377,33 @@ fn an_unwritten_version_file_does_not_undo_the_publish() {
 }
 
 /// Two clients publish on one base, and the server merges their operations. The
-/// index write that names the merge gets no reply. Returns the bookmarks.
-fn lose_the_reply_for_a_merge(repo: &TestRepo) -> [String; 2] {
+/// bucket gets the merge, but this host does not apply it. Returns the bookmarks.
+fn commit_a_merge_that_is_not_applied(repo: &TestRepo) -> [String; 2] {
     let commits = ["left", "right"].map(|name| repo.commit(&[], name, vec![write(name, b"x")]));
     let base = repo.load_head_repo().unwrap();
     let version = repo.get_heads_sync().unwrap().version;
-    assert!(
-        publish_on(repo, &base, version, "left", &commits[0])
-            .unwrap()
-            .ok
-    );
-    repo.faults.lose_index_reply(2);
-    let answer = publish_on(repo, &base, version + 1, "right", &commits[1]).unwrap();
-    assert!(answer.ok, "the publish itself is committed");
-    assert_eq!(answer.heads.len(), 2, "only heads that are surely durable");
-    assert_eq!(repo.get_heads_sync().unwrap().heads.len(), 2);
+    let answer = publish_on(repo, &base, version, "left", &commits[0]).unwrap();
+    assert!(answer.ok);
+    repo.faults.fail_at(Some(CrashWindow::AfterIndexWrite));
+    publish_on(repo, &base, version, "right", &commits[1])
+        .err()
+        .unwrap();
+    assert_eq!(repo.get_heads_sync().unwrap().version, answer.version);
     let index = IndexObject::decode(&index_bytes(repo)).unwrap();
-    assert_eq!((index.version, index.op_heads.len()), (answer.version, 1));
+    assert_eq!(
+        (index.version, index.op_heads.len()),
+        (answer.version + 1, 1)
+    );
     assert!(repo.lag().is_some());
     commits
 }
 
 #[test]
-fn a_merge_in_the_bucket_is_followed_at_the_same_version() {
+fn a_merge_that_only_the_bucket_has_is_followed() {
     for (restart, compact) in [(false, false), (true, false), (true, true)] {
         let bucket = Bucket::new();
         let mut repo = bucket.open();
-        let [left, right] = lose_the_reply_for_a_merge(&repo);
+        let [left, right] = commit_a_merge_that_is_not_applied(&repo);
         if compact {
             // Another host takes over for a time. Then no WAL entry is left.
             let other = tempfile::tempdir().unwrap();

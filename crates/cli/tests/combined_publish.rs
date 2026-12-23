@@ -66,9 +66,7 @@ fn prepared_publish_survives_cold_restart_and_retry_after_discarded_response() {
         read_edited_file(&fresh, &change.commit_id).unwrap(),
         b"published exact bytes\0\xff"
     );
-    assert_eq!(send(&cluster, None, &change.request, version).status(), 412);
-    let current = fresh.get_heads_state().unwrap().version;
-    let retry = send(&cluster, None, &change.request, current);
+    let retry = send(&cluster, None, &change.request, version);
     assert_eq!(retry.status(), 200, "{}", retry.text().unwrap());
     cluster.cold_restart().unwrap();
     let fresh = TandemClient::connect(&cluster.addr).unwrap();
@@ -145,20 +143,7 @@ fn simultaneous_scoped_writers_preserve_both_publishes() {
         });
         [aa.join().unwrap(), bb.join().unwrap()]
     });
-    assert!(statuses.contains(&reqwest::StatusCode::OK));
-    for (status, identity, change) in [(statuses[0], ta, &a), (statuses[1], tb, &b)] {
-        if status == 412 {
-            let retry = send(
-                &cluster,
-                identity,
-                &change.request,
-                admin.get_heads_state().unwrap().version,
-            );
-            assert_eq!(retry.status(), 200, "{}", retry.text().unwrap());
-        } else {
-            assert_eq!(status, 200);
-        }
-    }
+    assert_eq!(statuses, [200, 200], "each has its own change");
     cluster.cold_restart().unwrap();
     let fresh = TandemClient::connect(&cluster.addr).unwrap();
     assert_published(
@@ -327,16 +312,6 @@ fn lost_http_response_retries_without_repreparing_the_change() {
     );
     assert_eq!(
         send(&cluster, None, &change.request, before.version).status(),
-        412
-    );
-    assert_eq!(
-        send(
-            &cluster,
-            None,
-            &change.request,
-            fresh.get_heads_state().unwrap().version
-        )
-        .status(),
         200
     );
     cluster.cold_restart().unwrap();

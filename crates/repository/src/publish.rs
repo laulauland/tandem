@@ -10,20 +10,20 @@
 //!
 //! A new operation takes the place of its parents and of nothing else. So the
 //! index only goes forward: each operation that it named once stays an ancestor
-//! of the heads that it names later.
+//! of the heads that it names later. This is also why an operation that a client
+//! made on older heads can be published as it is.
+//!
+//! [`super::group`] runs these steps for many publishes at once.
 
-use anyhow::{anyhow, bail, ensure, Context as _, Result};
-use jj_lib::object_id::ObjectId as _;
+use anyhow::{anyhow, bail, ensure, Result};
 use jj_lib::op_store::OperationId;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{MutexGuard, TryLockError};
-use std::time::Instant;
 
+use super::lane::Index;
 use super::restorable::RestorableHeads;
-use super::{
-    head_ids_for_wire, CrashWindow, HeadsMetadata, HostBusy, Repository, RepositoryLockGuard,
-    UpdateResult,
-};
+use super::{CrashWindow, HeadsMetadata, HostBusy, Repository, RepositoryLockGuard};
+use jj_tandem_protocol::hex::from_hex;
 use jj_tandem_storage::CasError;
 use jj_tandem_wal as wal;
 
@@ -66,28 +66,7 @@ pub(super) struct IndexSeen {
 
 /// A panic can leave local state that no later step expects.
 pub(super) fn poisoned() -> anyhow::Error {
-    anyhow::Error::new(HostBusy(
-        "nothing was published: an earlier publish panicked; restart this server".to_string(),
-    ))
-}
-
-/// Reports how long each phase of a publish took.
-pub(super) struct PhaseClock(Instant);
-
-impl PhaseClock {
-    pub(super) fn start() -> Self {
-        Self(Instant::now())
-    }
-
-    pub(super) fn finish(&mut self, phase: &'static str) {
-        let now = Instant::now();
-        tracing::debug!(
-            profile_phase = phase,
-            duration_us = now.duration_since(self.0).as_micros() as u64,
-            "host publish phase"
-        );
-        self.0 = now;
-    }
+    anyhow::Error::new(HostBusy::Closed)
 }
 
 impl Repository {
@@ -139,13 +118,15 @@ impl Repository {
         if self.index_seen()?.local == LocalHeads::InStep {
             return Ok(());
         }
+        // An index write whose reply was lost also ends here. So the error must
+        // not say whether anything was published.
         let metadata = self.follow_index().map_err(|error| {
             if let Err(error) = self.set_local(LocalHeads::Blocked) {
                 tracing::error!(%error, "cannot record that this repository is blocked");
             }
-            anyhow::Error::new(HostBusy(format!(
-                "nothing was published: this host has not applied the last index of the bucket, \
-                 so it takes no writes: {error:#}"
+            anyhow::Error::new(HostBusy::Bucket(format!(
+                "this host has not applied the last index of the bucket, so it takes no writes: \
+                 {error:#}"
             )))
         })?;
         tracing::info!(version = metadata.version, "applied the bucket index again");
@@ -208,177 +189,84 @@ impl Repository {
 
     // ─── The commit ───────────────────────────────────────────────────────────
 
-    /// Put `new` in the place of the heads `replaced`: in the bucket first,
-    /// then here. The caller has the lock from [`Self::begin_publish`] and
-    /// `metadata` from after it.
-    ///
-    /// The answer is not `ok` when another writer moved the index. An error
-    /// after the bucket has committed says so; the next publish starts from the
-    /// committed heads in either case.
-    pub(super) fn commit_operation(
-        &self,
-        metadata: HeadsMetadata,
-        replaced: &[OperationId],
-        new: &OperationId,
-        workspace_heads: BTreeMap<String, String>,
-    ) -> Result<UpdateResult> {
-        let mut clock = PhaseClock::start();
-        let next = HeadsMetadata {
-            version: metadata
-                .version
-                .checked_add(1)
-                .context("heads version exhausted")?,
-            workspace_heads,
-        };
-        let prospective = self.prospective_op_heads(replaced, new)?;
-        self.faults.stop_at(CrashWindow::BeforeWalWrite)?;
-        let published = self
-            .make_restorable(&prospective)
-            .context("write WAL entries before acknowledging head update")?;
-        clock.finish("wal");
-        self.faults.stop_at(CrashWindow::AfterWalWrite)?;
-        if self.faults.take_index_cas_conflict() || !self.publish_index(&published, &next)? {
-            return self.index_conflict_result();
-        }
-        clock.finish("index_commit");
-
-        self.apply_locally(replaced, new, &published)
-            .with_context(|| {
-                format!(
-                    "the bucket has committed operation {}, but this host could not apply it",
-                    new.hex()
-                )
-            })?;
-
+    /// Move the local heads to the ones that the index write just committed. The
+    /// caller has held the lock from [`Self::begin_publish`] since before it.
+    pub(super) fn apply_commit(&self, heads: &[String], next: &HeadsMetadata) -> Result<()> {
+        self.faults.stop_at(CrashWindow::AfterIndexWrite)?;
+        let _reads = self.lock_heads()?;
+        self.set_op_heads_exact(heads)?;
+        self.faults.stop_at(CrashWindow::AfterLocalApply)?;
         // From here on an error would make the client repeat an operation that
         // has landed, and rewrite the same change: that is how a change ID
         // becomes divergent. What fails below is left to the next publish.
-        let heads = match self.write_heads_metadata(&next) {
-            Ok(()) => {
-                self.set_local(LocalHeads::InStep)?;
-                clock.finish("local_apply");
-                self.faults.stop_at(CrashWindow::AfterMetadataWrite)?;
-                self.settle_heads(new, &published, &next)
-            }
-            Err(error) => {
-                tracing::error!(
-                    version = next.version,
-                    error = %error,
-                    "could not record the new heads version; the bucket has it"
-                );
-                published.heads().to_vec()
-            }
-        };
-        tracing::debug!(
-            previous_version = metadata.version,
-            new_version = next.version,
-            heads = heads.len(),
-            workspace_heads = next.workspace_heads.len(),
-            "updated heads state"
-        );
-        self.notify_watchers(next.version);
-        clock.finish("post_apply_ack_prepare");
-        Ok(UpdateResult {
-            ok: true,
-            heads: head_ids_for_wire(&heads),
-            version: next.version,
-            workspace_heads: next.workspace_heads,
-        })
+        if let Err(error) = self.write_heads_metadata(next) {
+            tracing::error!(
+                version = next.version,
+                error = %error,
+                "could not record the new heads version; the bucket has it"
+            );
+            return Ok(());
+        }
+        self.set_local(LocalHeads::InStep)?;
+        self.faults.stop_at(CrashWindow::AfterMetadataWrite)
     }
 
-    /// The op-head set the pending update produces, computed before the local
-    /// apply so the bucket can commit ahead of the repo.
-    fn prospective_op_heads(
+    /// The heads without divergence, as far as jj can merge them. Nothing is
+    /// published: the caller does that, with the operations that they replace.
+    pub(super) fn settle_heads(
         &self,
-        replaced: &[OperationId],
-        new: &OperationId,
-    ) -> Result<Vec<String>> {
-        let retired: HashSet<String> = replaced.iter().map(|id| id.hex()).collect();
-        let mut heads = self.read_jj_op_heads()?;
-        heads.retain(|head| !retired.contains(head));
-        heads.push(new.hex());
-        heads.sort();
-        heads.dedup();
-        Ok(heads)
-    }
-
-    fn apply_locally(
-        &self,
-        replaced: &[OperationId],
-        new: &OperationId,
-        published: &RestorableHeads,
-    ) -> Result<()> {
-        self.faults.stop_at(CrashWindow::AfterIndexWrite)?;
-        pollster::block_on(self.op_heads_store.update_op_heads(replaced, new))
-            .map_err(|e| anyhow!("update op heads via jj-lib: {e}"))?;
-        self.apply_continuations(published)?;
-        self.faults.stop_at(CrashWindow::AfterLocalApply)
-    }
-
-    /// Merge what the publish left divergent, make that durable too, and return
-    /// the heads that may be acknowledged: only heads that the bucket holds.
-    ///
-    /// The merge can be made again from its parents, so when it cannot be
-    /// published the heads go back to the committed set.
-    fn settle_heads(
-        &self,
-        new: &OperationId,
-        committed: &RestorableHeads,
-        metadata: &HeadsMetadata,
+        heads: &[String],
+        workspace_heads: &BTreeMap<String, String>,
+        arriving: &[OperationId],
     ) -> Vec<String> {
-        let derived = self
-            .reconcile_jj_op_heads(&metadata.workspace_heads, Some(new))
+        match self.reconcile_op_heads(heads, workspace_heads, arriving) {
             // Whoever made the merge, a head that settled a workspace on the
             // empty commit of an interrupted clone is repaired before it is
             // served. See `repair_merged_workspace_pointers`.
-            .map(|heads| self.repair_placeholder_merges(&heads))
-            .and_then(|heads| {
-                if heads == committed.heads() {
-                    return Ok(heads);
-                }
-                self.publish_derived_heads(&heads, metadata)
-            });
-        derived.unwrap_or_else(|error| {
-            tracing::warn!(
-                version = metadata.version,
-                error = %format!("{error:#}"),
-                "could not publish the merged op heads; acknowledging the committed set"
-            );
-            let committed = committed.heads().to_vec();
-            if let Err(error) = self
-                .set_op_heads_exact(&committed)
-                .or_else(|_| self.set_local(LocalHeads::Behind))
-            {
-                tracing::error!(error = %error, "cannot record that the local heads are behind");
+            Ok(settled) => self.repair_placeholder_merges(&settled),
+            // Several op heads are a state that every jj client resolves on its
+            // own. Some pairs cannot be merged at all: a workspace whose commits
+            // differ, one of them the root commit, needs a merge commit that the
+            // git backend refuses to write.
+            Err(error) => {
+                tracing::warn!(
+                    heads = heads.len(),
+                    error = %format!("{error:#}"),
+                    "could not merge divergent operation heads; leaving them unmerged"
+                );
+                heads.to_vec()
             }
-            committed
-        })
+        }
     }
 
-    /// Publish a head set that the server derived on its own, at the version of
-    /// the publish that it follows.
-    pub(super) fn publish_derived_heads(
-        &self,
-        heads: &[String],
-        metadata: &HeadsMetadata,
-    ) -> Result<Vec<String>> {
-        if let Some(error) = self.faults.derived_head_wal_fault() {
-            return Err(error);
+    /// What the index holds after a write that gave no clear result. If it
+    /// moved, this host has followed it, and `heads` tell whose write that was.
+    pub(super) fn index_after_unclear_write(&self, heads: &[String]) -> Result<Index> {
+        let etag = self
+            .bucket
+            .get_with_etag(wal::INDEX_KEY)?
+            .map(|(_, etag)| etag);
+        if self.index_seen()?.etag == etag {
+            self.set_local(LocalHeads::InStep)?;
+            return Ok(Index::Unmoved);
         }
-        let published = self.make_restorable(heads)?;
-        ensure!(
-            self.publish_index(&published, metadata)?,
-            "another writer moved the bucket index"
-        );
-        self.apply_continuations(&published)?;
-        self.set_local(LocalHeads::InStep)?;
-        Ok(published.heads().to_vec())
+        self.follow_if_behind()?;
+        for head in heads {
+            if !self.is_operation_published(&OperationId::new(from_hex(head)?))? {
+                return Ok(Index::Moved);
+            }
+        }
+        Ok(Index::Ours)
     }
 
     /// Compare-and-swap the bucket index. Returns false when another writer was
     /// first. Whatever the result is, the local heads are behind until the
     /// caller has applied it.
-    fn publish_index(&self, published: &RestorableHeads, metadata: &HeadsMetadata) -> Result<bool> {
+    pub(super) fn publish_index(
+        &self,
+        published: &RestorableHeads,
+        metadata: &HeadsMetadata,
+    ) -> Result<bool> {
         let version = metadata.version;
         let op_heads = published.heads();
         let encoded = wal::IndexObject {
@@ -396,6 +284,9 @@ impl Repository {
             seen.local = LocalHeads::Behind;
             seen.etag.clone()
         };
+        if self.faults.take_index_cas_conflict() {
+            return Ok(false);
+        }
         if self.faults.take_index_write_failure() {
             bail!("injected bucket failure while writing the index object");
         }
@@ -413,8 +304,9 @@ impl Repository {
         }
         match written {
             Ok(etag) => {
-                self.see_index(Some(etag), version, op_heads, LocalHeads::Behind)?;
+                // First, so that nobody reads these entries again to check them.
                 self.mark_restorable(published)?;
+                self.see_index(Some(etag), version, op_heads, LocalHeads::Behind)?;
                 tracing::debug!(version, heads = op_heads.len(), "index object updated");
                 Ok(true)
             }
@@ -426,24 +318,6 @@ impl Repository {
         }
     }
 
-    /// The index moved under us. Follow it, and report the same retryable
-    /// version mismatch that a local version conflict reports, so the client's
-    /// retry loop handles it unchanged.
-    fn index_conflict_result(&self) -> Result<UpdateResult> {
-        let metadata = self
-            .follow_index()
-            .context("replay the bucket's op heads after an index CAS conflict")?;
-        let version = metadata.version;
-        tracing::debug!(version, "index CAS conflict; asking the client to retry");
-        self.notify_watchers(version);
-        Ok(UpdateResult {
-            ok: false,
-            heads: head_ids_for_wire(&self.read_jj_op_heads()?),
-            version,
-            workspace_heads: metadata.workspace_heads,
-        })
-    }
-
     /// Put the local head set into the index at the version that `local`
     /// records. Returns false on a CAS conflict; what that means is the
     /// caller's to say.
@@ -452,7 +326,10 @@ impl Repository {
         if !self.publish_index(&published, local)? {
             return Ok(false);
         }
-        self.apply_continuations(&published)?;
+        // `set_op_heads_exact` adds and removes heads one by one, and a reader
+        // must not see a set that nobody published.
+        let _reads = self.lock_heads()?;
+        self.set_op_heads_exact(published.heads())?;
         self.set_local(LocalHeads::InStep)?;
         Ok(true)
     }

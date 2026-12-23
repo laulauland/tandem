@@ -34,8 +34,10 @@ use jj_tandem_protocol::forge::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::group::{Draft, Turn};
 use super::{
-    from_hex, InvalidRequest, NotFound, PublishAuthority, Repository, ScopeDenied, ShardConflict,
+    from_hex, Caller, InvalidRequest, NotFound, PublishAuthority, Repository, ScopeDenied,
+    ShardConflict,
 };
 
 pub(super) const WORKSPACE_KEY_PREFIX: &str = "workspaces/";
@@ -485,11 +487,18 @@ impl Repository {
     // ─── Revision resolution ──────────────────────────────────────────────────
 
     pub fn resolve_rev_to_commit(&self, rev: &str) -> Result<Commit> {
+        self.resolve_rev_in(&self.load_head_repo()?, rev)
+    }
+
+    pub(super) fn resolve_rev_in(
+        &self,
+        head_repo: &Arc<ReadonlyRepo>,
+        rev: &str,
+    ) -> Result<Commit> {
         let trimmed = rev.trim();
         if trimmed.is_empty() {
             return Err(Self::invalid_request("revision is empty"));
         }
-        let head_repo = self.load_head_repo()?;
         if let Some(name) = Self::workspace_named_by(trimmed) {
             if let Some(shard) = self.current_workspace_shard(name)? {
                 return self.commit_by_hex(&shard.commit_id);
@@ -518,7 +527,7 @@ impl Repository {
         }
 
         // Local bookmarks win over hex prefixes and general revsets.
-        if let Some(commit) = self.bookmark_commit(&head_repo, trimmed)? {
+        if let Some(commit) = self.bookmark_commit(head_repo, trimmed)? {
             return Ok(commit);
         }
 
@@ -555,7 +564,7 @@ impl Repository {
             }
         }
 
-        let ids = self.evaluate_revset_ids(&head_repo, trimmed, Some(2))?;
+        let ids = self.evaluate_revset_ids(head_repo, trimmed, Some(2))?;
         let id = match &ids[..] {
             [id] => id,
             [] => {
@@ -1559,13 +1568,21 @@ impl Repository {
         &self,
         name: &str,
         rev: &str,
-        authority: &PublishAuthority,
+        caller: impl Into<Caller>,
     ) -> Result<()> {
+        let Caller { authority, peer } = caller.into();
         Self::validate_bookmark_name(name)?;
-        Self::ensure_bookmark_authority(authority, name)?;
-        let _guard = self.begin_publish("set_bookmark")?;
-        let (heads, head_repo) = self.load_heads()?;
-        let target_commit = self.resolve_rev_to_commit(rev)?;
+        Self::ensure_bookmark_authority(&authority, name)?;
+        let (name, rev) = (name.to_string(), rev.to_string());
+        self.publish(peer, Turn::Intent, move |repository, draft| {
+            repository.plan_set_bookmark(&name, &rev, draft)
+        })?;
+        Ok(())
+    }
+
+    fn plan_set_bookmark(&self, name: &str, rev: &str, draft: &mut Draft) -> Result<()> {
+        let head_repo = self.load_draft(draft)?;
+        let target_commit = self.resolve_rev_in(&head_repo, rev)?;
         let mut tx = head_repo.start_transaction();
         {
             let repo_mut = tx.repo_mut();
@@ -1576,30 +1593,39 @@ impl Repository {
                 RefTarget::normal(target_commit.id().clone()),
             );
         }
-        self.publish_transaction_sync(tx, &format!("set bookmark {name}"), &heads)?;
+        self.plan_transaction(tx, &format!("set bookmark {name}"), draft)
+    }
+
+    pub fn delete_bookmark_sync(&self, name: &str, caller: impl Into<Caller>) -> Result<()> {
+        let Caller { authority, peer } = caller.into();
+        Self::validate_bookmark_name(name)?;
+        Self::ensure_bookmark_authority(&authority, name)?;
+        let name = name.to_string();
+        self.publish(peer, Turn::Intent, move |repository, draft| {
+            repository.plan_delete_bookmark(&name, draft)
+        })?;
         Ok(())
     }
 
-    pub fn delete_bookmark_sync(&self, name: &str, authority: &PublishAuthority) -> Result<()> {
-        Self::validate_bookmark_name(name)?;
-        Self::ensure_bookmark_authority(authority, name)?;
-        let _guard = self.begin_publish("delete_bookmark")?;
-        let (heads, head_repo) = self.load_heads()?;
+    fn plan_delete_bookmark(&self, name: &str, draft: &mut Draft) -> Result<()> {
+        let head_repo = self.load_draft(draft)?;
         let existing = head_repo
             .view()
             .local_bookmarks()
             .find(|(bookmark, _)| bookmark.as_str() == name)
             .map(|(_, target)| target.clone());
         if !existing.as_ref().is_some_and(RefTarget::is_present) {
+            // The operation log knows more, but to read it costs too much for a
+            // typing error. So the text covers both cases.
             return Err(anyhow::Error::new(NotFound(format!(
-                "bookmark `{name}` not found"
+                "bookmark `{name}` not found; if you repeat a delete that got no clear answer, \
+                 the first one worked"
             ))));
         }
         let mut tx = head_repo.start_transaction();
         tx.repo_mut()
             .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
-        self.publish_transaction_sync(tx, &format!("delete bookmark {name}"), &heads)?;
-        Ok(())
+        self.plan_transaction(tx, &format!("delete bookmark {name}"), draft)
     }
 }
 
@@ -1800,12 +1826,11 @@ mod tests {
             )
             .unwrap();
         let stale = open_repo(&settings, root.path().join("stale"), &spec);
-        let heads = stale.read_jj_op_heads().unwrap();
         first
             .set_bookmark_sync("first", &snap.commit_id, &admin)
             .unwrap();
         let metadata = stale.read_heads_metadata().unwrap();
-        stale.publish_derived_heads(&heads, &metadata).unwrap_err();
+        assert!(!stale.republish_local_heads(&metadata).unwrap());
         stale
             .set_bookmark_sync("second", &snap.commit_id, &admin)
             .unwrap();
@@ -1969,7 +1994,7 @@ mod tests {
     }
 
     #[test]
-    fn forge_index_conflict_allows_retry_and_preserves_the_other_bookmark() {
+    fn a_bookmark_that_loses_an_index_race_keeps_the_other_bookmark() {
         let settings = test_settings();
         let root = TestTempDir::new("forge-cas");
         let spec = bucket_spec(root.path());
@@ -1986,9 +2011,9 @@ mod tests {
         first
             .set_bookmark_sync("first", &snap.commit_id, &admin)
             .unwrap();
-        let retry = || stale.set_bookmark_sync("second", &snap.commit_id, &admin);
-        assert!(retry().is_err());
-        retry().expect("retry with adopted bucket index");
+        stale
+            .set_bookmark_sync("second", &snap.commit_id, &admin)
+            .expect("the server plans it again on the new heads");
         let cold = open_repo(&settings, root.path().join("cold"), &spec);
         for rev in ["first", "second"] {
             assert_eq!(cold.read_file_sync(rev, "file").unwrap().3, b"shared");

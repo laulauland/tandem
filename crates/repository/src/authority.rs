@@ -6,7 +6,7 @@
 //! module does is assemble the bases it measures against, and prove that each
 //! one is state the server itself vouches for.
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, Result};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OperationId, View};
 use std::collections::BTreeSet;
@@ -33,11 +33,8 @@ impl Repository {
     ///
     /// The walk goes down from the heads, because that is the direction the
     /// answer lies in — an honest stale parent is an *ancestor* of a head, so
-    /// walking up from the parent would go further away from it. It is bounded:
-    /// an honest parent is a handful of operations behind the head it lost the
-    /// race to, and a walk that has gone further than that is either a client
-    /// too far behind to publish anyway or a caller making the server read the
-    /// whole operation log for nothing.
+    /// walking up from the parent would go further away from it.
+    /// [`Self::MAX_HISTORY_WALK`] is its end.
     fn check_parents_are_served_history(
         &self,
         new_op: &jj_lib::op_store::Operation,
@@ -183,13 +180,14 @@ impl Repository {
     /// heads contains only operations that passed this check, because an
     /// operation that did not pass it never became anybody's parent — and it
     /// closes the other half of the same hole. An operation that descends from
-    /// a head *supersedes* it: `reconcile_jj_op_heads` retires any head another
+    /// a head *supersedes* it: `reconcile_op_heads` retires any head another
     /// head descends from, so a forged link in the chain is a way to replace
     /// the served view outright, not merely to argue about it.
     pub(super) fn check_publish_scope(
         &self,
         workspace_id: &str,
         new_op_id: &OperationId,
+        head_ids: &[OperationId],
     ) -> Result<()> {
         let op_store = self.repo_loader.op_store();
         let cannot_check = |err| {
@@ -205,22 +203,12 @@ impl Repository {
 
         let root_commit_id = self.store.backend().root_commit_id().clone();
 
-        // ── The base: what this server currently serves ──
-        let mut head_ids = Vec::new();
-        for head_hex in &self.read_jj_op_heads()? {
-            head_ids.push(
-                jj_tandem_protocol::hex::from_hex(head_hex)
-                    .map(OperationId::new)
-                    .with_context(|| format!("operation head {head_hex} is not a hex id"))?,
-            );
-        }
-
         // Every parent has to be part of the history this server serves, and
         // it is refused rather than quietly dropped from the base. Dropping it
         // would let an unaccepted operation into the graph as somebody's
         // ancestor, and the next publish would find it reachable and believe
         // it.
-        self.check_parents_are_served_history(&new_op, &head_ids)?;
+        self.check_parents_are_served_history(&new_op, head_ids)?;
 
         // A head that cannot be read is not quietly skipped. Skipping one drops
         // a base, and dropping a base only ever makes the check stricter — but

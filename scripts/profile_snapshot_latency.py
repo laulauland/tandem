@@ -162,7 +162,7 @@ def attribute(client, server, elapsed_ms):
     assert any(
         "admission_wait_ms" in f
         and "queue_depth" in f
-        and f.get("message") == "rpc request"
+        and f.get("message") == "publish admitted"
         for f in host_events
     ), "missing publish-admission coverage"
     assert any(
@@ -260,7 +260,7 @@ def attribute(client, server, elapsed_ms):
         "publish_admission_wait_ms": sum(
             f.get("admission_wait_ms", 0)
             for f in host_events
-            if f.get("message") == "rpc request"
+            if f.get("message") == "publish admitted"
         ),
         "max_repository_publish_queue_depth": max(
             [f.get("queue_depth", 0) for f in host_events] + [0]

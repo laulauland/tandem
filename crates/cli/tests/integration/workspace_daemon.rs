@@ -463,7 +463,7 @@ fn a_daemon_renews_while_its_snapshot_is_blocked_in_the_wal() {
     ] {
         std::fs::write(root.join("blocked.txt"), bytes).unwrap();
         if index_failure {
-            faults.fail_index_writes(1);
+            faults.fail_index_writes(3);
         } else {
             faults.fail_wal_writes(1);
         }

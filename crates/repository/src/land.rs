@@ -22,8 +22,9 @@ use jj_tandem_protocol::forge::{ForgeEvent, LandRequest, LandResponse};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::group::{Draft, Turn};
 use super::trees::{conflicted_paths, same_files};
-use super::{LandConflict, PublishAuthority, Repository};
+use super::{Caller, LandConflict, Repository};
 
 /// What the target bookmark should name after a land.
 enum Landing {
@@ -312,37 +313,58 @@ impl Repository {
     ///
     /// `message` and the conflict check apply to the tip only: a conflict that
     /// a later commit of the stack resolves is part of its history, and lands.
-    pub fn land_sync(
-        &self,
-        req: LandRequest,
-        authority: &PublishAuthority,
-    ) -> Result<LandResponse> {
+    pub fn land_sync(&self, req: LandRequest, caller: impl Into<Caller>) -> Result<LandResponse> {
+        let Caller { authority, peer } = caller.into();
         let target_bookmark = req
             .target_bookmark
             .as_deref()
             .filter(|name| !name.is_empty())
-            .unwrap_or("main");
-        Self::validate_bookmark_name(target_bookmark)?;
-        Self::ensure_bookmark_authority(authority, target_bookmark)?;
+            .unwrap_or("main")
+            .to_string();
+        Self::validate_bookmark_name(&target_bookmark)?;
+        Self::ensure_bookmark_authority(&authority, &target_bookmark)?;
         // A save that amends the commit while it lands would make a version that
-        // conflicts with it.
-        let workspace = Self::workspace_named_by(&req.source);
-        let workspace = workspace
+        // conflicts with it. The lock is taken before the lane, and no plan in
+        // the lane takes one.
+        let workspace = Self::workspace_named_by(&req.source)
             .map(|name| self.workspace_lock_arc(name))
             .transpose()?;
         let _workspace = workspace
             .as_ref()
             .map(|lock| lock.lock().map_err(|e| anyhow!("workspace lock: {e}")))
             .transpose()?;
-        let _guard = self.begin_publish("land")?;
-        let (heads, head_repo) = self.load_heads()?;
-        let source = self.resolve_rev_to_commit(&req.source)?;
+        let ((mut response, moved), committed) =
+            self.publish(peer, Turn::Intent, move |repository, draft| {
+                repository.plan_land(&req, &target_bookmark, draft)
+            })?;
+        response.head_version = committed.version;
+        if moved {
+            let _ = self.forge_events.send(ForgeEvent::RepoLanded {
+                target_bookmark: response.target_bookmark.clone(),
+                landed_commit_id: response.landed_commit_id.clone(),
+                change_id: response.change_id.clone(),
+                head_version: response.head_version,
+            });
+        }
+        Ok(response)
+    }
+
+    /// The land on top of the draft, and whether it moves the target. The
+    /// response has no version yet.
+    fn plan_land(
+        &self,
+        req: &LandRequest,
+        target_bookmark: &str,
+        draft: &mut Draft,
+    ) -> Result<(LandResponse, bool)> {
+        let head_repo = self.load_draft(draft)?;
+        let source = self.resolve_rev_in(&head_repo, &req.source)?;
         let target = self.bookmark_commit(&head_repo, target_bookmark)?;
 
         let landing = plan_landing(&head_repo, &source, target.as_ref(), req.message.as_deref())?;
         let (Landing::AlreadyThere(tip) | Landing::Move(tip)) = &landing;
         let conflicted_paths = conflicted_paths(&tip.tree())?;
-        let mut response = LandResponse {
+        let response = LandResponse {
             landed_commit_id: tip.id().hex(),
             change_id: tip.change_id().hex(),
             target_bookmark: target_bookmark.to_string(),
@@ -352,8 +374,7 @@ impl Repository {
             conflicted_paths,
         };
         let Landing::Move(tip) = landing else {
-            response.head_version = self.read_heads_metadata()?.version;
-            return Ok(response);
+            return Ok((response, false));
         };
         if response.has_conflict && !req.allow_conflicts.unwrap_or(false) {
             return Err(anyhow::Error::new(LandConflict {
@@ -373,14 +394,7 @@ impl Repository {
             RefName::new(target_bookmark),
             RefTarget::normal(tip.id().clone()),
         );
-        response.head_version =
-            self.publish_transaction_sync(tx, &format!("land onto {target_bookmark}"), &heads)?;
-        let _ = self.forge_events.send(ForgeEvent::RepoLanded {
-            target_bookmark: response.target_bookmark.clone(),
-            landed_commit_id: response.landed_commit_id.clone(),
-            change_id: response.change_id.clone(),
-            head_version: response.head_version,
-        });
-        Ok(response)
+        self.plan_transaction(tx, &format!("land onto {target_bookmark}"), draft)?;
+        Ok((response, true))
     }
 }

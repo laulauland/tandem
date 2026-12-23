@@ -424,7 +424,7 @@ fn a_repeated_publish_does_not_trust_the_records_of_its_entry() {
     let tree = import_tree(&repo, &raw);
     let commit = upload_commit_of(&repo, None, &[&tree]);
     let op = upload_operation(&repo, &initial_op(&repo), &commit);
-    faults.fail_index_writes(1);
+    faults.fail_index_writes(3);
     publish_at(&repo, &op, index(&repo).version).err().unwrap();
     assert_eq!(records_as_v050(&repo, &wal_key(&to_hex(&op.id))), 1);
 

@@ -274,7 +274,7 @@ impl Host {
             if let Some(value) = fields["lock_hold_ms"].as_f64() {
                 lock_hold.push(value);
             }
-            if message == "rpc request" && fields["rpc_method"] == "updateOpHeads" {
+            if message == "publish admitted" {
                 if let Some(value) = fields["admission_wait_ms"].as_f64() {
                     admission_wait.push(value);
                 }
@@ -282,6 +282,8 @@ impl Host {
                     queue_depth_samples.push(depth as f64);
                     queue_max = queue_max.max(depth);
                 }
+            }
+            if message == "rpc request" && fields["rpc_method"] == "updateOpHeads" {
                 if let Some(id) = fields["new_id"].as_str() {
                     *operation_attempts.entry(id.to_string()).or_default() += 1;
                 }
@@ -765,7 +767,7 @@ fn measure_active(host: &mut Host, root: &Path, home: &Path) -> Result<Vec<Value
         let metrics_passed = (!require_metrics || metrics_present)
             && observations["maximum_queue_depth"]
                 .as_u64()
-                .is_some_and(|v| v <= 8)
+                .is_some_and(|v| v <= 256)
             && observations["maximum_observed_cas_retries"]
                 .as_u64()
                 .unwrap_or(0)

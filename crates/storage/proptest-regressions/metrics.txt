@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4f6d31708ee4cfc4b2dfaaf1a74d5cdbd8002756544c08a13c363fdf24867b9f # shrinks to opens = [(243, false), (194, true), (113, true), (196, false), (193, false), (43, false), (144, true), (202, true), (57, true), (252, true), (49, false), (80, true), (45, false), (157, true), (145, false), (143, false), (152, false), (159, false), (241, true), (181, false), (147, false), (147, true), (160, true), (157, false), (73, true), (217, true), (96, false), (189, true), (122, false), (61, false), (96, true), (247, false), (2, false), (160, true), (250, false), (102, false), (31, true), (94, true), (85, true), (144, false), (63, true), (52, false), (143, false), (216, true), (121, true), (171, true), (220, true), (20, false), (255, true), (181, true), (93, false), (235, false), (140, true), (132, false), (103, false), (3, true), (164, false)]

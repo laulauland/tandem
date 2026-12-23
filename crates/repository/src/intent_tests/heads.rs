@@ -100,35 +100,6 @@ fn the_first_merge_of_the_same_heads_is_the_one_that_stays() {
     assert_eq!(repo.remember_merge(&[a], &second).unwrap(), second);
 }
 
-/// A head that arrives while an intent loads is not replaced by it. The heads
-/// then converge, and the bucket must name the result too.
-#[test]
-fn an_intent_converges_with_a_head_that_it_does_not_replace() {
-    let bucket = Bucket::new();
-    let repo = bucket.open();
-    let base = repo.load_head_repo().unwrap();
-    let id = repo.commit(&[], "late", vec![write("late", b"l")]);
-    let late = repo.resolve_rev_to_commit(&id).unwrap();
-    repo.publish_as_client(&base, |tx| set_bookmark(tx, "late", &late));
-
-    let id = repo.commit(&[], "intent", vec![write("intent", b"i")]);
-    let commit = repo.resolve_rev_to_commit(&id).unwrap();
-    let mut tx = base.start_transaction();
-    set_bookmark(tx.repo_mut(), "intent", &commit);
-    let replaced = [base.op_id().clone()];
-    repo.publish_transaction_sync(tx, "intent", &replaced)
-        .unwrap();
-
-    let (_, heads, index) = published(&repo);
-    assert_eq!(heads.len(), 1);
-    assert_eq!(wal::IndexObject::decode(&index).unwrap().op_heads, heads);
-    drop(repo);
-    let cold = bucket.open();
-    assert_eq!(cold.read_jj_op_heads().unwrap(), heads);
-    assert_eq!(cold.files("late"), files([("late", b"l")]));
-    assert_eq!(cold.files("intent"), files([("intent", b"i")]));
-}
-
 /// A set gives the heads in another order each time, and the first of them is
 /// the base of the merge.
 #[test]
@@ -147,7 +118,7 @@ fn heads_of_the_same_millisecond_have_one_order() {
         .collect();
     let mut expected = ids.clone();
     expected.sort();
-    for arriving in [None, Some(&expected[0])] {
+    for arriving in [&[][..], &expected[..1]] {
         for _ in 0..20 {
             let operations = ids
                 .iter()
@@ -155,7 +126,7 @@ fn heads_of_the_same_millisecond_have_one_order() {
                 .collect();
             let order = crate::order_op_heads(operations, arriving).unwrap();
             let mut order: Vec<_> = order.iter().map(|op| op.id().clone()).collect();
-            if arriving.is_some() {
+            if !arriving.is_empty() {
                 order.rotate_right(1);
             }
             assert_eq!(order, expected);
@@ -173,8 +144,8 @@ fn a_failed_publish_leaves_divergent_heads_as_they_were() {
 
     for fault in [
         (|repo| repo.faults.fail_wal_writes(1)) as fn(&TestRepo),
-        |repo| repo.faults.fail_index_writes(1),
-        |repo| repo.faults.set_index_cas_conflicts(1),
+        |repo| repo.faults.fail_index_writes(3),
+        |repo| repo.faults.set_index_cas_conflicts(3),
     ] {
         fault(&repo);
         repo.try_land(&source).unwrap_err();
@@ -353,10 +324,10 @@ fn work_on_a_commit_that_only_the_merge_of_the_heads_made_is_durable() {
         // An attempt that did not reach the index must not make the rebased
         // commit look like one that the bucket has.
         if publish != "snapshot" {
-            repo.faults.fail_index_writes(1);
+            repo.faults.fail_index_writes(3);
             repo.set_bookmark_sync("mine", &rebased, &ADMIN)
                 .unwrap_err();
-            repo.faults.fail_index_writes(1);
+            repo.faults.fail_index_writes(3);
             repo.try_land(&rebased).unwrap_err();
         }
         let expected = files([("base", b"new\x00\xff"), ("child", b"child\xff")]);

@@ -775,8 +775,8 @@ mod tests {
     /// while another served head still carries it.
     ///
     /// This is the multi-head case, and it is a real state: when
-    /// `reconcile_jj_op_heads` cannot order or merge two divergent heads it
-    /// hands back the unmerged set, so the server goes on serving both. Say
+    /// the server cannot order or merge two divergent heads, it publishes the
+    /// unmerged set, so the server goes on serving both. Say
     /// `Oa` is an older branch that predates `agent-b/keep-me` and `Ob` is
     /// agent-b's head that has it. agent-a publishes an operation whose only
     /// parent is `Ob` and whose view is `Ob`'s minus the bookmark. Because it

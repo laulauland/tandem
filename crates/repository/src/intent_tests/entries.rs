@@ -195,12 +195,12 @@ fn a_failed_publish_changes_nothing_and_can_be_repeated() {
     repo.faults.fail_wal_writes(1);
     repo.try_land(&commit).unwrap_err();
     assert_unchanged("after a WAL failure");
-    repo.faults.fail_index_writes(1);
+    repo.faults.fail_index_writes(3);
     repo.try_land(&commit).unwrap_err();
     assert_unchanged("after an index failure");
-    repo.faults.set_index_cas_conflicts(1);
+    repo.faults.set_index_cas_conflicts(3);
     let error = repo.try_land(&commit).unwrap_err();
-    assert!(error.to_string().contains("retry"), "{error:#}");
+    assert!(error.to_string().contains("did not confirm"), "{error:#}");
     assert_unchanged("after an index conflict");
     repo.faults.fail_wal_writes(1);
     repo.set_bookmark_sync("b", &commit, &ADMIN).unwrap_err();

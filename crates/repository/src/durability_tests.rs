@@ -6,6 +6,7 @@
 
 mod compactions;
 mod gaps;
+mod groups;
 mod hosts;
 mod interleavings;
 mod old_checkpoints;
@@ -335,12 +336,12 @@ fn import_past_the_staging_limit_is_durable_when_acknowledged() {
 
 #[test]
 fn commit_rebased_by_a_server_merge_survives_disk_loss() {
-    for failed_index_writes in 0..3 {
-        rebase_by_a_server_merge(failed_index_writes);
+    for failures in 0..3 {
+        rebase_by_a_server_merge(failures);
     }
 }
 
-fn rebase_by_a_server_merge(failed_index_writes: u64) {
+fn rebase_by_a_server_merge(failures: usize) {
     let host = Host::new();
     let faults = Arc::new(FaultPoints::default());
     let repo = host.start_with(faults.clone());
@@ -361,15 +362,13 @@ fn rebase_by_a_server_merge(failed_index_writes: u64) {
     let add_child = upload_operation(&repo, &base.id, &child_commit);
 
     assert!(publish_at(&repo, &amend, version).unwrap().ok);
-    assert!(!publish_at(&repo, &add_child, version).unwrap().ok);
-    for _ in 0..failed_index_writes {
-        faults.fail_index_writes(1);
-        let version = repo.get_heads_sync().unwrap().version;
+    for _ in 0..failures {
+        // All attempts of one publish.
+        faults.fail_index_writes(3);
         assert!(publish_at(&repo, &add_child, version).is_err());
         // Readers merge the heads in memory between the attempts.
         repo.list_bookmarks_sync().unwrap();
     }
-    let version = repo.get_heads_sync().unwrap().version;
     let acknowledged = publish_at(&repo, &add_child, version).unwrap();
     assert!(acknowledged.ok);
     let acknowledged: Vec<_> = acknowledged.heads.iter().map(|id| to_hex(id)).collect();
@@ -461,10 +460,10 @@ fn retry_of_an_orphan_entry_keeps_its_uploads() {
         if a_wal_fails {
             faults.fail_wal_writes(1);
         } else {
-            faults.fail_index_writes(1);
+            faults.fail_index_writes(3);
         }
         assert!(publish_at(&repo, &a, version).is_err());
-        faults.fail_index_writes(1);
+        faults.fail_index_writes(3);
         assert!(publish_at(&repo, &b, version).is_err());
 
         publish(&repo, &b);

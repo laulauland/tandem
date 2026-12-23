@@ -2308,6 +2308,7 @@ fn run_serve(
     // reactor while another request waits behind it.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(server::BLOCKING_THREADS)
         .build()
         .unwrap();
 

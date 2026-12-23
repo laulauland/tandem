@@ -76,6 +76,9 @@ fn concurrent_clones_after_reattached_workspace_rewrites_can_publish_without_rep
     concurrent_clones_after_rewrites("bench", true);
 }
 
+/// More than the server once let wait.
+const CLONES: usize = 12;
+
 fn concurrent_clones_after_rewrites(seed_name: &str, reattach: bool) {
     let bucket = tempfile::tempdir().unwrap();
     let mut fx = ServerFixture::builder()
@@ -100,8 +103,8 @@ fn concurrent_clones_after_rewrites(seed_name: &str, reattach: bool) {
             common::assert_ok(&fx.run(&seed, &["status"]), "rewrite after reattach");
         }
     }
-    let barrier = Arc::new(Barrier::new(4));
-    let clones: Vec<_> = (0..4)
+    let barrier = Arc::new(Barrier::new(CLONES));
+    let clones: Vec<_> = (0..CLONES)
         .map(|index| {
             let name = format!("parallel-{index}");
             let dir = fx.dir(&name);

@@ -20,10 +20,10 @@ use jj_tandem_jj::ids::is_root_operation_hex;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_wal::{self as wal, RecordKind};
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, RwLockReadGuard, RwLockWriteGuard};
 
 use super::bucket::{self, encoded_record_len, object_kind_for_record, StagingBudget};
-use super::closure::{CommitNode, ObjectGraph, ObjectKey, Walk};
+use super::closure::{CommitNode, Delta, ObjectGraph, ObjectKey, Walk};
 use super::record::{git_parents, is_loss, missing};
 use super::storage_v2::{catalog_kind, KIND_OPERATION};
 use super::Repository;
@@ -33,13 +33,17 @@ use super::Repository;
 /// encoded and as much decoded.
 const ENTRY_READERS: usize = 4;
 
+/// How many WAL entries a publish writes at the same time.
+const ENTRY_WRITERS: usize = 16;
+/// Object bytes that a publish collects before it writes them. The entry that
+/// goes over it can be as large as the format allows.
+const ENTRIES_BYTES: usize = 16 * 1024 * 1024;
+
 /// Operation heads whose complete contents are in WAL entries or a checkpoint.
 /// They become evidence when the index names them, not earlier.
+#[derive(Default)]
 pub(super) struct RestorableHeads {
     heads: Vec<String>,
-    /// Heads whose objects did not fit in one entry, with the last of the
-    /// operations that carry the rest.
-    continued: Vec<(OperationId, OperationId)>,
     operations: Vec<OperationId>,
     objects: Vec<ObjectKey>,
     /// Objects that got a good record in the place of a lossy or missing one.
@@ -84,6 +88,15 @@ pub(super) struct Evidence {
 struct Reservation {
     budget: Arc<StagingBudget>,
     bytes: usize,
+}
+
+/// A WAL entry that is not in the bucket yet.
+struct Entry {
+    op_hex: String,
+    entry: wal::WalEntry,
+    /// The objects in it, apart from the operation and its view.
+    keys: Vec<ObjectKey>,
+    reservation: Reservation,
 }
 
 impl Reservation {
@@ -161,17 +174,16 @@ impl Repository {
     /// Every operation gets its own WAL entry with the objects that it adds to
     /// its ancestors. Objects that do not fit continue in further operations
     /// on top, which change nothing in the view; these replace the head. The
-    /// first of the heads also gets what the bucket lacks of older ones.
+    /// first of the heads also gets what the bucket lacks of older ones. The
+    /// entries go out together: only the index decides what counts, so their
+    /// order does not matter.
     pub(super) fn make_restorable(&self, heads: &[String]) -> Result<RestorableHeads> {
         let slot = self.current_evidence()?;
         let evidence = slot.as_ref().context("evidence was just built")?;
         let mut unwritten = evidence.unwritten.clone();
         let mut result = RestorableHeads {
-            heads: Vec::new(),
-            continued: Vec::new(),
-            operations: Vec::new(),
-            objects: Vec::new(),
             repaired: evidence.unwritten.iter().cloned().collect(),
+            ..Default::default()
         };
 
         for head in heads {
@@ -181,43 +193,69 @@ impl Repository {
             }
             let head_id = OperationId::new(from_hex(head)?);
             let mut queue = VecDeque::from(std::mem::take(&mut unwritten));
-            let mut walk = self.walk_from(evidence);
-            let mut tip: Option<Operation> = None;
-            for operation in self.operations_below(&head_id, |id| self.is_covered(id, evidence))? {
-                // An entry may lean on its ancestors only, not on a sibling.
-                if tip.is_some_and(|tip| !operation.parent_ids().contains(tip.id())) {
-                    walk = self.walk_from(evidence);
-                }
-                let delta = walk.extend(self.commits_named_by(&operation)?)?;
+            let mut entries = Vec::new();
+            let operations = self.operations_below(&head_id, |id| self.is_covered(id, evidence))?;
+            for (operation, delta) in self.deltas(&operations, evidence)? {
                 if let Some(key) = delta.missing.first() {
                     return Err(self.why_missing(key));
                 }
                 let repairs = self.repairs_for(&delta.objects, evidence, &result.repaired)?;
                 let objects = delta.objects.iter();
-                let unpacked = objects.filter(|key| !self.is_packed(key) && !repairs.contains(key));
+                let unpacked = objects.filter(|key| !self.is_packed(key));
                 queue.extend(repairs.iter().chain(unpacked).cloned());
                 result.objects.extend(delta.objects);
                 result.repaired.extend(repairs);
-                self.write_entry(operation.id(), &mut queue)?;
+                entries.push(self.fill_entry(operation.id(), &mut queue)?);
                 result.operations.push(operation.id().clone());
-                tip = Some(operation);
+                let bytes: usize = entries.iter().map(|entry| entry.reservation.bytes).sum();
+                if entries.len() == ENTRY_WRITERS || bytes >= ENTRIES_BYTES {
+                    self.write_entries(std::mem::take(&mut entries), &mut queue)?;
+                }
             }
+            self.write_entries(entries, &mut queue)?;
 
-            let mut tip_id = head_id.clone();
+            let mut tip_id = head_id;
             while !queue.is_empty() {
                 let next = self.continue_operation(&self.operation(&tip_id)?)?;
                 tip_id = next.id().clone();
-                self.write_entry(&tip_id, &mut queue)?;
+                let entry = self.fill_entry(&tip_id, &mut queue)?;
+                self.write_entries(vec![entry], &mut queue)?;
                 result.operations.push(tip_id.clone());
             }
             result.heads.push(tip_id.hex());
-            if tip_id != head_id {
-                result.continued.push((head_id, tip_id));
-            }
         }
         result.heads.sort();
         result.heads.dedup();
         Ok(result)
+    }
+
+    /// What each of `operations`, which come parents first, adds to its
+    /// ancestors. An entry may lean on its ancestors only, not on a sibling.
+    fn deltas<'a>(
+        &self,
+        operations: &'a [Operation],
+        evidence: &Evidence,
+    ) -> Result<Vec<(&'a Operation, Delta)>> {
+        let mut deltas: Vec<(&Operation, Delta)> = Vec::new();
+        let mut walk = self.walk_from(evidence);
+        let ids: HashSet<&OperationId> = operations.iter().map(Operation::id).collect();
+        for operation in operations {
+            let mut parents = operation.parent_ids().iter().filter(|id| ids.contains(id));
+            let last = deltas.last().map(|(last, _)| last.id());
+            // The walk goes on where it is if that is the only parent.
+            if parents.next() != last || parents.next().is_some() {
+                let mut ancestors: HashSet<&OperationId> = operation.parent_ids().iter().collect();
+                walk = self.walk_from(evidence);
+                for (other, delta) in deltas.iter().rev() {
+                    if ancestors.contains(other.id()) {
+                        ancestors.extend(other.parent_ids());
+                        walk.skip(&delta.objects);
+                    }
+                }
+            }
+            deltas.push((operation, walk.extend(self.commits_named_by(operation)?)?));
+        }
+        Ok(deltas)
     }
 
     /// What the bucket has to be able to replay for `objects`, cannot replay
@@ -286,13 +324,13 @@ impl Repository {
     /// How many objects a publish has to keep in mind since the checkpoint.
     #[cfg(test)]
     pub(super) fn evidence_objects(&self) -> usize {
-        let slot = self.evidence_slot().unwrap();
+        let slot = self.evidence.read().unwrap();
         slot.as_ref().map_or(0, |evidence| evidence.objects.len())
     }
 
     /// Record that the index names `published`.
     pub(super) fn mark_restorable(&self, published: &RestorableHeads) -> Result<()> {
-        if let Some(evidence) = self.evidence_slot()?.as_mut() {
+        if let Some(evidence) = self.evidence_mut()?.as_mut() {
             if !published.operations.is_empty() {
                 let operations = published.operations.iter().cloned();
                 evidence.operations.extend(operations);
@@ -302,19 +340,6 @@ impl Repository {
                     evidence.unreplayable.remove(key);
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// Put the continuations of indexed heads in the place of these heads in
-    /// the local head set.
-    pub(super) fn apply_continuations(&self, published: &RestorableHeads) -> Result<()> {
-        for (head, continuation) in &published.continued {
-            pollster::block_on(
-                self.op_heads_store
-                    .update_op_heads(std::slice::from_ref(head), continuation),
-            )
-            .map_err(|e| anyhow!("continue op head {}: {e}", head.hex()))?;
         }
         Ok(())
     }
@@ -352,28 +377,57 @@ impl Repository {
 
     // ─── Evidence ─────────────────────────────────────────────────────────────
 
-    fn evidence_slot(&self) -> Result<MutexGuard<'_, Option<Evidence>>> {
+    fn evidence_mut(&self) -> Result<RwLockWriteGuard<'_, Option<Evidence>>> {
         self.evidence
-            .lock()
+            .write()
             .map_err(|e| anyhow!("evidence lock: {e}"))
     }
 
-    /// The evidence, first brought up to the heads that the index names.
-    fn current_evidence(&self) -> Result<MutexGuard<'_, Option<Evidence>>> {
-        let mut slot = self.evidence_slot()?;
+    /// The evidence, first brought up to the heads that the index names. A
+    /// publish holds it during its bucket writes, and others may read it then.
+    fn current_evidence(&self) -> Result<RwLockReadGuard<'_, Option<Evidence>>> {
+        loop {
+            let slot = self
+                .evidence
+                .read()
+                .map_err(|e| anyhow!("evidence lock: {e}"))?;
+            if let Some(evidence) = slot.as_ref() {
+                if self.unverified_heads(evidence)?.is_empty() {
+                    return Ok(slot);
+                }
+            }
+            drop(slot);
+            self.refresh_evidence()?;
+        }
+    }
+
+    /// The indexed heads that this evidence does not cover. All of them, if the
+    /// evidence is from before the present checkpoint.
+    fn unverified_heads(&self, evidence: &Evidence) -> Result<Vec<OperationId>> {
+        let old = evidence.checkpoint_id != self.catalog.checkpoint_id();
+        let mut heads = Vec::new();
+        for head in self.indexed_heads()? {
+            let id = OperationId::new(from_hex(&head)?);
+            if old || !(is_root_operation_hex(&head) || self.is_covered(&id, evidence)) {
+                heads.push(id);
+            }
+        }
+        Ok(heads)
+    }
+
+    fn refresh_evidence(&self) -> Result<()> {
+        let mut slot = self.evidence_mut()?;
         let checkpoint_id = self.catalog.checkpoint_id();
         let evidence = match slot.take_if(|old| old.checkpoint_id == checkpoint_id) {
             Some(evidence) => evidence,
             None => self.checkpoint_evidence(checkpoint_id)?,
         };
         let evidence = slot.insert(evidence);
-        for head in self.indexed_heads()? {
-            if !is_root_operation_hex(&head) {
-                self.verify_indexed(&OperationId::new(from_hex(&head)?), evidence)
-                    .with_context(|| format!("verify indexed op head {head}"))?;
-            }
+        for head in self.unverified_heads(evidence)? {
+            self.verify_indexed(&head, evidence)
+                .with_context(|| format!("verify indexed op head {}", head.hex()))?;
         }
-        Ok(slot)
+        Ok(())
     }
 
     fn checkpoint_evidence(&self, checkpoint_id: Option<String>) -> Result<Evidence> {
@@ -491,7 +545,9 @@ impl Repository {
             let Some(entry) = self.read_wal_entry(&wal::wal_key(&hex), &hex)? else {
                 // The operation is indexed, so an entry has to be there.
                 tracing::warn!(op_id = %hex, "indexed operation has no WAL entry; writing it");
-                self.write_entry(operation.id(), &mut VecDeque::new())?;
+                let mut queue = VecDeque::new();
+                let entry = self.fill_entry(operation.id(), &mut queue)?;
+                self.write_entries(vec![entry], &mut queue)?;
                 return Ok(Vec::new());
             };
             self.replayable_objects(entry)
@@ -618,7 +674,7 @@ impl Repository {
         Ok(operations)
     }
 
-    fn operation(&self, id: &OperationId) -> Result<Operation> {
+    pub(super) fn operation(&self, id: &OperationId) -> Result<Operation> {
         found_in_op_store(
             pollster::block_on(self.repo_loader.load_operation(id)),
             RecordKind::Operation,
@@ -667,9 +723,9 @@ impl Repository {
         Ok(Operation::new(op_store, id, data))
     }
 
-    /// Write the entry of one operation with as many objects from the front of
-    /// `queue` as fit. What the entry does not hold afterwards stays queued.
-    fn write_entry(&self, id: &OperationId, queue: &mut VecDeque<ObjectKey>) -> Result<()> {
+    /// The entry of one operation with as many objects from the front of `queue`
+    /// as fit.
+    fn fill_entry(&self, id: &OperationId, queue: &mut VecDeque<ObjectKey>) -> Result<Entry> {
         let mut reservation = Reservation {
             budget: self.host.staging_budget.clone(),
             bytes: 0,
@@ -709,18 +765,50 @@ impl Repository {
             records: objects,
         };
         bucket::validate_wal_entry(&hex, &entry).context("check a WAL entry before its write")?;
-        if self.put_wal_entry(&hex, &entry)? || keys.is_empty() {
-            return Ok(());
+        Ok(Entry {
+            op_hex: hex,
+            entry,
+            keys,
+            reservation,
+        })
+    }
+
+    /// Write all `entries`, at the same time. An attempt that never reached the
+    /// index may have written one of them before. It cannot change, so what it
+    /// does not hold goes back to `queue`.
+    fn write_entries(&self, entries: Vec<Entry>, queue: &mut VecDeque<ObjectKey>) -> Result<()> {
+        let write = |entry: Entry| -> Result<Vec<ObjectKey>> {
+            let is_new = self.put_wal_entry(&entry.op_hex, &entry.entry)?;
+            let (op_hex, mut keys) = (entry.op_hex, entry.keys);
+            drop((entry.entry, entry.reservation));
+            if is_new || keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let held = self.replayable_objects(self.fetch_wal_entry(&op_hex)?)?;
+            let held: HashSet<ObjectKey> = held.into_iter().collect();
+            keys.retain(|key| !held.contains(key));
+            Ok(keys)
+        };
+        let results: Vec<Result<Vec<ObjectKey>>> = std::thread::scope(|scope| {
+            let mut entries = entries.into_iter();
+            // One entry is the usual case, and needs no thread.
+            let first = entries.next();
+            let writers: Vec<_> = entries
+                .map(|entry| scope.spawn(move || write(entry)))
+                .collect();
+            let first = first.map(write);
+            let rest = writers.into_iter().map(|writer| {
+                writer
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("a WAL entry writer panicked")))
+            });
+            first.into_iter().chain(rest).collect()
+        });
+        for keys in results.into_iter().rev() {
+            for key in keys?.into_iter().rev() {
+                queue.push_front(key);
+            }
         }
-        // An attempt that never reached the index wrote this entry. It cannot
-        // change, so count only what it really holds.
-        drop(entry);
-        let held = self.replayable_objects(self.fetch_wal_entry(&hex)?)?;
-        let held: HashSet<ObjectKey> = held.into_iter().collect();
-        for key in keys.into_iter().rev() {
-            queue.push_front(key);
-        }
-        queue.retain(|key| !held.contains(key));
         Ok(())
     }
 }

@@ -58,6 +58,16 @@ impl From<anyhow::Error> for CasError {
     }
 }
 
+/// Marks an error of the bucket itself. The same call can succeed later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BucketUnavailable;
+
+impl fmt::Display for BucketUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the bucket did not do what it was asked")
+    }
+}
+
 /// A bucket: flat key space, immutable writes plus one compare-and-swap slot.
 pub trait ObjectStore: Send + Sync + fmt::Debug {
     /// Short backend name for logs (`filesystem` / `s3`).

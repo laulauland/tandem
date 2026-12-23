@@ -28,7 +28,6 @@ use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, Repositories
 use jj_tandem_storage::{AccessFailure, CasError, ObjectStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 
 use crate::auth::{self, AuthMode, PeerContext};
 use crate::Server;
@@ -112,9 +111,7 @@ pub struct ForgeServer {
     repo_gates: Mutex<HashMap<String, Arc<RepoGate>>>,
     engines: LoadingSlots<Server>,
     auth_mode: AuthMode,
-    body_admission: Arc<Semaphore>,
-    control_body_admission: Arc<Semaphore>,
-    publish_admission: Arc<Semaphore>,
+    body_admission: crate::BodyAdmission,
     stream_admission: crate::streaming::Admission,
     faults: Arc<jj_tandem_repository::FaultPoints>,
     resources: HostResources,
@@ -159,9 +156,7 @@ impl ForgeServer {
             repo_gates: Mutex::new(HashMap::new()),
             engines: LoadingSlots::new(max_resident_engines),
             auth_mode,
-            body_admission: Arc::new(Semaphore::new(crate::FORGE_BODY_ADMISSION)),
-            control_body_admission: Arc::new(Semaphore::new(crate::FORGE_CONTROL_BODY_ADMISSION)),
-            publish_admission: Arc::new(Semaphore::new(crate::FORGE_PUBLISH_ADMISSION)),
+            body_admission: crate::BodyAdmission::default(),
             stream_admission: crate::streaming::Admission::new(&resources.metrics),
             faults: jj_tandem_repository::FaultPoints::from_environment(),
             resources,
@@ -245,15 +240,11 @@ impl ForgeServer {
         jj_tandem_storage::check_access(self.bucket.as_ref())
     }
 
-    /// The loaded repositories that take no writes.
-    pub(crate) fn repositories_behind(&self) -> Vec<Arc<Repository>> {
-        let mut behind = Vec::new();
-        self.engines.for_each_ready(|engine| {
-            if engine.repository.lag().is_some() {
-                behind.push(Arc::clone(&engine.repository));
-            }
-        });
-        behind
+    pub(crate) fn open_repositories(&self) -> Vec<Arc<Repository>> {
+        let mut open = Vec::new();
+        self.engines
+            .for_each_ready(|engine| open.push(Arc::clone(&engine.repository)));
+        open
     }
 
     /// Evict resident engines that no active request is using.
@@ -574,13 +565,11 @@ impl ForgeServer {
 
     fn engine(&self, name: &str, repository: Repository) -> Arc<Server> {
         Arc::new(
-            Server::from_repository_with_admissions(
+            Server::from_repository_with_admission(
                 repository,
                 name,
                 self.auth_mode.clone(),
                 self.body_admission.clone(),
-                self.control_body_admission.clone(),
-                self.publish_admission.clone(),
             )
             .with_stream_admission(self.stream_admission.clone())
             .with_github_app_slot(Arc::clone(&self.github_app))
@@ -1245,13 +1234,7 @@ impl ForgeError {
 
 impl IntoResponse for ForgeError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(wire::ErrorBody {
-                error: self.message,
-            }),
-        )
-            .into_response()
+        crate::http::error_response(self.status, self.message)
     }
 }
 
@@ -4889,7 +4872,11 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                anyhow::Error::new(jj_tandem_repository::HostBusy("full".to_string())),
+                anyhow::Error::new(jj_tandem_repository::HostBusy::QueueFull),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                anyhow::anyhow!("no route").context(jj_tandem_storage::BucketUnavailable),
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
         ] {
@@ -4897,6 +4884,12 @@ mod tests {
             assert_eq!(crate::http::publish_refusal(&error), Some(status));
             assert_eq!(ForgeError::from_error(error).status, status);
         }
+        // To come again does not help, so it is no 503.
+        let closed = anyhow::Error::new(jj_tandem_repository::HostBusy::Closed);
+        let closed = closed.context("nothing was published");
+        assert_eq!(crate::http::publish_refusal(&closed), None);
+        let status = ForgeError::from_error(closed).status;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -5103,7 +5096,19 @@ mod tests {
         };
         // The pass stops at the second repository, because a publish holds it.
         let second = harness.forge.load_ready_engine("b").unwrap().unwrap();
-        let publish = second.engine.acquire_publish().await.unwrap();
+        harness.forge.faults.hold_next_wal_write();
+        let engine = Arc::clone(&second.engine);
+        let publish = tokio::task::spawn_blocking(move || {
+            engine.set_bookmark_sync(
+                "main",
+                "root()",
+                &jj_tandem_repository::PublishAuthority::Admin,
+            )
+        });
+        let faults = Arc::clone(&harness.forge.faults);
+        tokio::task::spawn_blocking(move || faults.wait_for_held_wal_write())
+            .await
+            .unwrap();
         let pass = tokio::spawn({
             let forge = Arc::clone(&harness.forge);
             async move {
@@ -5121,7 +5126,8 @@ mod tests {
         pass.abort();
         assert!(pass.await.unwrap_err().is_cancelled());
         assert!(depth(0), "an aborted pass leaves no queue");
-        drop(publish);
+        harness.forge.faults.release_wal_write();
+        publish.await.unwrap().unwrap();
     }
 
     #[tokio::test]

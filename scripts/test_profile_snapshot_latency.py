@@ -80,7 +80,7 @@ def fixture():
     ]
     host += [
         event({"lock_wait_us": 0, "lock_hold_us": 20000}),
-        event({"message": "rpc request", "admission_wait_ms": 0, "queue_depth": 0}),
+        event({"message": "publish admitted", "admission_wait_ms": 0, "queue_depth": 0}),
     ]
     client.append(event({"message": "op-head update succeeded", "cas_retries": 0}))
     requests[-1]["events"] = host + [

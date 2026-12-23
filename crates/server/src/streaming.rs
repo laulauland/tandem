@@ -88,11 +88,10 @@ impl Pool {
         // because it waits at its own end.
         let Ok(permit) = Arc::clone(&self.places).try_acquire_owned() else {
             self.metrics.rejected();
-            let error = ApiError::new(
+            return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "this host serves as many streams as it can",
-            );
-            return Ok(([(header::RETRY_AFTER, "1")], error).into_response());
+            ));
         };
         let started = Instant::now();
         let place = (permit, self.metrics.admitted());

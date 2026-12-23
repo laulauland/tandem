@@ -11,7 +11,7 @@
 //! two are repository content.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -68,15 +68,19 @@ struct Inner {
     http_requests: Counters<3>,
     http_duration: Histograms<2>,
     event_subscribers: Gauge,
+    body_wait: Histogram,
 
     object_streams: StreamMetrics,
     history_streams: StreamMetrics,
 
-    publish_active: Gauges<1>,
+    publish_lane_closed: Gauges<1>,
     publish_queued: Gauges<1>,
-    publish_rejected: Counters<1>,
+    publish_rejected: Counters<2>,
     publish_wait: Histograms<1>,
-    publish_hold: Histograms<1>,
+    publish_phase: Histograms<1>,
+    publish_group_age: Gauges<1>,
+    /// When the group in progress of each publisher began, with its label.
+    publish_groups: Mutex<BTreeMap<String, (String, Instant)>>,
 
     bucket_duration: Histograms<2>,
     bucket_failures: AtomicU64,
@@ -93,7 +97,6 @@ struct Inner {
 
     actor_state: Gauges<2>,
     actor_queue_depth: Gauges<1>,
-    actor_wait: Histograms<1>,
     actor_errors: Counters<1>,
 
     /// Locked from the first assignment to the end of the page, so that each
@@ -202,6 +205,12 @@ impl Default for Metrics {
                 "Time to the response headers",
             ),
             event_subscribers: gauge(r, "event_subscribers", "Open event streams"),
+            body_wait: register(
+                r,
+                "body_admission_wait_seconds",
+                "Wait for the memory of a request body",
+                seconds(),
+            ),
             object_streams: StreamMetrics {
                 active: gauge(
                     r,
@@ -262,30 +271,33 @@ impl Default for Metrics {
                     Counter::default(),
                 ),
             },
-            publish_active: register(
+            publish_lane_closed: register(
                 r,
-                "publish_active",
-                "Publishes that hold their repository",
+                "publish_lane_closed",
+                "Repositories that take no publishes after a panic, until a restart",
                 Family::default(),
             ),
             publish_queued: register(
                 r,
                 "publish_queued",
-                "Publishes that wait for admission",
+                "Publishes that wait for the next group",
                 Family::default(),
             ),
             publish_rejected: register(
                 r,
                 "publish_rejected",
-                "Publishes refused with 503 because the queue was full",
+                "Publishes refused before they were tried",
                 Family::default(),
             ),
-            publish_wait: timings(r, "publish_wait_seconds", "Wait for publish admission"),
-            publish_hold: timings(
+            publish_wait: timings(r, "publish_wait_seconds", "Wait for a publish group"),
+            publish_phase: timings(r, "publish_phase_seconds", "Steps of a publish group"),
+            publish_group_age: register(
                 r,
-                "publish_hold_seconds",
-                "Time a publish held its repository",
+                "publish_group_age_seconds",
+                "Time since the publish group in progress began, or 0",
+                Family::default(),
             ),
+            publish_groups: Mutex::default(),
             bucket_duration: timings(
                 r,
                 "bucket_operation_duration_seconds",
@@ -347,11 +359,6 @@ impl Default for Metrics {
                 "actor_queue_depth",
                 "Work items that wait for a background actor",
                 Family::default(),
-            ),
-            actor_wait: timings(
-                r,
-                "actor_wait_seconds",
-                "Time a work item waited for a background actor",
             ),
             actor_errors: register(
                 r,
@@ -422,11 +429,29 @@ impl Metrics {
                 .get_or_create(&[("state", state.into())])
                 .set(count as i64);
         }
+        self.sample_group_ages();
 
         let mut page = String::new();
         prometheus_text::encode(&mut page, &self.0.registry)
             .expect("writing to a String cannot fail");
         page
+    }
+
+    /// The oldest group counts, where several repositories share a label.
+    fn sample_group_ages(&self) {
+        let named = lock(&self.0.repositories).clone();
+        let mut ages: BTreeMap<String, i64> = named.into_iter().map(|name| (name, 0)).collect();
+        if ages.len() == MAX_REPOSITORY_LABELS {
+            ages.insert(OTHER_REPOSITORIES.to_string(), 0);
+        }
+        for (label, began) in lock(&self.0.publish_groups).values() {
+            let age = ages.entry(label.clone()).or_default();
+            *age = (*age).max(began.elapsed().as_secs() as i64);
+        }
+        for (label, age) in ages {
+            let labels: Labels<1> = [("repository", label.into())];
+            self.0.publish_group_age.get_or_create(&labels).set(age);
+        }
     }
 
     /// `route` must be a route template, never the path of a request.
@@ -449,6 +474,11 @@ impl Metrics {
     /// Count one open event stream until the guard drops.
     pub fn event_subscriber(&self) -> GaugeGuard {
         GaugeGuard::enter(&self.0.event_subscribers)
+    }
+
+    /// A request had to wait this long before the host read its body.
+    pub fn body_waited(&self, elapsed: Duration) {
+        self.0.body_wait.observe(elapsed.as_secs_f64());
     }
 
     /// Series of the whole host, because its repositories share the places.
@@ -555,11 +585,12 @@ impl Metrics {
         let labels: Labels<1> = [("repository", label.to_string().into())];
         let inner = &self.0;
         PublishMetrics {
-            active: inner.publish_active.get_or_create_owned(&labels),
-            queued: inner.publish_queued.get_or_create_owned(&labels),
-            rejected: inner.publish_rejected.get_or_create_owned(&labels),
+            host: inner.clone(),
+            name: repository.to_string(),
+            repository: label.to_string(),
+            closed: Share::of(inner.publish_lane_closed.get_or_create_owned(&labels)),
+            queued: Share::of(inner.publish_queued.get_or_create_owned(&labels)),
             wait: inner.publish_wait.get_or_create_owned(&labels),
-            hold: inner.publish_hold.get_or_create_owned(&labels),
         }
     }
 
@@ -578,7 +609,6 @@ impl Metrics {
                 })
                 .collect(),
             queue_depth: self.0.actor_queue_depth.get_or_create_owned(&labels),
-            wait: self.0.actor_wait.get_or_create_owned(&labels),
             errors: self.0.actor_errors.get_or_create_owned(&labels),
         }
     }
@@ -659,36 +689,81 @@ pub struct CacheMetrics {
     pub(crate) evictions: Counter,
 }
 
-/// Publish admission series of one repository. See [`Metrics::publisher`].
-#[derive(Debug, Clone)]
+/// What one reporter adds to a gauge that several can share. It goes away with
+/// the reporter.
+struct Share {
+    gauge: Gauge,
+    value: i64,
+}
+
+impl Share {
+    fn of(gauge: Gauge) -> Self {
+        Self { gauge, value: 0 }
+    }
+
+    fn set(&mut self, value: i64) {
+        self.gauge.inc_by(value - self.value);
+        self.value = value;
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// Publish lane series of one repository. See [`Metrics::publisher`].
 pub struct PublishMetrics {
-    active: Gauge,
-    queued: Gauge,
-    rejected: Counter,
+    host: Arc<Inner>,
+    name: String,
+    /// The label.
+    repository: String,
+    closed: Share,
+    queued: Share,
     wait: Histogram,
-    hold: Histogram,
 }
 
 impl PublishMetrics {
-    /// Count one publish that was answered with 503.
-    pub fn rejected(&self) {
-        self.rejected.inc();
+    /// Count publishes that were refused.
+    pub fn rejected(&self, reason: &'static str, publishes: usize) {
+        self.host
+            .publish_rejected
+            .get_or_create(&[
+                ("repository", self.repository.clone().into()),
+                ("reason", reason.into()),
+            ])
+            .inc_by(publishes as u64);
     }
 
-    /// Count one waiting publish until the guard drops, also when the caller
-    /// disconnects.
-    pub fn queued(&self) -> GaugeGuard {
-        GaugeGuard::enter(&self.queued)
+    /// The name for the log, also when the label is [`OTHER_REPOSITORIES`].
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    /// Count one admitted publish until the guard drops.
-    pub fn admitted(&self, waited: Duration) -> GaugeGuard {
-        self.wait.observe(waited.as_secs_f64());
-        GaugeGuard::enter(&self.active)
+    pub fn lane(&mut self, waiting: usize, is_closed: bool) {
+        self.queued.set(waiting as i64);
+        self.closed.set(is_closed.into());
     }
 
-    pub fn held(&self, elapsed: Duration) {
-        self.hold.observe(elapsed.as_secs_f64());
+    /// When the group in progress began, or `None` between groups.
+    pub fn group(&self, began: Option<Instant>) {
+        let mut groups = lock(&self.host.publish_groups);
+        match began {
+            Some(began) => groups.insert(self.name.clone(), (self.repository.clone(), began)),
+            None => groups.remove(&self.name),
+        };
+    }
+
+    pub fn waited(&self, elapsed: Duration) {
+        self.wait.observe(elapsed.as_secs_f64());
+    }
+
+    pub fn phase(&self, phase: &'static str, elapsed: Duration) {
+        self.host
+            .publish_phase
+            .get_or_create(&[("phase", phase.into())])
+            .observe(elapsed.as_secs_f64());
     }
 }
 
@@ -697,7 +772,6 @@ impl PublishMetrics {
 pub struct ActorMetrics {
     states: Vec<(&'static str, Gauge)>,
     queue_depth: Gauge,
-    wait: Histogram,
     errors: Counter,
 }
 
@@ -716,10 +790,6 @@ impl ActorMetrics {
     /// drops, also when the pass is aborted.
     pub fn queue(&self) -> QueueGuard {
         QueueGuard(self.queue_depth.clone())
-    }
-
-    pub fn waited(&self, elapsed: Duration) {
-        self.wait.observe(elapsed.as_secs_f64());
     }
 
     pub fn failed(&self) {
@@ -920,15 +990,12 @@ mod tests {
         actor.set_state("active");
         let queue = actor.queue();
         queue.waiting(3);
-        actor.waited(MS);
         actor.failed();
         let during = page(&metrics);
         for line in [
             "tandem_actor_state{actor=\"lease\",state=\"standby\"} 0",
             "tandem_actor_state{actor=\"lease\",state=\"active\"} 1",
             "tandem_actor_queue_depth{actor=\"lease\"} 3",
-            "tandem_actor_wait_seconds_count{actor=\"lease\"} 1",
-            "tandem_actor_wait_seconds_sum{actor=\"lease\"} 0.001",
             "tandem_actor_errors_total{actor=\"lease\"} 1",
         ] {
             assert_line(&during, line);
@@ -943,42 +1010,38 @@ mod tests {
     #[test]
     fn publish_series_follow_the_publish_and_outlive_the_repository() {
         let metrics = Metrics::default();
-        let publisher = metrics.publisher("app");
-        let queued = publisher.queued();
+        let mut publisher = metrics.publisher("app");
         assert_line(
             &page(&metrics),
-            "tandem_publish_queued{repository=\"app\"} 1",
+            "tandem_publish_lane_closed{repository=\"app\"} 0",
         );
-        drop(queued);
-        let active = publisher.admitted(MS);
-        publisher.rejected();
+
+        publisher.lane(3, true);
+        publisher.waited(MS);
+        publisher.phase("write", MS);
+        publisher.rejected("queue_full", 2);
         let during = page(&metrics);
-        assert_line(&during, "tandem_publish_queued{repository=\"app\"} 0");
-        assert_line(&during, "tandem_publish_active{repository=\"app\"} 1");
-        assert_line(
-            &during,
-            "tandem_publish_rejected_total{repository=\"app\"} 1",
-        );
-        assert_line(
-            &during,
+        for line in [
+            "tandem_publish_lane_closed{repository=\"app\"} 1",
+            "tandem_publish_queued{repository=\"app\"} 3",
             "tandem_publish_wait_seconds_count{repository=\"app\"} 1",
-        );
-        drop(active);
-        publisher.held(MS);
-        let after = page(&metrics);
-        assert_line(&after, "tandem_publish_active{repository=\"app\"} 0");
-        assert_line(
-            &after,
-            "tandem_publish_hold_seconds_count{repository=\"app\"} 1",
-        );
+            "tandem_publish_phase_seconds_count{phase=\"write\"} 1",
+            "tandem_publish_rejected_total{repository=\"app\",reason=\"queue_full\"} 2",
+        ] {
+            assert_line(&during, line);
+        }
 
         // The host evicts the repository and opens it again.
         drop(publisher);
-        metrics.publisher("app").rejected();
-        assert_line(
-            &page(&metrics),
-            "tandem_publish_rejected_total{repository=\"app\"} 2",
-        );
+        metrics.publisher("app").rejected("queue_full", 1);
+        let after = page(&metrics);
+        for line in [
+            "tandem_publish_rejected_total{repository=\"app\",reason=\"queue_full\"} 3",
+            "tandem_publish_queued{repository=\"app\"} 0",
+            "tandem_publish_lane_closed{repository=\"app\"} 0",
+        ] {
+            assert_line(&after, line);
+        }
     }
 
     /// The repository labels of the page, which every series must agree on.
@@ -990,16 +1053,13 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
-        let active = labels("active");
-        for series in [
-            "queued",
-            "rejected_total",
-            "wait_seconds_count",
-            "hold_seconds_count",
-        ] {
-            assert_eq!(labels(series), active, "{series}");
+        let open = labels("lane_closed");
+        for series in ["queued", "wait_seconds_count"] {
+            assert_eq!(labels(series), open, "{series}");
         }
-        active
+        // The shared label comes with the last free name.
+        assert!(labels("group_age_seconds").is_superset(&open));
+        open
     }
 
     proptest! {
@@ -1035,18 +1095,86 @@ mod tests {
         let metrics = Metrics::default();
         // Create and delete, one after the other: never two at one time.
         for index in 0..MAX_REPOSITORY_LABELS + 10 {
-            metrics.publisher(&format!("r{index}")).rejected();
+            metrics
+                .publisher(&format!("r{index}"))
+                .rejected("queue_full", 1);
         }
         // A known name keeps its own series at the limit.
-        metrics.publisher("r0").rejected();
+        metrics.publisher("r0").rejected("queue_full", 1);
         let page = page(&metrics);
         assert_eq!(repository_labels(&page).len(), MAX_REPOSITORY_LABELS + 1);
         for (label, count) in [("r0", 2), ("r99", 1), (OTHER_REPOSITORIES, 10)] {
             assert_line(
                 &page,
-                &format!("tandem_publish_rejected_total{{repository=\"{label}\"}} {count}"),
+                &format!(
+                    "tandem_publish_rejected_total{{repository=\"{label}\",reason=\"queue_full\"}} {count}"
+                ),
             );
         }
+    }
+
+    #[test]
+    fn repositories_with_one_label_add_up() {
+        let metrics = Metrics::default();
+        for index in 0..MAX_REPOSITORY_LABELS {
+            metrics.publisher(&format!("r{index}"));
+        }
+        let [mut one, mut other] = ["x", "y"].map(|name| metrics.publisher(name));
+        assert_eq!(one.name(), "x");
+        let shows = |queued: usize, closed: usize| {
+            let page = page(&metrics);
+            let label = format!("{{repository=\"{OTHER_REPOSITORIES}\"}}");
+            assert_line(&page, &format!("tandem_publish_queued{label} {queued}"));
+            assert_line(
+                &page,
+                &format!("tandem_publish_lane_closed{label} {closed}"),
+            );
+        };
+        one.lane(5, true);
+        other.lane(2, false);
+        shows(7, 1);
+        other.lane(1, false);
+        shows(6, 1);
+        drop(one);
+        shows(1, 0);
+    }
+
+    #[test]
+    fn a_group_in_progress_shows_its_age_when_somebody_looks() {
+        let metrics = Metrics::default();
+        let names: Vec<_> = (0..MAX_REPOSITORY_LABELS + 2)
+            .map(|index| format!("r{index}"))
+            .collect();
+        let publishers: Vec<_> = names.iter().map(|name| metrics.publisher(name)).collect();
+        let shows = |label: &str, age: u64| {
+            let line = format!("tandem_publish_group_age_seconds{{repository=\"{label}\"}} {age}");
+            assert_line(&page(&metrics), &line);
+        };
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        shows("r0", 0);
+        shows(OTHER_REPOSITORIES, 0);
+        publishers[0].group(ago(70));
+        publishers[MAX_REPOSITORY_LABELS].group(ago(90));
+        publishers[MAX_REPOSITORY_LABELS + 1].group(ago(80));
+        shows("r0", 70);
+        shows("r1", 0);
+        shows(OTHER_REPOSITORIES, 90);
+        publishers[0].group(None);
+        publishers[MAX_REPOSITORY_LABELS].group(None);
+        shows("r0", 0);
+        shows(OTHER_REPOSITORIES, 80);
+        publishers[MAX_REPOSITORY_LABELS + 1].group(None);
+        shows(OTHER_REPOSITORIES, 0);
+    }
+
+    #[test]
+    fn the_wait_for_a_body_is_measured() {
+        let metrics = Metrics::default();
+        metrics.body_waited(Duration::from_millis(1500));
+        assert_line(
+            &page(&metrics),
+            "tandem_body_admission_wait_seconds_sum 1.5",
+        );
     }
 
     #[test]

@@ -76,15 +76,18 @@ impl Host {
         }
     }
 
+    fn open_repositories(&self) -> Vec<Arc<Repository>> {
+        match self {
+            Self::Forge(forge) => forge.open_repositories(),
+            Self::Single(server) => vec![Arc::clone(&server.repository)],
+        }
+    }
+
     /// The open repositories that take no writes.
     fn repositories_behind(&self) -> Vec<Arc<Repository>> {
-        match self {
-            Self::Forge(forge) => forge.repositories_behind(),
-            Self::Single(server) if server.repository.lag().is_some() => {
-                vec![Arc::clone(&server.repository)]
-            }
-            Self::Single(_) => Vec::new(),
-        }
+        let mut open = self.open_repositories();
+        open.retain(|repository| repository.lag().is_some());
+        open
     }
 }
 
@@ -149,6 +152,9 @@ impl Ops {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            for repository in self.host.open_repositories() {
+                repository.report_slow_step();
+            }
             self.probe_bucket().await;
             if self.status.borrow().last_failure.is_none() {
                 self.repair_repositories();
@@ -756,7 +762,10 @@ mod tests {
         assert_line(&page, "tandem_resident_engines 1");
         assert_line(&page, "tandem_resident_engines_limit 64");
         assert_line(&page, "tandem_staged_bytes_limit 536870912");
-        assert_line(&page, "tandem_publish_active{repository=\"private-app\"} 0");
+        assert_line(
+            &page,
+            "tandem_publish_lane_closed{repository=\"private-app\"} 0",
+        );
         assert!(!page.contains("repository=\"single\""), "{page}");
         // The forge and the engine report to the same host.
         assert!(page.contains("key_class=\"_forge\""), "{page}");
@@ -812,7 +821,7 @@ mod tests {
             "tandem_compaction_duration_seconds_count{outcome=\"ok\"} 1",
             "tandem_repository_lock_hold_seconds_count{operation=\"compact\"} 1",
             "tandem_repository_lock_wait_seconds_count{operation=\"compact\"} 1",
-            "tandem_actor_wait_seconds_count{actor=\"compaction\"} 1",
+            "tandem_publish_wait_seconds_count{repository=\"single\"} 3",
             "tandem_actor_errors_total{actor=\"compaction\"} 0",
             "tandem_event_subscribers 1",
             "tandem_resident_engines 1",
@@ -866,45 +875,6 @@ mod tests {
             &page,
             "tandem_compaction_duration_seconds_count{outcome=\"error\"} 1",
         );
-    }
-
-    #[tokio::test]
-    async fn only_a_503_counts_as_a_rejected_publish() {
-        let harness = single_harness();
-        let Host::Single(server) = &harness.ops.host else {
-            unreachable!()
-        };
-        let active = server.acquire_publish().await.unwrap();
-        let waiters: Vec<_> = (0..crate::MAX_QUEUED_PUBLISHES_PER_REPOSITORY)
-            .map(|_| {
-                let server = Arc::clone(server);
-                tokio::spawn(async move { server.acquire_publish().await.map(drop) })
-            })
-            .collect();
-        let queued = &server.publish_admission.queued;
-        while queued.load(std::sync::atomic::Ordering::Acquire) != waiters.len() {
-            tokio::task::yield_now().await;
-        }
-
-        let rejected = "tandem_publish_rejected_total{repository=\"single\"}";
-        let actor = crate::compaction_actor(server.repository.metrics());
-        server.compact_if_due(&actor).await.unwrap_err();
-        let page = get(&harness.router, "/metrics").await.1;
-        assert_line(&page, &format!("{rejected} 0"));
-        assert_line(&page, "tandem_actor_errors_total{actor=\"compaction\"} 1");
-
-        let land = request("POST", "/api/land", &[], r#"{"source":"x"}"#);
-        assert_eq!(
-            send(&harness.router, land).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let page = get(&harness.router, "/metrics").await.1;
-        assert_line(&page, &format!("{rejected} 1"));
-
-        drop(active);
-        for waiter in waiters {
-            waiter.await.unwrap().unwrap();
-        }
     }
 
     #[derive(Debug)]

@@ -31,6 +31,8 @@ pub enum Step {
         files: Vec<(String, Vec<u8>)>,
         description: String,
     },
+    /// Every agent commits this many files at the same time.
+    CommitTogether { files: usize },
     /// Rewrite the working commit — the operation most likely to expose a
     /// lost update as a divergent change.
     Describe { agent: usize, description: String },
@@ -65,10 +67,10 @@ pub enum Step {
 pub enum PublishFailure {
     /// A local step fails.
     At(CrashWindow),
-    /// The index write does not reach the bucket.
+    /// No index write of the publish reaches the bucket. The server repeats it.
     IndexWrite,
-    /// The `nth` index write succeeds, and its reply is lost. The second one of
-    /// a publish names the merge that the server made.
+    /// The `nth` index write succeeds, and its reply is lost. The server reads
+    /// the index again, so the publish succeeds.
     IndexReply { nth: u64 },
 }
 
@@ -97,6 +99,7 @@ impl Step {
                 format!("agent{agent} commits {}", paths.join(", "))
             }
             Step::Describe { agent, .. } => format!("agent{agent} describes"),
+            Step::CommitTogether { files } => format!("all agents write {files} files at once"),
             Step::ArmCasConflicts { count } => format!("arm {count} index CAS conflicts"),
             Step::CommitAcrossRestart {
                 agent, lose_disk, ..
@@ -134,10 +137,10 @@ pub fn generate(seed: u64) -> Schedule {
                 description: format!("described at step {}", steps.len()),
             }),
             73..=80 => {
-                // Below the client's retry budget on purpose: this is a test
-                // of the retry, not of giving up.
+                // Fewer than the server repeats: this is a test of the retry,
+                // not of giving up.
                 steps.push(Step::ArmCasConflicts {
-                    count: rng.between(1, 5) as u64,
+                    count: rng.between(1, INDEX_WRITES as usize - 1) as u64,
                 });
                 steps.push(commit_step(&mut rng, agent_count, steps.len()));
             }
@@ -178,6 +181,48 @@ pub fn generate(seed: u64) -> Schedule {
     Schedule {
         seed,
         agent_count,
+        steps,
+    }
+}
+
+/// Agents that publish at the same time, so that the server takes them in
+/// groups. A fault of any kind hits each second round.
+pub fn generate_together(seed: u64) -> Schedule {
+    let mut rng = Rng::new(seed);
+    let mut steps = Vec::new();
+    for _ in 0..3 {
+        let together = Step::CommitTogether {
+            files: rng.between(1, 4),
+        };
+        let (fault, repair) = match rng.below(5) {
+            0 => {
+                let count = rng.between(1, 3) as u64;
+                let fault = Step::FailWalWrites { count };
+                (fault, Step::FailWalWrites { count: 0 })
+            }
+            1 => {
+                let fault = Step::FailDerivedHeadWal(true);
+                (fault, Step::FailDerivedHeadWal(false))
+            }
+            2 => {
+                let count = rng.between(1, INDEX_WRITES as usize - 1) as u64;
+                (Step::ArmCasConflicts { count }, Step::Restart)
+            }
+            3 => {
+                let window = *rng.pick(&CrashWindow::ALL);
+                (Step::ArmCrash(window), Step::ColdRestart)
+            }
+            _ => {
+                let failure = *rng.pick(&PublishFailure::all());
+                let fault = Step::FailPublish(Some(failure));
+                (fault, Step::FailPublish(None))
+            }
+        };
+        steps.extend([together.clone(), fault, together, repair]);
+    }
+    Schedule {
+        seed,
+        agent_count: 6,
         steps,
     }
 }
@@ -245,7 +290,7 @@ pub fn run(schedule: &Schedule) -> Result<()> {
 
         // The oracle reads as a client, and that can merge heads and so publish.
         // A fault that the commit did not reach must not hit it.
-        if matches!(step, Step::Commit { .. }) {
+        if matches!(step, Step::Commit { .. } | Step::CommitTogether { .. }) {
             arm(&cluster, None);
         }
 
@@ -287,6 +332,9 @@ fn close(cluster: &mut Cluster, agents: &[Agent]) -> Result<()> {
     oracle::check(cluster, agents, "a cold restart from the bucket alone")
 }
 
+/// How often the server repeats an index write before the publish fails.
+pub const INDEX_WRITES: u64 = 3;
+
 fn arm(cluster: &Cluster, failure: Option<PublishFailure>) {
     let faults = &cluster.faults;
     faults.fail_at(None);
@@ -294,7 +342,7 @@ fn arm(cluster: &Cluster, failure: Option<PublishFailure>) {
     faults.lose_index_reply(0);
     match failure {
         Some(PublishFailure::At(window)) => faults.fail_at(Some(window)),
-        Some(PublishFailure::IndexWrite) => faults.fail_index_writes(1),
+        Some(PublishFailure::IndexWrite) => faults.fail_index_writes(INDEX_WRITES),
         Some(PublishFailure::IndexReply { nth }) => faults.lose_index_reply(nth),
         None => {}
     }
@@ -314,6 +362,28 @@ fn apply(
         } => {
             let outcome = agents[*agent].commit_files(files, description);
             tolerate_injected_failure(cluster, outcome, publishes_failing)?;
+        }
+        Step::CommitTogether { files } => {
+            let commit = |agent: &mut Agent| {
+                let bytes = |file| format!("{} writes {file}\0", agent.name).into_bytes();
+                let files: Vec<_> = (0..*files)
+                    .map(|file| (format!("{}/{file}", agent.name), bytes(file)))
+                    .collect();
+                agent.commit_files(&files, "at the same time")
+            };
+            let outcomes: Vec<_> = std::thread::scope(|scope| {
+                let commits: Vec<_> = agents
+                    .iter_mut()
+                    .map(|agent| scope.spawn(|| commit(agent)))
+                    .collect();
+                commits
+                    .into_iter()
+                    .map(|commit| commit.join().unwrap())
+                    .collect()
+            });
+            for outcome in outcomes {
+                tolerate_injected_failure(cluster, outcome, publishes_failing)?;
+            }
         }
         Step::Describe { agent, description } => {
             let outcome = agents[*agent].describe(description);

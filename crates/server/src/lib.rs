@@ -24,7 +24,6 @@ pub use process::{resolve_control_socket, start_background, stop_background, Sta
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,20 +37,26 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
-    Lag, MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
+    Caller, Lag, MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
 };
-use jj_tandem_storage::metrics::{
-    ActorMetrics, GaugeGuard, HostSample, Metrics, PublishMetrics, RepositoriesBehind,
-};
+use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
 use tokio::sync::broadcast;
 
 pub struct Server {
     repository: Arc<Repository>,
     auth_mode: AuthMode,
     writer_roles: writer::WriterRoles,
-    body_admission: Arc<tokio::sync::Semaphore>,
-    control_body_admission: Arc<tokio::sync::Semaphore>,
-    publish_admission: PublishAdmission,
+    body_admission: BodyAdmission,
+    /// All publishes of this repository together read one of the largest bodies
+    /// at a time, so that its saves cannot take all of `repository_bodies`.
+    publish_bodies: Arc<tokio::sync::Semaphore>,
+    /// All bodies of this repository together take two thirds of the host
+    /// budget. Its requests can wait for a lock with their body in memory, or
+    /// send slowly, and the other repositories go on.
+    repository_bodies: Arc<tokio::sync::Semaphore>,
+    /// Writer claims have their own place, because they must not expire behind
+    /// large uploads.
+    writer_body: Arc<tokio::sync::Semaphore>,
     stream_admission: streaming::Admission,
     pub(crate) github_app: Arc<github_mirror::GitHubAppSlot>,
     pub(crate) mirror_notify: Arc<tokio::sync::Notify>,
@@ -69,139 +74,62 @@ pub(crate) fn count_lag(counts: &mut RepositoriesBehind, lag: Option<Lag>) {
 
 /// The repository label of a host that serves one unnamed repository.
 const SINGLE_REPOSITORY: &str = "single";
-const MAX_DECODED_BODIES: usize = 4;
-const MAX_ACTIVE_PUBLISHES: usize = 4;
-const MAX_QUEUED_PUBLISHES_PER_REPOSITORY: usize = 8;
 
-/// Default host body admission shared by all repository engines in a forge.
-pub(crate) const FORGE_BODY_ADMISSION: usize = MAX_DECODED_BODIES - 1;
-pub(crate) const FORGE_CONTROL_BODY_ADMISSION: usize = 1;
-pub(crate) const FORGE_PUBLISH_ADMISSION: usize = MAX_ACTIVE_PUBLISHES;
+/// Memory for the request bodies that one host holds decoded, in units of
+/// [`BODY_UNIT`]. Three of the largest fit.
+const BODY_UNITS: usize = 3 * LARGEST_BODY as usize;
+const REPOSITORY_BODY_UNITS: usize = 2 * LARGEST_BODY as usize;
+const LARGEST_BODY: u32 = (wire::MAX_REQUEST_BODY_BYTES / BODY_UNIT) as u32;
+/// A small body costs one unit, for the work that it makes. So at most 384
+/// requests with a body run at once. A publish gives its units back before it
+/// waits for its group, and holds a place of the host instead.
+const BODY_UNIT: usize = 512 * 1024;
 
-struct PublishAdmission {
-    repository: Arc<tokio::sync::Semaphore>,
-    host: Arc<tokio::sync::Semaphore>,
-    queued: AtomicUsize,
-    metrics: PublishMetrics,
+/// The threads for blocking work: one for each waiting publish and each request
+/// with a body, and as many as the runtime has by default for the reads.
+pub const BLOCKING_THREADS: usize = jj_tandem_repository::PUBLISH_PLACES + BODY_UNITS + 512;
+
+/// What all repositories of one host share to hold request bodies.
+#[derive(Clone)]
+pub(crate) struct BodyAdmission {
+    bodies: Arc<tokio::sync::Semaphore>,
 }
 
-#[derive(Debug)]
-struct PublishPermit {
-    _repository: tokio::sync::OwnedSemaphorePermit,
-    _host: tokio::sync::OwnedSemaphorePermit,
-    _active: GaugeGuard,
-    metrics: PublishMetrics,
-    admitted: std::time::Instant,
-    wait_ms: u64,
-    queue_depth: usize,
-}
-
-impl Drop for PublishPermit {
-    fn drop(&mut self) {
-        self.metrics.held(self.admitted.elapsed());
-    }
-}
-
-struct PublishPermitCell(std::sync::Mutex<Option<PublishPermit>>);
-
-struct QueueReservation<'a>(&'a AtomicUsize);
-
-#[derive(Debug)]
-struct PublishQueueFull;
-
-impl std::fmt::Display for PublishQueueFull {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "repository publish queue is full")
-    }
-}
-
-impl std::error::Error for PublishQueueFull {}
-
-impl Drop for QueueReservation<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-impl PublishAdmission {
-    fn new(host: Arc<tokio::sync::Semaphore>, metrics: PublishMetrics) -> Self {
+impl Default for BodyAdmission {
+    fn default() -> Self {
         Self {
-            repository: Arc::new(tokio::sync::Semaphore::new(1)),
-            host,
-            queued: AtomicUsize::new(0),
-            metrics,
+            bodies: Arc::new(tokio::sync::Semaphore::new(BODY_UNITS)),
         }
     }
-
-    async fn acquire(&self) -> Result<PublishPermit> {
-        let started = std::time::Instant::now();
-        let waiting = self.metrics.queued();
-        let (repository, queue_depth) = match self.repository.clone().try_acquire_owned() {
-            Ok(permit) => (permit, 0),
-            Err(_) => {
-                let previous = self
-                    .queued
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                        (queued < MAX_QUEUED_PUBLISHES_PER_REPOSITORY).then_some(queued + 1)
-                    })
-                    .map_err(|_| anyhow::Error::new(PublishQueueFull))?;
-                let reservation = QueueReservation(&self.queued);
-                let permit = self
-                    .repository
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("repository publish admission closed"));
-                drop(reservation);
-                (permit?, previous + 1)
-            }
-        };
-        let host = self
-            .host
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow::anyhow!("host publish admission closed"))?;
-        drop(waiting);
-        let waited = started.elapsed();
-        Ok(PublishPermit {
-            _repository: repository,
-            _host: host,
-            _active: self.metrics.admitted(waited),
-            metrics: self.metrics.clone(),
-            admitted: std::time::Instant::now(),
-            wait_ms: waited.as_millis() as u64,
-            queue_depth,
-        })
-    }
 }
 
+/// The units for a body with this `Content-Length`. Without one it can be as
+/// large as the limit.
+fn body_units(length: Option<u64>) -> u32 {
+    let units = length.map(|bytes| bytes.div_ceil(BODY_UNIT as u64));
+    let units = units.and_then(|units| u32::try_from(units).ok());
+    units.unwrap_or(LARGEST_BODY).clamp(1, LARGEST_BODY)
+}
+
+/// What a request with a body does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyUse {
+    WriterControl,
+    Publish,
+    Other,
+}
+
+/// The memory that one request may use for its body.
+type BodyPermits = Vec<tokio::sync::OwnedSemaphorePermit>;
+
 impl Server {
-    async fn acquire_body(&self, control: bool) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        (if control {
-            &self.control_body_admission
-        } else {
-            &self.body_admission
-        })
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow::anyhow!("request body admission closed"))
-    }
-
-    async fn acquire_publish(&self) -> Result<PublishPermit> {
-        self.publish_admission.acquire().await
-    }
-
     pub fn new(repo: PathBuf, bucket: Option<&str>, auth_mode: AuthMode) -> Result<Self> {
         let settings = user_settings()?;
-        Ok(Self::from_repository_with_admissions(
+        Ok(Self::from_repository_with_admission(
             Repository::new(&settings, repo, bucket)?,
             SINGLE_REPOSITORY,
             auth_mode,
-            Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_PUBLISH_ADMISSION)),
+            BodyAdmission::default(),
         ))
     }
 
@@ -211,12 +139,10 @@ impl Server {
         auth_mode: AuthMode,
         faults: Arc<jj_tandem_repository::FaultPoints>,
         staging_budget: Arc<jj_tandem_repository::StagingBudget>,
-        body_admission: Arc<tokio::sync::Semaphore>,
-        control_body_admission: Arc<tokio::sync::Semaphore>,
-        publish_admission: Arc<tokio::sync::Semaphore>,
+        body_admission: BodyAdmission,
     ) -> Result<Self> {
         let settings = user_settings()?;
-        Ok(Self::from_repository_with_admissions(
+        Ok(Self::from_repository_with_admission(
             Repository::new_with_faults_and_budget(
                 &settings,
                 repo,
@@ -227,8 +153,6 @@ impl Server {
             SINGLE_REPOSITORY,
             auth_mode,
             body_admission,
-            control_body_admission,
-            publish_admission,
         ))
     }
 
@@ -246,46 +170,68 @@ impl Server {
             auth_mode,
             faults,
             Arc::new(jj_tandem_repository::StagingBudget::default()),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_PUBLISH_ADMISSION)),
+            BodyAdmission::default(),
         )
     }
 
     pub fn from_repository(repository: Repository, auth_mode: AuthMode) -> Self {
-        Self::from_repository_with_admissions(
+        Self::from_repository_with_admission(
             repository,
             SINGLE_REPOSITORY,
             auth_mode,
-            Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
-            Arc::new(tokio::sync::Semaphore::new(FORGE_PUBLISH_ADMISSION)),
+            BodyAdmission::default(),
         )
     }
 
     /// `name` labels the publish metrics.
-    pub(crate) fn from_repository_with_admissions(
+    pub(crate) fn from_repository_with_admission(
         repository: Repository,
         name: &str,
         auth_mode: AuthMode,
-        body_admission: Arc<tokio::sync::Semaphore>,
-        control_body_admission: Arc<tokio::sync::Semaphore>,
-        host_publish: Arc<tokio::sync::Semaphore>,
+        body_admission: BodyAdmission,
     ) -> Self {
         let stream_admission = streaming::Admission::new(repository.metrics());
-        let publish_metrics = repository.metrics().publisher(name);
         Self {
-            repository: Arc::new(repository),
+            repository: Arc::new(repository.with_name(name)),
             auth_mode,
             writer_roles: writer::WriterRoles::new(),
             body_admission,
-            control_body_admission,
-            publish_admission: PublishAdmission::new(host_publish, publish_metrics),
+            publish_bodies: Arc::new(tokio::sync::Semaphore::new(LARGEST_BODY as usize)),
+            repository_bodies: Arc::new(tokio::sync::Semaphore::new(REPOSITORY_BODY_UNITS)),
+            writer_body: Arc::new(tokio::sync::Semaphore::new(1)),
             stream_admission,
             github_app: Arc::new(github_mirror::GitHubAppSlot::empty(PathBuf::new())),
             mirror_notify: Arc::new(tokio::sync::Notify::new()),
             mirror_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Wait for the memory for a body. The caller must not read it before.
+    pub(crate) async fn admit_body(
+        &self,
+        body_use: BodyUse,
+        length: Option<u64>,
+    ) -> Result<BodyPermits> {
+        let host = &self.body_admission.bodies;
+        let of_repository = &self.repository_bodies;
+        // The limits of the repository first: who waits for them must hold
+        // nothing of the host.
+        let (semaphores, units) = match body_use {
+            BodyUse::WriterControl => (vec![&self.writer_body], 1),
+            BodyUse::Publish => (
+                vec![&self.publish_bodies, of_repository, host],
+                body_units(length),
+            ),
+            BodyUse::Other => (vec![of_repository, host], body_units(length)),
+        };
+        let started = std::time::Instant::now();
+        let mut permits = Vec::with_capacity(semaphores.len());
+        for semaphore in semaphores {
+            let permit = semaphore.clone().acquire_many_owned(units).await;
+            permits.push(permit.context("request body admission closed")?);
+        }
+        self.repository.metrics().body_waited(started.elapsed());
+        Ok(permits)
     }
 
     pub(crate) fn sample(&self, ready: bool) -> HostSample {
@@ -389,10 +335,10 @@ impl Server {
         new_id: Vec<u8>,
         expected_version: u64,
         workspace_id: Option<String>,
-        authority: &PublishAuthority,
+        caller: Caller,
     ) -> Result<UpdateResult> {
         self.repository
-            .update_op_heads_sync(new_id, expected_version, workspace_id, authority)
+            .update_op_heads_sync(new_id, expected_version, workspace_id, caller)
     }
 
     pub fn list_tree_sync(
@@ -500,22 +446,18 @@ impl Server {
         &self,
         name: &str,
         rev: &str,
-        authority: &PublishAuthority,
+        caller: impl Into<Caller>,
     ) -> Result<()> {
-        self.repository.set_bookmark_sync(name, rev, authority)
+        self.repository.set_bookmark_sync(name, rev, caller)
     }
 
-    pub fn delete_bookmark_sync(&self, name: &str, authority: &PublishAuthority) -> Result<()> {
-        self.repository.delete_bookmark_sync(name, authority)
+    pub fn delete_bookmark_sync(&self, name: &str, caller: impl Into<Caller>) -> Result<()> {
+        self.repository.delete_bookmark_sync(name, caller)
     }
 
-    pub fn land_sync(
-        &self,
-        req: LandRequest,
-        authority: &PublishAuthority,
-    ) -> Result<LandResponse> {
+    pub fn land_sync(&self, req: LandRequest, caller: impl Into<Caller>) -> Result<LandResponse> {
         let started = std::time::Instant::now();
-        let result = self.repository.land_sync(req, authority);
+        let result = self.repository.land_sync(req, caller);
         let outcome = result.as_ref().map_or_else(land_failure, |_| "ok");
         self.repository.metrics().landed(outcome, started.elapsed());
         result
@@ -760,22 +702,19 @@ impl Server {
         self: &Arc<Self>,
         actor: &ActorMetrics,
     ) -> Result<Option<jj_tandem_protocol::forge::CompactResponse>> {
-        let result = async {
-            let started = std::time::Instant::now();
-            let permit = self.acquire_publish().await?;
-            actor.waited(started.elapsed());
-            let server = Arc::clone(self);
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if !server.needs_background_compaction()? {
-                    return Ok(None);
-                }
-                server.compact_sync(true).map(Some)
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("background compaction task failed: {error}"))?
-        }
-        .await;
+        let server = Arc::clone(self);
+        let result = tokio::task::spawn_blocking(move || {
+            if !server.needs_background_compaction()? {
+                return Ok(None);
+            }
+            server.compact_sync(true).map(Some)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(anyhow::anyhow!(
+                "background compaction task failed: {error}"
+            ))
+        });
         if result.is_err() {
             actor.failed();
         }
@@ -1205,39 +1144,79 @@ impl From<jj_tandem_repository::BucketStatus> for control::BucketStatus {
 mod admission_tests {
     use super::*;
 
-    fn admission_on(host: Arc<tokio::sync::Semaphore>) -> PublishAdmission {
-        PublishAdmission::new(host, Metrics::default().publisher("test"))
-    }
-
-    fn test_admission() -> PublishAdmission {
-        admission_on(Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES)))
-    }
-
-    /// An admission, and a reader of its `tandem_publish_*` series.
-    fn measured_admission(
-        host: Arc<tokio::sync::Semaphore>,
-    ) -> (Arc<PublishAdmission>, impl Fn(&str) -> f64) {
-        let metrics = Metrics::default();
-        let admission = Arc::new(PublishAdmission::new(host, metrics.publisher("app")));
-        let series = move |name: &str| {
-            let prefix = format!("tandem_publish_{name}{{repository=\"app\"}} ");
-            let page = metrics.render(HostSample::default());
-            page.lines()
-                .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
-                .unwrap_or_else(|| panic!("no {name} in {page}"))
-        };
-        (admission, series)
+    #[test]
+    fn a_body_costs_what_it_can_take() {
+        let unit = BODY_UNIT as u64;
+        let largest = wire::MAX_REQUEST_BODY_BYTES as u64;
+        for (length, units) in [
+            (Some(0), 1),
+            (Some(1), 1),
+            (Some(unit), 1),
+            (Some(unit + 1), 2),
+            (Some(largest), LARGEST_BODY),
+            (Some(u64::MAX), LARGEST_BODY),
+            (None, LARGEST_BODY),
+        ] {
+            assert_eq!(body_units(length), units, "{length:?}");
+        }
     }
 
     #[tokio::test]
-    async fn decoded_body_admission_is_bounded_to_four() {
-        let admission = Arc::new(tokio::sync::Semaphore::new(MAX_DECODED_BODIES));
-        let held: Vec<_> = (0..MAX_DECODED_BODIES)
-            .map(|_| admission.clone().try_acquire_owned().unwrap())
-            .collect();
-        assert!(admission.clone().try_acquire_owned().is_err());
-        drop(held);
-        assert!(admission.try_acquire_owned().is_ok());
+    async fn a_repository_leaves_one_of_the_largest_bodies_to_the_others() {
+        let host = BodyAdmission::default();
+        let directory = tempfile::tempdir().unwrap();
+        let [first, other] = ["first", "other"].map(|name| {
+            Server::new_with_faults_and_budget(
+                directory.path().join(name),
+                None,
+                AuthMode::None,
+                jj_tandem_repository::FaultPoints::inert(),
+                Arc::new(jj_tandem_repository::StagingBudget::default()),
+                host.clone(),
+            )
+            .unwrap()
+        });
+        for held_by_first in [
+            [BodyUse::Other, BodyUse::Other],
+            [BodyUse::Publish, BodyUse::Other],
+        ] {
+            let mut held = Vec::new();
+            for body_use in held_by_first {
+                held.push(first.admit_body(body_use, None).await.unwrap());
+            }
+            held.push(
+                first
+                    .admit_body(BodyUse::WriterControl, None)
+                    .await
+                    .unwrap(),
+            );
+            for body_use in [BodyUse::Publish, BodyUse::Other, BodyUse::WriterControl] {
+                let mut one_more = std::pin::pin!(first.admit_body(body_use, None));
+                assert!(futures::poll!(one_more.as_mut()).is_pending());
+            }
+            for body_use in [BodyUse::Publish, BodyUse::WriterControl] {
+                let mut beside = std::pin::pin!(other.admit_body(body_use, None));
+                match futures::poll!(beside.as_mut()) {
+                    std::task::Poll::Ready(permits) => held.push(permits.unwrap()),
+                    std::task::Poll::Pending => panic!("the other repository waits"),
+                }
+            }
+            assert_eq!(host.bodies.available_permits(), 0);
+            drop(held);
+            assert_eq!(host.bodies.available_permits(), BODY_UNITS);
+        }
+    }
+
+    /// The saves of a repository then still go on.
+    #[tokio::test]
+    async fn the_publishes_of_a_repository_read_one_of_the_largest_bodies_at_a_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = Server::new(directory.path().to_path_buf(), None, AuthMode::None).unwrap();
+        let _publish = server.admit_body(BodyUse::Publish, None).await.unwrap();
+        let mut next = std::pin::pin!(server.admit_body(BodyUse::Publish, None));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        let mut save = std::pin::pin!(server.admit_body(BodyUse::Other, None));
+        assert!(futures::poll!(save.as_mut()).is_ready());
     }
 
     #[test]
@@ -1267,145 +1246,5 @@ mod admission_tests {
         ] {
             assert_eq!(land_failure(&error), expected, "{error:#}");
         }
-    }
-
-    #[tokio::test]
-    async fn publish_queue_refuses_the_ninth_waiter_and_recovers() {
-        let host = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES));
-        let (admission, series) = measured_admission(host);
-        let active = admission.acquire().await.unwrap();
-        assert_eq!((series("active"), series("queued")), (1.0, 0.0));
-        let mut waiters = Vec::new();
-        for _ in 0..MAX_QUEUED_PUBLISHES_PER_REPOSITORY {
-            let admission = admission.clone();
-            waiters.push(tokio::spawn(async move { admission.acquire().await }));
-        }
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while admission.queued.load(Ordering::Acquire) != MAX_QUEUED_PUBLISHES_PER_REPOSITORY {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("all eight waiters should enter the bounded queue");
-        assert!(admission
-            .acquire()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("queue is full"));
-        assert_eq!((series("active"), series("queued")), (1.0, 8.0));
-        assert_eq!(series("hold_seconds_count"), 0.0);
-        drop(active);
-        for waiter in waiters {
-            drop(waiter.await.unwrap().unwrap());
-        }
-        assert_eq!(admission.queued.load(Ordering::Acquire), 0);
-        drop(admission.acquire().await.unwrap());
-        assert_eq!((series("active"), series("queued")), (0.0, 0.0));
-        // The first, the eight that waited, and the last one.
-        for name in ["wait", "hold"] {
-            assert_eq!(series(&format!("{name}_seconds_count")), 10.0);
-            assert!(series(&format!("{name}_seconds_sum")) > 0.0);
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelled_publish_waiters_release_queue_capacity() {
-        let host = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES));
-        let (admission, series) = measured_admission(host);
-        let active = admission.acquire().await.unwrap();
-        assert_eq!((series("active"), series("queued")), (1.0, 0.0));
-        let mut waiters = Vec::new();
-        for _ in 0..MAX_QUEUED_PUBLISHES_PER_REPOSITORY {
-            let admission = admission.clone();
-            waiters.push(tokio::spawn(async move { admission.acquire().await }));
-        }
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while admission.queued.load(Ordering::Acquire) != MAX_QUEUED_PUBLISHES_PER_REPOSITORY {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        for waiter in waiters {
-            waiter.abort();
-            let _ = waiter.await;
-        }
-        assert_eq!(admission.queued.load(Ordering::Acquire), 0);
-        // A caller that disconnects while it waits is not queued any more.
-        assert_eq!(series("queued"), 0.0);
-        drop(active);
-        drop(admission.acquire().await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn cancelled_handler_does_not_release_an_active_publish() {
-        let admission = Arc::new(test_admission());
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let task_admission = admission.clone();
-        let handler = tokio::spawn(async move {
-            let permit = task_admission.acquire().await.unwrap();
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            })
-            .await
-            .unwrap();
-        });
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match entered_rx.try_recv() {
-                    Ok(()) => break,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        panic!("blocking publish ended before entering")
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        handler.abort();
-        let _ = handler.await;
-        assert!(admission.repository.clone().try_acquire_owned().is_err());
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), admission.acquire())
-            .await
-            .expect("finished blocking work must return admission")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn one_slow_repository_leaves_publish_capacity_for_another() {
-        let host = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES));
-        let slow = admission_on(host.clone());
-        let unrelated = admission_on(host);
-        let _held = slow.acquire().await.unwrap();
-        let other = tokio::time::timeout(Duration::from_secs(1), unrelated.acquire())
-            .await
-            .expect("an unrelated repository should not wait for the slow one")
-            .unwrap();
-        assert_eq!(other.queue_depth, 0);
-    }
-
-    #[tokio::test]
-    async fn a_publish_that_waits_for_the_host_is_queued_and_not_active() {
-        let host = Arc::new(tokio::sync::Semaphore::new(1));
-        let (admission, series) = measured_admission(Arc::clone(&host));
-        let busy = host.acquire_owned().await.unwrap();
-        let waiter = tokio::spawn({
-            let admission = Arc::clone(&admission);
-            async move { admission.acquire().await }
-        });
-        while admission.repository.available_permits() != 0 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!((series("active"), series("queued")), (0.0, 1.0));
-        drop(busy);
-        let permit = waiter.await.unwrap().unwrap();
-        assert_eq!((series("active"), series("queued")), (1.0, 0.0));
-        drop(permit);
     }
 }

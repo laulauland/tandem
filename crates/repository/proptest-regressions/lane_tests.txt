@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e9528461396645086afd3d6a7bbdfeeb6a7d511ff325cc6ac34cd38a9c44ce1c # shrinks to moves = [Arrive(0), Arrive(0), Arrive(0), Fail(Fault), Fail(Fault), Fail(Outage), Arrive(0)]
+cc 03cb7cd62cfee3960e8b189abc45e779171f9e6373b674f19235410294451909 # shrinks to moves = [Arrive(0), Arrive(0), Good, Good, Good, Good, Good, Arrive(0), Arrive(3), Good, Unclear, Arrive(3), Arrive(3), Arrive(0), Good, Fail(Fault), Arrive(3), Good, Good, Good, Arrive(3), Arrive(3)]

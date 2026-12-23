@@ -27,6 +27,7 @@ use super::{from_hex, to_hex, write_bytes_if_missing, HeadsMetadata, Repository}
 use super::{HostBusy, NotFound};
 use jj_tandem_jj::git_object::{self, Kind};
 use jj_tandem_jj::ids::{self, is_root_operation_hex};
+use jj_tandem_storage::BucketUnavailable;
 use jj_tandem_wal as wal;
 use prost::Message as _;
 
@@ -214,7 +215,7 @@ impl StagingBudget {
             })
             .map(|_| ())
             .map_err(|current| {
-                anyhow::Error::new(HostBusy(format!(
+                anyhow::Error::new(HostBusy::BudgetFull(format!(
                     "nothing was published: other publishes hold {current} of {} bytes on this \
                      host; try again",
                     self.limit
@@ -335,7 +336,8 @@ impl Repository {
         );
         let key = wal::wal_key(op_hex);
         if self.faults.take_wal_write_failure() {
-            bail!("injected bucket failure while writing WAL entry {key}");
+            return Err(anyhow!("injected failure while writing WAL entry {key}")
+                .context(BucketUnavailable));
         }
         self.faults.hold_wal_write_if_armed();
         let stored = self
@@ -685,6 +687,7 @@ impl Repository {
                 "indexed head must be a canonical {id_length}-byte operation ID: {head}"
             );
         }
+        let _reads = self.lock_heads()?;
         let replayed = self.replay_index_heads(index)?;
         // Existing head markers are not proof that their operation and view
         // are materialized. Check every non-root indexed head before adopting
@@ -727,7 +730,7 @@ impl Repository {
                     .map_err(|e| anyhow!("load operation head {head}: {e}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let heads: Vec<String> = super::order_op_heads(operations, None)?
+        let heads: Vec<String> = super::order_op_heads(operations, &[])?
             .iter()
             .map(|operation| operation.id().hex())
             .collect();

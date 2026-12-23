@@ -803,8 +803,8 @@ impl Harness {
         let faults = &self.repo.faults;
         match fault {
             Fault::WalWrite => faults.fail_wal_writes(1),
-            Fault::IndexWrite => faults.fail_index_writes(1),
-            Fault::IndexConflict => faults.set_index_cas_conflicts(1),
+            Fault::IndexWrite => faults.fail_index_writes(3),
+            Fault::IndexConflict => faults.set_index_cas_conflicts(3),
         }
         self.repo.land_sync(request.clone(), &ADMIN).unwrap_err();
     }

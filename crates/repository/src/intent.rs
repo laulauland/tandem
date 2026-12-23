@@ -1,34 +1,35 @@
-//! How the server publishes an operation of its own: a land or a bookmark
-//! change.
+//! How the server plans an operation of its own: a land or a bookmark change.
 
 use anyhow::{anyhow, Result};
-use jj_lib::op_store::OperationId;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::transaction::Transaction;
+use std::sync::Arc;
 
+use super::group::Draft;
 use super::Repository;
 
 impl Repository {
-    /// Publish `tx` in place of the heads that `load_heads` gave with its base.
-    /// The caller has held the repository lock since before that. Returns the new
-    /// heads version once the bucket has committed it.
-    pub(super) fn publish_transaction_sync(
+    /// The repository at the heads of the draft.
+    pub(super) fn load_draft(&self, draft: &mut Draft) -> Result<Arc<ReadonlyRepo>> {
+        if let Some(repo) = &draft.repo {
+            return Ok(repo.clone());
+        }
+        let repo = self.load_repo_at_heads(draft.heads())?;
+        draft.repo = Some(repo.clone());
+        Ok(repo)
+    }
+
+    /// Put `tx`, which started from [`Self::load_draft`], on top of the draft.
+    pub(super) fn plan_transaction(
         &self,
         tx: Transaction,
         description: &str,
-        replaced: &[OperationId],
-    ) -> Result<u64> {
-        let operation = pollster::block_on(tx.write(description.to_string()))
+        draft: &mut Draft,
+    ) -> Result<()> {
+        let repo = pollster::block_on(tx.write(description.to_string()))
             .map_err(|e| anyhow!("write transaction: {e}"))?
-            .leave_unpublished()
-            .operation()
-            .clone();
-        let metadata = self.read_heads_metadata()?;
-        let workspace_heads = metadata.workspace_heads.clone();
-        let result = self.commit_operation(metadata, replaced, operation.id(), workspace_heads)?;
-        anyhow::ensure!(
-            result.ok,
-            "bucket index changed concurrently while publishing forge intent; retry"
-        );
-        Ok(result.version)
+            .leave_unpublished();
+        draft.replace(repo);
+        Ok(())
     }
 }

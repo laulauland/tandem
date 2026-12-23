@@ -7,9 +7,9 @@
 //! * Objects, operations and views are content-addressed, so a `GET` of one
 //!   can never go stale and is answered `Cache-Control: immutable`.
 //! * Heads are the one mutable resource. `GET /api/heads` carries the CAS
-//!   version as an `ETag`; `POST /api/heads` requires that version back in
-//!   `If-Match` and answers `412 Precondition Failed`, with the state the
-//!   caller lost the race to, when it does not match.
+//!   version as an `ETag`; `POST /api/heads` requires a version that the client
+//!   has seen in `If-Match`, and answers `412 Precondition Failed`, with the
+//!   present state, when the repository never had it.
 //! * `GET /api/events` is a wake-up channel, not a data channel. It says a
 //!   version happened; a watcher reads `/api/heads` to learn what.
 //!
@@ -18,13 +18,14 @@
 //! `spawn_blocking` rather than stalling a reactor thread.
 
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -34,7 +35,7 @@ use futures::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument as _;
 
-use super::{compat_v0_5, Server};
+use super::{compat_v0_5, BodyPermits, BodyUse, Server};
 use jj_tandem_protocol::forge::{
     CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, ForgeRole,
     GitHubMirrorResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
@@ -49,16 +50,7 @@ use jj_tandem_protocol::{
     http::{etag_for_version, version_from_etag},
     object_stream, wire,
 };
-
-// ─── Contention observability ─────────────────────────────────────────────────
-//
-// `tandem logs` carries these three fields on every updateOpHeads line so a
-// contention trace reads the same whichever side wrote it. Retrying is the
-// client's job — `TandemOpHeadsStore` runs the CAS loop and logs the real
-// counts — so the server, which sees one publish per request and queues
-// nothing, reports the constants that describe its own behaviour.
-const SERVER_ATTEMPT: u32 = 1;
-const SERVER_CAS_RETRIES: u32 = 0;
+use jj_tandem_storage::BucketUnavailable;
 
 // ─── Request size ─────────────────────────────────────────────────────────────
 //
@@ -85,7 +77,10 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/ops:upload", post(put_operation_with_view))
         .route("/api/views", post(put_view))
         .route("/api/views/{id}", get(get_view))
-        .route("/api/heads", get(get_heads).post(update_heads))
+        .route(
+            "/api/heads",
+            get(get_heads).post(update_heads).layer(small_body()),
+        )
         .route("/api/publish", post(publish_prepared))
         .route("/api/events", get(events))
         .route(
@@ -116,9 +111,11 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/bookmarks", get(list_bookmarks))
         .route(
             "/api/bookmarks/{*name}",
-            post(set_bookmark).delete(delete_bookmark),
+            post(set_bookmark)
+                .delete(delete_bookmark)
+                .layer(small_body()),
         )
-        .route("/api/land", post(land_change))
+        .route("/api/land", post(land_change).layer(small_body()))
         .route("/api/checks", get(list_checks).post(report_check))
         .route("/api/storage", get(get_storage_stats))
         .route("/api/compact", post(compact_repository))
@@ -142,6 +139,34 @@ pub fn router(server: Arc<Server>) -> Router {
         .route_layer(axum::middleware::from_fn(crate::ops::tag_route))
         .layer(DefaultBodyLimit::max(wire::MAX_REQUEST_BODY_BYTES))
         .with_state(server)
+}
+
+/// For the publishes whose body stays in memory while they wait for their group,
+/// after they gave the memory budget back.
+fn small_body() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(1024 * 1024)
+}
+
+/// A request body that sends nothing for this time ends. A body of any size that
+/// goes on, also slowly, can take the time that it needs.
+const BODY_IDLE: Duration = Duration::from_secs(30);
+
+/// End `body` with an error, and set `has_stopped`, when it is idle.
+fn with_idle_limit(body: Body, has_stopped: Arc<AtomicBool>) -> Body {
+    let chunks = body.into_data_stream();
+    Body::from_stream(futures::stream::unfold(chunks, move |mut chunks| {
+        let has_stopped = Arc::clone(&has_stopped);
+        async move {
+            let chunk = match tokio::time::timeout(BODY_IDLE, chunks.next()).await {
+                Ok(chunk) => chunk?,
+                Err(idle) => {
+                    has_stopped.store(true, Ordering::Relaxed);
+                    Err(axum::Error::new(idle))
+                }
+            };
+            Some((chunk, chunks))
+        }
+    }))
 }
 
 // ─── Authentication ───────────────────────────────────────────────────────────
@@ -180,23 +205,23 @@ async fn require_authority(
 
     let path = request.uri().path();
     let method = request.method();
-    if method == axum::http::Method::POST && path == "/api/checks" && !context.can_write_checks() {
+    if method == Method::POST && path == "/api/checks" && !context.can_write_checks() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "this identity cannot report CI checks",
         ));
     }
-    let is_stream = method == axum::http::Method::POST
+    let is_stream = method == Method::POST
         && matches!(
             path,
             crate::object_stream::PATH | crate::history_stream::PATH
         );
-    let is_compat_read = method == axum::http::Method::POST
+    let is_compat_read = method == Method::POST
         && matches!(path, compat_v0_5::FETCH_PATH | compat_v0_5::PREFETCH_PATH);
     let readonly_check_allowed =
-        method == axum::http::Method::POST && path == "/api/checks" && context.can_write_checks();
-    if method != axum::http::Method::GET
-        && method != axum::http::Method::HEAD
+        method == Method::POST && path == "/api/checks" && context.can_write_checks();
+    if method != Method::GET
+        && method != Method::HEAD
         && !is_stream
         && !is_compat_read
         && !readonly_check_allowed
@@ -210,76 +235,79 @@ async fn require_authority(
 
     request.extensions_mut().insert(context);
     request.extensions_mut().insert(authority);
-    let is_publish = (request.method() == axum::http::Method::POST
-        && matches!(
-            request.uri().path(),
-            "/api/heads" | "/api/publish" | "/api/land" | "/api/compact"
-        ))
-        || (matches!(
-            request.method(),
-            &axum::http::Method::POST | &axum::http::Method::DELETE
-        ) && request.uri().path().starts_with("/api/bookmarks/"));
-    if is_publish {
-        let permit = server
-            .acquire_publish()
-            .await
-            .map_err(|error| publish_admission_error(&server, error))?;
-        request
-            .extensions_mut()
-            .insert(Arc::new(super::PublishPermitCell(std::sync::Mutex::new(
-                Some(permit),
-            ))));
-    }
     // Authenticate the headers first, then acquire before an extractor polls
     // the body. GET includes the long-lived event stream and therefore never
     // consumes a decoded-body permit.
-    let is_writer_control =
-        request.method() == axum::http::Method::POST && request.uri().path().ends_with("/writer");
-    //
-    // A stream has a small body and an admission of its own. With one
-    // of the few body permits, a slow reader would hold up every write.
+    let body_use = body_use(request.method(), request.uri().path());
+    // The place comes first. A publish that waits for the memory or for its
+    // group then costs the other repositories nothing.
+    let publish_place = match body_use {
+        BodyUse::Publish => {
+            let place = server.repository.admit_publish();
+            Some(place.map_err(|busy| ApiError::from_publish(busy.into()))?)
+        }
+        BodyUse::WriterControl | BodyUse::Other => None,
+    };
+    // A stream has a small body and an admission of its own. With one of the few
+    // body permits, a slow reader would hold up every write.
     let body_permit = if requires_body_permit(request.method()) && !is_stream {
-        Some(
-            server
-                .acquire_body(is_writer_control)
-                .await
-                .map_err(ApiError::internal)?,
-        )
+        let permits = server.admit_body(body_use, content_length(request.headers()));
+        let permits = permits.await.map_err(ApiError::internal)?;
+        Some(HeldBody(Arc::new(Mutex::new(permits))))
     } else {
         None
+    };
+    // Who holds a place or memory must send, or somebody else gets it.
+    let has_stopped = Arc::new(AtomicBool::new(false));
+    if let Some(body_permit) = &body_permit {
+        request.extensions_mut().insert(body_permit.clone());
+        request = request.map(|body| with_idle_limit(body, Arc::clone(&has_stopped)));
+    }
+    let unless_stopped = |answer: ApiResult<Response>| match has_stopped.load(Ordering::Relaxed) {
+        true => Err(ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            format!(
+                "the request body sent nothing for {} s",
+                BODY_IDLE.as_secs()
+            ),
+        )),
+        false => answer,
     };
     let lease_guard = if request.uri().path() == "/api/events" {
         None
     } else {
         request.extensions().get::<RepoLeaseGuard>().cloned()
     };
-    if body_permit.is_some() || lease_guard.is_some() {
-        if is_writer_control {
+    if body_permit.is_some() || publish_place.is_some() || lease_guard.is_some() {
+        if body_use == BodyUse::WriterControl {
             let (parts, body) = request.into_parts();
-            let bytes = axum::body::to_bytes(body, CONTROL_BODY_MAX_BYTES)
-                .await
-                .map_err(|_| {
-                    ApiError::new(
+            let bytes = match axum::body::to_bytes(body, CONTROL_BODY_MAX_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return unless_stopped(Err(ApiError::new(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "writer claim body exceeds 16 KiB",
-                    )
-                })?;
-            request = axum::http::Request::from_parts(parts, axum::body::Body::from(bytes));
+                    )))
+                }
+            };
+            request = axum::http::Request::from_parts(parts, Body::from(bytes));
         }
         // A disconnected caller cancels this middleware future, but Tokio
         // detaches the task. Its decoded body, admission charge, and repo
         // lease guard therefore live together until all downstream work ends.
         let span = tracing::Span::current();
-        tokio::spawn(
+        let answer = tokio::spawn(
             async move {
                 let _body_permit = body_permit;
+                let _publish_place = publish_place;
                 let _lease_guard = lease_guard;
                 next.run(request).await
             }
             .instrument(span),
         )
         .await
-        .map_err(|error| ApiError::internal(anyhow::anyhow!("request task failed: {error}")))
+        .map_err(|error| ApiError::internal(anyhow::anyhow!("request task failed: {error}")));
+        unless_stopped(answer)
     } else {
         Ok(next.run(request).await)
     }
@@ -294,11 +322,46 @@ pub(crate) struct RepoLeaseGuard(
     pub(crate)  Arc<dyn std::any::Any + Send + Sync>,
 );
 
-fn requires_body_permit(method: &axum::http::Method) -> bool {
-    matches!(
-        *method,
-        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
-    )
+/// The memory permits of a request. They end with it, or earlier with
+/// [`release_body`].
+#[derive(Clone)]
+struct HeldBody(Arc<Mutex<BodyPermits>>);
+
+/// Give the memory permits back, just before a publish waits for its group.
+/// Nothing large of the body may be alive after this.
+fn release_body(extensions: &axum::http::Extensions) {
+    if let Some(HeldBody(permits)) = extensions.get() {
+        permits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+fn body_use(method: &Method, path: &str) -> BodyUse {
+    let is_bookmark = path.starts_with("/api/bookmarks/");
+    match (method, path) {
+        // They wait for the publish lane or the lock of the repository.
+        (&Method::POST, "/api/heads" | "/api/publish" | "/api/land" | "/api/compact") => {
+            BodyUse::Publish
+        }
+        (&Method::POST | &Method::DELETE, _) if is_bookmark => BodyUse::Publish,
+        (&Method::POST, _) if path.ends_with("/writer") => BodyUse::WriterControl,
+        _ => BodyUse::Other,
+    }
+}
+
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn requires_body_permit(method: &Method) -> bool {
+    matches!(*method, Method::POST | Method::PUT | Method::PATCH)
 }
 
 /// The authority the middleware resolved for this request.
@@ -313,6 +376,24 @@ fn authority_of(extensions: &axum::http::Extensions) -> ApiResult<&crate::auth::
             "this request carries no resolved authority",
         )
     })
+}
+
+/// Who waits in the publish lane. The agents of one identity take turns by the
+/// workspaces that they name.
+fn caller_of(
+    extensions: &axum::http::Extensions,
+    authority: jj_tandem_repository::PublishAuthority,
+    workspace: &str,
+) -> jj_tandem_repository::Caller {
+    let context = extensions.get::<crate::auth::PeerContext>();
+    let identity = context.map_or("", |context| context.identity.as_str());
+    jj_tandem_repository::Caller {
+        authority,
+        peer: jj_tandem_repository::Peer {
+            identity: identity.to_string(),
+            workspace: workspace.to_string(),
+        },
+    }
 }
 
 // ─── Error shape ──────────────────────────────────────────────────────────────
@@ -367,7 +448,7 @@ impl ApiError {
         {
             return Self::new(StatusCode::NOT_FOUND, format!("{error:#}"));
         }
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        Self::internal(error)
     }
 
     /// A read failure is only a 404 when the object really is absent.
@@ -384,7 +465,7 @@ impl ApiError {
         } else if error.downcast_ref::<super::MalformedId>().is_some() {
             Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"))
         } else {
-            Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+            Self::internal(error)
         }
     }
 
@@ -399,8 +480,13 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"))
     }
 
+    /// The failures of this host. An outage of the bucket is worth a retry.
     pub(crate) fn internal(error: anyhow::Error) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        let status = match error.is::<BucketUnavailable>() {
+            true => StatusCode::SERVICE_UNAVAILABLE,
+            false => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, format!("{error:#}"))
     }
 }
 
@@ -411,7 +497,10 @@ pub(crate) fn publish_refusal(error: &anyhow::Error) -> Option<StatusCode> {
         Some(StatusCode::FORBIDDEN)
     } else if error.is::<jj_tandem_repository::MissingObject>() {
         Some(StatusCode::UNPROCESSABLE_ENTITY)
-    } else if error.is::<jj_tandem_repository::HostBusy>() {
+    } else if let Some(jj_tandem_repository::HostBusy::Closed) = error.downcast_ref() {
+        // It does not pass, so it is no 503.
+        None
+    } else if error.is::<jj_tandem_repository::HostBusy>() || error.is::<BucketUnavailable>() {
         Some(StatusCode::SERVICE_UNAVAILABLE)
     } else if error.is::<jj_tandem_repository::InvalidRequest>()
         || error.is::<jj_tandem_repository::MalformedId>()
@@ -420,6 +509,17 @@ pub(crate) fn publish_refusal(error: &anyhow::Error) -> Option<StatusCode> {
     } else {
         None
     }
+}
+
+/// The JSON of an error. A 503 is always about a state that passes, so it says
+/// when to come again.
+pub(crate) fn error_response(status: StatusCode, error: String) -> Response {
+    let mut response = (status, Json(wire::ErrorBody { error })).into_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let seconds = HeaderValue::from_static("1");
+        response.headers_mut().insert(header::RETRY_AFTER, seconds);
+    }
+    response
 }
 
 impl IntoResponse for ApiError {
@@ -434,13 +534,7 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        (
-            self.status,
-            Json(wire::ErrorBody {
-                error: self.message,
-            }),
-        )
-            .into_response()
+        error_response(self.status, self.message)
     }
 }
 
@@ -823,7 +917,7 @@ async fn update_heads(
     State(server): State<Arc<Server>>,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
-    Json(request): Json<wire::UpdateHeadsBody>,
+    Json(mut request): Json<wire::UpdateHeadsBody>,
 ) -> ApiResult<Response> {
     let expected_version = expected_version_from_if_match(&headers)?;
     let authority = authority_of(&extensions)?.clone();
@@ -852,42 +946,24 @@ async fn update_heads(
     } else {
         Some(request.workspace_id.clone())
     };
-    let cell = extensions
-        .get::<Arc<super::PublishPermitCell>>()
-        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publish admission missing")))?;
-    let publish_permit = cell
-        .0
-        .lock()
-        .map_err(|error| ApiError::internal(anyhow::anyhow!("publish admission lock: {error}")))?
-        .take()
-        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publish admission already used")))?;
-    let queue_depth = publish_permit.queue_depth;
-    let admission_wait_ms = publish_permit.wait_ms;
+    let caller = caller_of(&extensions, publish_authority, &request.workspace_id);
 
     let started = Instant::now();
+    let old_ids = std::mem::take(&mut request.old_ids).len();
     tracing::debug!(
         rpc_method = "updateOpHeads",
         expected_version,
-        old_ids = request.old_ids.len(),
+        old_ids,
         new_id = %request.new_id,
         workspace_id = request.workspace_id.as_str(),
-        attempt = SERVER_ATTEMPT,
-        cas_retries = SERVER_CAS_RETRIES,
-        queue_depth,
-        admission_wait_ms,
         "rpc request"
     );
 
     let workspace_for_call = workspace_id.clone();
     let new_for_call = new_id.clone();
+    release_body(&extensions);
     let result = blocking(&server, move |server| {
-        let _publish_permit = publish_permit;
-        server.update_op_heads_sync(
-            new_for_call,
-            expected_version,
-            workspace_for_call,
-            &publish_authority,
-        )
+        server.update_op_heads_sync(new_for_call, expected_version, workspace_for_call, caller)
     })
     .await
     .map_err(ApiError::from_publish)?;
@@ -906,10 +982,6 @@ async fn update_heads(
         heads = result.heads.len(),
         workspace_heads = result.workspace_heads.len(),
         new_id = %new_id_hex,
-        attempt = SERVER_ATTEMPT,
-        cas_retries = SERVER_CAS_RETRIES,
-        queue_depth,
-        admission_wait_ms,
         latency_ms = started.elapsed().as_millis() as u64,
         "rpc response"
     );
@@ -922,17 +994,6 @@ async fn update_heads(
             workspace_heads: result.workspace_heads,
         },
     ))
-}
-
-fn publish_admission_error(server: &Server, error: anyhow::Error) -> ApiError {
-    if error.downcast_ref::<super::PublishQueueFull>().is_some() {
-        // Counted here, because a full queue also refuses background work, and
-        // that is not an answer to a publisher.
-        server.publish_admission.metrics.rejected();
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
-    } else {
-        ApiError::internal(error)
-    }
 }
 
 /// The CAS version a client is publishing against, taken from `If-Match`.
@@ -1287,9 +1348,10 @@ async fn set_bookmark(
     Json(request): Json<SetBookmarkRequest>,
 ) -> ApiResult<StatusCode> {
     let name = name.trim_start_matches('/').to_string();
-    let authority = publish_authority_of(&extensions)?;
+    let caller = caller_of(&extensions, publish_authority_of(&extensions)?, "");
+    release_body(&extensions);
     blocking(&server, move |server| {
-        server.set_bookmark_sync(&name, &request.rev, &authority)
+        server.set_bookmark_sync(&name, &request.rev, caller)
     })
     .await
     .map_err(ApiError::from_forge)?;
@@ -1303,9 +1365,9 @@ async fn delete_bookmark(
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
     let name = name.trim_start_matches('/').to_string();
-    let authority = publish_authority_of(&extensions)?;
+    let caller = caller_of(&extensions, publish_authority_of(&extensions)?, "");
     blocking(&server, move |server| {
-        server.delete_bookmark_sync(&name, &authority)
+        server.delete_bookmark_sync(&name, caller)
     })
     .await
     .map_err(ApiError::from_forge)?;
@@ -1318,8 +1380,10 @@ async fn land_change(
     extensions: axum::http::Extensions,
     Json(request): Json<LandRequest>,
 ) -> ApiResult<Json<LandResponse>> {
-    let authority = publish_authority_of(&extensions)?;
-    let response = blocking(&server, move |server| server.land_sync(request, &authority))
+    let workspace = request.source.strip_prefix("workspace:").unwrap_or("");
+    let caller = caller_of(&extensions, publish_authority_of(&extensions)?, workspace);
+    release_body(&extensions);
+    let response = blocking(&server, move |server| server.land_sync(request, caller))
         .await
         .map_err(ApiError::from_forge)?;
     server.notify_mirror_changed();
@@ -1436,21 +1500,10 @@ async fn compact_repository(
             "admin authority is required to compact repository storage",
         ));
     }
-    let cell = extensions
-        .get::<Arc<super::PublishPermitCell>>()
-        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publish admission missing")))?;
-    let publish_permit = cell
-        .0
-        .lock()
-        .map_err(|error| ApiError::internal(anyhow::anyhow!("publish admission lock: {error}")))?
-        .take()
-        .ok_or_else(|| ApiError::internal(anyhow::anyhow!("publish admission already used")))?;
-    let response = blocking(&server, move |server| {
-        let _publish_permit = publish_permit;
-        server.compact_sync(request.gc)
-    })
-    .await
-    .map_err(ApiError::from_forge)?;
+    release_body(&extensions);
+    let response = blocking(&server, move |server| server.compact_sync(request.gc))
+        .await
+        .map_err(ApiError::from_forge)?;
     Ok(Json(response))
 }
 
@@ -1631,10 +1684,7 @@ mod admission_tests {
         (request, entered_rx, release_tx)
     }
 
-    fn test_router(
-        bodies: Arc<tokio::sync::Semaphore>,
-        publishes: Arc<tokio::sync::Semaphore>,
-    ) -> (tempfile::TempDir, Router) {
+    fn test_router(bodies: crate::BodyAdmission) -> (tempfile::TempDir, Router) {
         let directory = tempfile::tempdir().unwrap();
         let server = super::super::Server::new_with_faults_and_budget(
             directory.path().to_path_buf(),
@@ -1643,10 +1693,28 @@ mod admission_tests {
             jj_tandem_repository::FaultPoints::inert(),
             Arc::new(jj_tandem_repository::StagingBudget::default()),
             bodies,
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            publishes,
         )
         .unwrap();
+        (directory, router(Arc::new(server)))
+    }
+
+    /// With a bucket of its own, and under these faults.
+    fn faulty_router(
+        bodies: crate::BodyAdmission,
+        faults: &Arc<jj_tandem_repository::FaultPoints>,
+    ) -> (tempfile::TempDir, Router) {
+        let directory = tempfile::tempdir().unwrap();
+        let bucket = directory.path().join("bucket");
+        let server = super::super::Server::new_with_faults_and_budget(
+            directory.path().join("cache"),
+            Some(bucket.to_str().unwrap()),
+            crate::auth::AuthMode::None,
+            Arc::clone(faults),
+            Arc::new(jj_tandem_repository::StagingBudget::default()),
+            bodies,
+        )
+        .unwrap();
+        server.durably_initialize().unwrap();
         (directory, router(Arc::new(server)))
     }
 
@@ -1720,8 +1788,7 @@ mod admission_tests {
 
     #[tokio::test]
     async fn a_publish_that_no_host_could_restore_is_a_bad_request() {
-        let one = || Arc::new(tokio::sync::Semaphore::new(1));
-        let (_directory, router) = test_router(one(), one());
+        let (_directory, router) = test_router(crate::BodyAdmission::default());
         let send = |uri: &str, version: Option<&str>, body: Vec<u8>| {
             let mut request = axum::http::Request::builder()
                 .method(axum::http::Method::POST)
@@ -1780,8 +1847,7 @@ mod admission_tests {
             }
         }
         let temporary = tempfile::tempdir().unwrap();
-        let bodies = Arc::new(tokio::sync::Semaphore::new(4));
-        let publishes = Arc::new(tokio::sync::Semaphore::new(4));
+        let bodies = crate::BodyAdmission::default();
         let faults = jj_tandem_repository::FaultPoints::inert();
         let make = |name: &str| {
             let cache = temporary.path().join(format!("{name}-cache"));
@@ -1793,8 +1859,6 @@ mod admission_tests {
                 faults.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
                 bodies.clone(),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                publishes.clone(),
             )
             .unwrap();
             server.durably_initialize().unwrap();
@@ -1836,14 +1900,14 @@ mod admission_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn writer_renewal_has_a_reserved_bounded_body_slot() {
-        let bodies = Arc::new(tokio::sync::Semaphore::new(3));
-        let publishes = Arc::new(tokio::sync::Semaphore::new(4));
-        let (_directory, router) = test_router(bodies, publishes);
+        let bodies = crate::BodyAdmission::default();
+        let (_directory, router) = test_router(bodies.clone());
+        let (_other_directory, other) = test_router(bodies);
         let mut active = Vec::new();
         let mut releases = Vec::new();
-        for _ in 0..3 {
+        for service in [&router, &router, &other] {
             let (request, entered, release) = gated_request("/api/objects/file");
-            let service = router.clone();
+            let service = service.clone();
             active.push(tokio::spawn(async move { service.oneshot(request).await }));
             releases.push(release);
             entered.await.unwrap();
@@ -1884,9 +1948,7 @@ mod admission_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn three_wal_blocked_publishes_and_a_fourth_waiter_leave_renewal_available() {
         let temporary = tempfile::tempdir().unwrap();
-        let bodies = Arc::new(tokio::sync::Semaphore::new(3));
-        let controls = Arc::new(tokio::sync::Semaphore::new(1));
-        let publishes = Arc::new(tokio::sync::Semaphore::new(4));
+        let bodies = crate::BodyAdmission::default();
         let mut faults = Vec::new();
         let mut routers = Vec::new();
         for index in 0..4 {
@@ -1900,8 +1962,6 @@ mod admission_tests {
                 fault.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
                 bodies.clone(),
-                controls.clone(),
-                publishes.clone(),
             )
             .unwrap();
             server.durably_initialize().unwrap();
@@ -1970,12 +2030,11 @@ mod admission_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn real_router_retains_body_permits_through_cancel_and_excludes_sse() {
-        let bodies = Arc::new(tokio::sync::Semaphore::new(4));
-        let publishes = Arc::new(tokio::sync::Semaphore::new(4));
+        let bodies = crate::BodyAdmission::default();
         let mut directories = Vec::new();
         let mut faults = Vec::new();
         let mut routers = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..4 {
             let directory = tempfile::tempdir().unwrap();
             let fault = jj_tandem_repository::FaultPoints::inert();
             let server = super::super::Server::new_with_faults_and_budget(
@@ -1985,8 +2044,6 @@ mod admission_tests {
                 fault.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
                 bodies.clone(),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                publishes.clone(),
             )
             .unwrap();
             directories.push(directory);
@@ -2009,7 +2066,7 @@ mod admission_tests {
 
         let mut releases = Vec::new();
         let mut active = Vec::new();
-        for index in 0..4 {
+        for index in 0..3 {
             faults[index].hold_next_object_write();
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -2026,46 +2083,46 @@ mod admission_tests {
             .body(axum::body::Body::empty())
             .unwrap();
         let response =
-            tokio::time::timeout(Duration::from_secs(1), routers[4].clone().oneshot(sse))
+            tokio::time::timeout(Duration::from_secs(1), routers[3].clone().oneshot(sse))
                 .await
                 .expect("SSE must not wait for body admission")
                 .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        let (fifth_entered_tx, mut fifth_entered_rx) = tokio::sync::oneshot::channel();
-        let (fifth_release_tx, fifth_release_rx) = tokio::sync::oneshot::channel();
-        let fifth_router = routers[4].clone();
-        let fifth = tokio::spawn(async move {
-            fifth_router
-                .oneshot(request(fifth_entered_tx, fifth_release_rx))
+        let (fourth_entered_tx, mut fourth_entered_rx) = tokio::sync::oneshot::channel();
+        let (fourth_release_tx, fourth_release_rx) = tokio::sync::oneshot::channel();
+        let fourth_router = routers[3].clone();
+        let fourth = tokio::spawn(async move {
+            fourth_router
+                .oneshot(request(fourth_entered_tx, fourth_release_rx))
                 .await
         });
         tokio::task::yield_now().await;
         assert!(matches!(
-            fifth_entered_rx.try_recv(),
+            fourth_entered_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         active[0].abort();
         let _ = (&mut active[0]).await;
         assert!(
             matches!(
-                fifth_entered_rx.try_recv(),
+                fourth_entered_rx.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ),
             "client cancellation released a live body charge"
         );
         releases.remove(0).send(()).unwrap();
         faults[0].release_object_write();
-        tokio::time::timeout(Duration::from_secs(1), &mut fifth_entered_rx)
+        tokio::time::timeout(Duration::from_secs(1), &mut fourth_entered_rx)
             .await
-            .expect("fifth body should be polled after actual work releases capacity")
+            .expect("fourth body should be polled after actual work releases capacity")
             .unwrap();
-        let _ = fifth_release_tx.send(());
+        let _ = fourth_release_tx.send(());
         for (index, release) in releases.into_iter().enumerate() {
             let _ = release.send(());
             faults[index + 1].release_object_write();
         }
-        let _ = fifth.await;
+        let _ = fourth.await;
         for task in active.into_iter().skip(1) {
             let _ = task.await;
         }
@@ -2083,9 +2140,7 @@ mod admission_tests {
                 crate::auth::AuthMode::None,
                 fault.clone(),
                 Arc::new(jj_tandem_repository::StagingBudget::default()),
-                Arc::new(tokio::sync::Semaphore::new(4)),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                Arc::new(tokio::sync::Semaphore::new(4)),
+                crate::BodyAdmission::default(),
             )
             .unwrap(),
         );
@@ -2199,12 +2254,60 @@ mod admission_tests {
         drop(sse_resp);
     }
 
+    /// Waiting publishes hold only the memory that their bodies take. The queue
+    /// has an end, and a refusal says when to come again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_publish_queue_refuses_with_a_time_and_delays_no_other_repository() {
+        const LANDS: usize = 200;
+        let bodies = crate::BodyAdmission::default();
+        let faults = jj_tandem_repository::FaultPoints::inert();
+        let (_first_directory, first) = faulty_router(bodies.clone(), &faults);
+        let (_other_directory, other) = test_router(bodies);
+
+        let held = hold_a_publish(&first, &faults).await;
+        // Not of a workspace: such lands wait for each other before the queue.
+        let land = r#"{"source":"nobody"}"#;
+        let request = || {
+            axum::http::Request::post("/api/land")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, land.len())
+                .body(axum::body::Body::from(land))
+                .unwrap()
+        };
+        let mut lands = tokio::task::JoinSet::new();
+        for _ in 0..LANDS {
+            let router = first.clone();
+            let request = request();
+            lands.spawn(async move { router.oneshot(request).await.unwrap() });
+        }
+        // The group is held, so the first answers are the refusals.
+        let refusal = lands.join_next().await.unwrap().unwrap();
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(publish_child(other, "other").await, StatusCode::OK);
+
+        faults.release_wal_write();
+        assert_eq!(held.await.unwrap(), StatusCode::OK);
+        let mut answers = lands.join_all().await;
+        answers.retain(|answer| answer.status() != StatusCode::SERVICE_UNAVAILABLE);
+        assert!(answers.len() >= 100, "{} waited", answers.len());
+        for answer in answers {
+            assert!(answer.status().is_client_error(), "{}", answer.status());
+        }
+        assert_eq!(publish_child(first, "after").await, StatusCode::OK);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn queued_publishes_do_not_monopolize_body_permits_across_repositories() {
-        let bodies = Arc::new(tokio::sync::Semaphore::new(4));
-        let publishes = Arc::new(tokio::sync::Semaphore::new(4));
-        let (_first_dir, first) = test_router(bodies.clone(), publishes.clone());
-        let (_other_dir, other) = test_router(bodies, publishes);
+        // Room for four bodies of any size.
+        let bodies = crate::BodyAdmission {
+            bodies: Arc::new(tokio::sync::Semaphore::new(
+                4 * crate::LARGEST_BODY as usize,
+            )),
+        };
+        let (_first_dir, first) = test_router(bodies.clone());
+        let (_other_dir, other) = test_router(bodies.clone());
+        let (_last_dir, last) = test_router(bodies);
 
         let (active_request, active_entered, active_release) = gated_request("/api/heads");
         let active_router = first.clone();
@@ -2231,9 +2334,9 @@ mod admission_tests {
 
         let mut unrelated = Vec::new();
         let mut unrelated_releases = Vec::new();
-        for _ in 0..3 {
+        for router in [&other, &other, &last] {
             let (request, entered, release) = gated_request("/api/objects/file");
-            let router = other.clone();
+            let router = router.clone();
             unrelated.push(tokio::spawn(async move { router.oneshot(request).await }));
             unrelated_releases.push(release);
             tokio::time::timeout(Duration::from_secs(1), entered)
@@ -2256,6 +2359,409 @@ mod admission_tests {
         for task in queued {
             let _ = task.await;
         }
+    }
+
+    /// Start a publish and stop it at the bucket.
+    async fn hold_a_publish(
+        router: &Router,
+        faults: &Arc<jj_tandem_repository::FaultPoints>,
+    ) -> tokio::task::JoinHandle<StatusCode> {
+        faults.hold_next_wal_write();
+        let held = tokio::spawn(publish_child(router.clone(), "held"));
+        let wait = Arc::clone(faults);
+        tokio::task::spawn_blocking(move || wait.wait_for_held_wal_write())
+            .await
+            .unwrap();
+        held
+    }
+
+    /// The publishes that wait for two slow repositories hold no memory for
+    /// request bodies.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn full_queues_of_two_repositories_delay_no_third_one() {
+        let bodies = crate::BodyAdmission::default();
+        let faults = [0, 1].map(|_| jj_tandem_repository::FaultPoints::inert());
+        let slow = [0, 1].map(|at| faulty_router(bodies.clone(), &faults[at]));
+        let (_directory, third) = test_router(bodies);
+        let mut work = tokio::task::JoinSet::new();
+        for (faults, (_, router)) in faults.iter().zip(&slow) {
+            let held = hold_a_publish(router, faults).await;
+            let mut lands = tokio::task::JoinSet::new();
+            for number in 0..200 {
+                let land = format!(r#"{{"source":"workspace:w{number}"}}"#);
+                let request = axum::http::Request::post("/api/land")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_LENGTH, land.len())
+                    .body(axum::body::Body::from(land))
+                    .unwrap();
+                let router = router.clone();
+                lands.spawn(async move { router.oneshot(request).await.unwrap().status() });
+            }
+            // The first refusal comes when this caller has its share of the queue.
+            let refusal = lands.join_next().await.unwrap().unwrap();
+            assert_eq!(refusal, StatusCode::SERVICE_UNAVAILABLE);
+            work.spawn(async move {
+                lands.join_all().await;
+                held.await.unwrap();
+            });
+        }
+        let answer = publish_child(third, "third");
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        // Before the assertion, or the threads would wait for ever.
+        faults.iter().for_each(|faults| faults.release_wal_write());
+        work.join_all().await;
+        assert_eq!(answer, Ok(StatusCode::OK));
+    }
+
+    /// A repository has only a part of the places for waiting publishes, and
+    /// each request gives its place back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repository_past_its_places_is_refused_before_its_body_is_read() {
+        let share = jj_tandem_repository::PUBLISH_PLACES / 2;
+        let (_directory, router) = test_router(crate::BodyAdmission::default());
+        let mut releases = Vec::new();
+        let mut waiting = tokio::task::JoinSet::new();
+        let refusal = loop {
+            let (request, mut entered, release) = gated_request("/api/bookmarks/b");
+            let router = router.clone();
+            waiting.spawn(async move { router.oneshot(request).await.unwrap() });
+            releases.push(release);
+            if releases.len() > share {
+                let refusal = waiting.join_next().await.unwrap().unwrap();
+                assert!(entered.try_recv().is_err());
+                break refusal;
+            }
+        };
+        assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(waiting.len(), share);
+        drop(releases);
+        waiting.join_all().await;
+        assert_eq!(publish_child(router, "after").await, StatusCode::OK);
+    }
+
+    #[test]
+    fn the_changes_of_the_heads_wait_for_a_group() {
+        for (method, path, expected) in [
+            (Method::POST, "/api/heads", BodyUse::Publish),
+            (Method::POST, "/api/publish", BodyUse::Publish),
+            (Method::POST, "/api/land", BodyUse::Publish),
+            (Method::POST, "/api/compact", BodyUse::Publish),
+            (Method::POST, "/api/bookmarks/b", BodyUse::Publish),
+            (Method::POST, "/api/bookmarks/a/writer", BodyUse::Publish),
+            (Method::DELETE, "/api/bookmarks/b", BodyUse::Publish),
+            (
+                Method::POST,
+                "/api/workspaces/w/writer",
+                BodyUse::WriterControl,
+            ),
+            (Method::GET, "/api/workspaces/w/writer", BodyUse::Other),
+            (Method::GET, "/api/bookmarks/b", BodyUse::Other),
+            (Method::DELETE, "/api/heads", BodyUse::Other),
+            (Method::POST, "/api/objects/file", BodyUse::Other),
+        ] {
+            assert_eq!(body_use(&method, path), expected, "{method} {path}");
+        }
+    }
+
+    /// Such a body stays in memory after its permits went back.
+    #[tokio::test]
+    async fn a_waiting_publish_keeps_a_body_of_one_mebibyte_at_most() {
+        let (_directory, router) = test_router(crate::BodyAdmission::default());
+        let limit = 1024 * 1024;
+        for (length, is_too_large) in [(limit, false), (limit + 1, true)] {
+            for path in ["/api/heads", "/api/bookmarks/b", "/api/land"] {
+                let request = axum::http::Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(vec![b' '; length]))
+                    .unwrap();
+                let status = router.clone().oneshot(request).await.unwrap().status();
+                let refused = status == StatusCode::PAYLOAD_TOO_LARGE;
+                assert_eq!(refused, is_too_large, "{path} {length} {status}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_and_publishes_do_not_wait_for_each_other() {
+        let history = history_stream::HistoryRequest::default().encode();
+        let objects = object_stream::encode_request(&[object_stream::ObjectKey {
+            kind: object_stream::ObjectKind::File,
+            id: [1; 20],
+        }]);
+        let streams = [
+            (crate::history_stream::PATH, history),
+            (crate::object_stream::PATH, objects),
+        ];
+        let ask = |router: &Router, path: &str, body: axum::body::Body| {
+            let request = axum::http::Request::post(path).body(body).unwrap();
+            router.clone().oneshot(request)
+        };
+
+        let no_memory = crate::BodyAdmission {
+            bodies: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let (_directory, router) = test_router(no_memory);
+        for (path, body) in &streams {
+            let answer = ask(&router, path, body.clone().into());
+            let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+            let answer = answer.expect("a stream needs none").unwrap();
+            assert_eq!(answer.status(), StatusCode::OK, "{path}");
+        }
+
+        let (_directory, router) = test_router(crate::BodyAdmission::default());
+        let mut all_places = Vec::new();
+        for (path, _) in &streams {
+            for _ in 0..crate::streaming::MAX_ACTIVE_STREAMS {
+                let endless = futures::stream::pending::<Result<Bytes, Infallible>>();
+                let endless = axum::body::Body::from_stream(endless);
+                let mut stream = Box::pin(ask(&router, path, endless));
+                assert!(futures::poll!(stream.as_mut()).is_pending());
+                all_places.push(stream);
+            }
+            let refused = ask(&router, path, axum::body::Body::empty()).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let publish = publish_child(router, "beside");
+        let publish = tokio::time::timeout(Duration::from_secs(5), publish).await;
+        assert_eq!(publish, Ok(StatusCode::OK));
+    }
+
+    /// A body without a `Content-Length` can take a third of the memory, but not
+    /// while its publish waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_publishes_without_a_length_delay_no_other_repository() {
+        let bodies = crate::BodyAdmission::default();
+        let faults = jj_tandem_repository::FaultPoints::inert();
+        let (_slow_directory, slow) = faulty_router(bodies.clone(), &faults);
+        let (_directory, other) = test_router(bodies);
+        let held = hold_a_publish(&slow, &faults).await;
+        let mut work = tokio::task::JoinSet::new();
+        for number in 0..3 {
+            let (entered, was_read) = tokio::sync::oneshot::channel();
+            let body = futures::stream::once(async move {
+                let _ = entered.send(());
+                let land = format!(r#"{{"source":"workspace:w{number}"}}"#);
+                Ok::<_, Infallible>(Bytes::from(land))
+            });
+            let request = axum::http::Request::post("/api/land")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from_stream(body))
+                .unwrap();
+            let router = slow.clone();
+            work.spawn(async move { router.oneshot(request).await.unwrap() });
+            was_read.await.unwrap();
+        }
+        let answer = publish_child(other, "other");
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        faults.release_wal_write();
+        work.join_all().await;
+        assert_eq!(held.await.unwrap(), StatusCode::OK);
+        assert_eq!(answer, Ok(StatusCode::OK));
+    }
+
+    /// A land waits for its group and holds the lock of its workspace. The saves
+    /// of this workspace wait for the lock with their bodies in memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saves_that_wait_for_a_land_delay_no_other_repository() {
+        let bodies = crate::BodyAdmission::default();
+        let faults = jj_tandem_repository::FaultPoints::inert();
+        let (_slow_directory, slow) = faulty_router(bodies.clone(), &faults);
+        let (_directory, other) = test_router(bodies);
+        let send = |path: &str, body: &'static str| {
+            let (entered, was_read) = tokio::sync::oneshot::channel();
+            let body = futures::stream::once(async move {
+                let _ = entered.send(());
+                Ok::<_, Infallible>(Bytes::from_static(body.as_bytes()))
+            });
+            let request = axum::http::Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(body))
+                .unwrap();
+            let router = slow.clone();
+            let answer = async move { router.oneshot(request).await.unwrap().status() };
+            (answer, was_read)
+        };
+        let save = |content| send("/api/workspaces/w1/snapshot", content);
+        let first = r#"{"description":"d","changes":[{"path":"a","action":"upsert","contentBase64":"YQ=="}]}"#;
+        let second = r#"{"description":"e","changes":[{"path":"b","action":"upsert","contentBase64":"Yg=="}]}"#;
+        assert_eq!(save(first).0.await, StatusCode::OK);
+        let held = hold_a_publish(&slow, &faults).await;
+        let mut work = tokio::task::JoinSet::new();
+        let (land, was_read) = send("/api/land", r#"{"source":"workspace:w1"}"#);
+        work.spawn(land);
+        was_read.await.unwrap();
+        for _ in 0..2 {
+            let (save, was_read) = save(second);
+            work.spawn(save);
+            was_read.await.unwrap();
+        }
+        let (last, mut last_was_read) = save(second);
+        work.spawn(last);
+        let answer = publish_child(other, "other");
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        let is_last_read = last_was_read.try_recv().is_ok();
+        faults.release_wal_write();
+        work.join_all().await;
+        assert_eq!(held.await.unwrap(), StatusCode::OK);
+        assert_eq!(answer, Ok(StatusCode::OK));
+        assert!(!is_last_read, "the memory of the repository is full");
+    }
+
+    /// Each route that waits in the lane gives the memory back before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_publish_holds_no_memory_for_its_body() {
+        let content = r#"{"description":"d","changes":[{"path":"a","action":"upsert","contentBase64":"YQ=="}]}"#;
+        for (path, body) in [
+            ("/api/land", r#"{"source":"workspace:w"}"#),
+            ("/api/bookmarks/b", r#"{"rev":"@"}"#),
+            ("/api/compact", "{}"),
+        ] {
+            let bodies = crate::BodyAdmission::default();
+            let faults = jj_tandem_repository::FaultPoints::inert();
+            let (_directory, router) = faulty_router(bodies.clone(), &faults);
+            let send = |path: &str, body: Body| {
+                let request = axum::http::Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap();
+                router.clone().oneshot(request)
+            };
+            let save = send("/api/workspaces/w/snapshot", content.into()).await;
+            assert_eq!(save.unwrap().status(), StatusCode::OK);
+            let held = hold_a_publish(&router, &faults).await;
+            let (entered, was_read) = tokio::sync::oneshot::channel();
+            let body = futures::stream::once(async move {
+                let _ = entered.send(());
+                Ok::<_, Infallible>(Bytes::from_static(body.as_bytes()))
+            });
+            let waiting = tokio::spawn(send(path, Body::from_stream(body)));
+            was_read.await.unwrap();
+            let all = bodies.bodies.acquire_many(crate::BODY_UNITS as u32);
+            let is_free = tokio::time::timeout(Duration::from_secs(5), all)
+                .await
+                .is_ok();
+            let is_waiting = !waiting.is_finished();
+            faults.release_wal_write();
+            assert_eq!(held.await.unwrap(), StatusCode::OK);
+            let answer = waiting.await.unwrap().unwrap().status();
+            assert!(answer.is_success(), "{path} {answer}");
+            assert!(is_waiting, "{path} does not wait");
+            assert!(is_free, "{path} keeps the memory");
+        }
+    }
+
+    /// One byte each `pause`, for ever.
+    fn trickle(path: &str, pause: Duration) -> axum::extract::Request {
+        let bytes = futures::stream::repeat(()).then(move |()| async move {
+            tokio::time::sleep(pause).await;
+            Ok::<_, Infallible>(Bytes::from_static(b"x"))
+        });
+        axum::http::Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(bytes))
+            .unwrap()
+    }
+
+    const ROUTES_WITH_A_BODY: [&str; 5] = [
+        "/api/objects/file",
+        "/api/workspaces/w/snapshot",
+        "/api/publish",
+        "/api/land",
+        "/api/workspaces/w/writer",
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_sends_nothing_ends_and_gives_its_memory_back() {
+        for path in ROUTES_WITH_A_BODY {
+            let bodies = crate::BodyAdmission::default();
+            let (_directory, router) = test_router(bodies.clone());
+            let started = tokio::time::Instant::now();
+            let answer = router.clone().oneshot(trickle(path, BODY_IDLE * 2));
+            let answer = answer.await.unwrap();
+            assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT, "{path}");
+            assert_eq!(started.elapsed().as_secs(), BODY_IDLE.as_secs(), "{path}");
+            assert_eq!(bodies.bodies.available_permits(), crate::BODY_UNITS);
+            assert_eq!(claim_writer(router, "next", 30).await, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_body_that_goes_on_has_the_time_that_it_needs() {
+        let (_directory, router) = test_router(crate::BodyAdmission::default());
+        let started = tokio::time::Instant::now();
+        let slow = trickle("/api/objects/file", BODY_IDLE - Duration::from_secs(1));
+        let slow = slow.map(|body| Body::from_stream(body.into_data_stream().take(10)));
+        let answer = router.oneshot(slow).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(started.elapsed(), 10 * (BODY_IDLE - Duration::from_secs(1)));
+    }
+
+    /// Silent or slow callers of one repository hurt only this one, and the
+    /// silent ones only for the idle time.
+    #[tokio::test(start_paused = true)]
+    async fn slow_bodies_of_one_repository_delay_no_other() {
+        for pause in [BODY_IDLE - Duration::from_secs(1), BODY_IDLE * 2] {
+            let bodies = crate::BodyAdmission::default();
+            let (_slow_directory, slow) = test_router(bodies.clone());
+            let (_directory, other) = test_router(bodies.clone());
+            let mut work = tokio::task::JoinSet::new();
+            for path in ROUTES_WITH_A_BODY.repeat(3) {
+                work.spawn(slow.clone().oneshot(trickle(path, pause)));
+            }
+            // All of them have the places that they can get.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let free = crate::BODY_UNITS - crate::REPOSITORY_BODY_UNITS;
+            assert_eq!(bodies.bodies.available_permits(), free);
+
+            let started = tokio::time::Instant::now();
+            assert_eq!(claim_writer(other.clone(), "w", 30).await, StatusCode::OK);
+            assert_eq!(publish_child(other, "other").await, StatusCode::OK);
+            assert!(started.elapsed() < Duration::from_secs(1), "{pause:?}");
+            if pause > BODY_IDLE {
+                assert_eq!(publish_child(slow, "own").await, StatusCode::OK);
+                assert_eq!(work.join_all().await.len(), 15);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bucket_outage_is_a_503_with_a_time() {
+        let faults = jj_tandem_repository::FaultPoints::inert();
+        let (directory, router) = faulty_router(crate::BodyAdmission::default(), &faults);
+        let send = |uri: &str, body: &'static str| {
+            let request = axum::http::Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let router = router.clone();
+            async move { router.oneshot(request).await.unwrap() }
+        };
+        let snapshot = r#"{"description":"d","changes":[{"path":"a","action":"upsert","contentBase64":"YQ=="}]}"#;
+        let requests = [
+            ("/api/workspaces/w/snapshot", snapshot),
+            ("/api/land", r#"{"source":"workspace:w"}"#),
+            ("/api/bookmarks/release", r#"{"rev":"@"}"#),
+        ];
+        let (bucket, away) = (
+            directory.path().join("bucket"),
+            directory.path().join("away"),
+        );
+        for (uri, body) in requests {
+            // A file in the place of the directory fails each read and write.
+            std::fs::rename(&bucket, &away).unwrap();
+            std::fs::write(&bucket, "").unwrap();
+            let outage = send(uri, body).await;
+            std::fs::remove_file(&bucket).unwrap();
+            std::fs::rename(&away, &bucket).unwrap();
+            assert_eq!(outage.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(outage.headers()[header::RETRY_AFTER], "1", "{uri}");
+            assert_eq!(send(uri, body).await.status(), StatusCode::OK, "{uri}");
+        }
+        faults.fail_wal_writes(1);
+        let status = publish_child(router.clone(), "outage").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(publish_child(router, "after").await, StatusCode::OK);
     }
 }
 
@@ -2286,9 +2792,7 @@ mod auth_tests {
             crate::auth::AuthMode::None,
             jj_tandem_repository::FaultPoints::inert(),
             Arc::new(jj_tandem_repository::StagingBudget::default()),
-            Arc::new(tokio::sync::Semaphore::new(3)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(4)),
+            crate::BodyAdmission::default(),
         )
         .unwrap();
         let app = router(Arc::new(server));
@@ -2381,9 +2885,7 @@ mod forge_v2_tests {
             auth_mode,
             jj_tandem_repository::FaultPoints::inert(),
             Arc::new(jj_tandem_repository::StagingBudget::default()),
-            Arc::new(tokio::sync::Semaphore::new(4)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(4)),
+            crate::BodyAdmission::default(),
         )
         .unwrap();
         server.durably_initialize().unwrap();
@@ -2522,6 +3024,17 @@ mod forge_v2_tests {
         assert_eq!(listed.checks.len(), 1);
         assert_eq!(listed.checks[0].name, "lint");
         assert_eq!(listed.checks[0].reporter, "local:ci");
+
+        // The right to report a check is no right to change the repository.
+        let (status, _, _) = call(
+            &app,
+            Method::POST,
+            "/api/heads",
+            json_body(serde_json::json!({})),
+            Some("ci"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
         for actor in ["readonly", "workspace:agent-a"] {
             let (status, _, bytes) = call(

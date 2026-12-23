@@ -64,6 +64,11 @@ where
         }
     }
 
+    /// Take `objects`, the result of another walk, as named.
+    pub(super) fn skip(&mut self, objects: &[ObjectKey]) {
+        self.named.extend(objects.iter().cloned());
+    }
+
     pub(super) fn extend(&mut self, roots: impl IntoIterator<Item = CommitId>) -> Result<Delta> {
         enum Step {
             Visit(CommitId),

@@ -35,8 +35,9 @@ enum Step {
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     WalWrite,
-    IndexWrite,
-    IndexRace,
+    /// So many writes in a row. The lane repeats a write twice.
+    IndexWrite(u64),
+    IndexRace(u64),
     Crash(CrashWindow),
     /// One local step fails, and the server goes on.
     Local(CrashWindow),
@@ -102,8 +103,8 @@ fn fault() -> impl Strategy<Value = Fault> {
     let window = || prop::sample::select(CrashWindow::ALL.to_vec());
     prop_oneof![
         1 => Just(Fault::WalWrite),
-        1 => Just(Fault::IndexWrite),
-        1 => Just(Fault::IndexRace),
+        1 => (1..4u64).prop_map(Fault::IndexWrite),
+        1 => (1..4u64).prop_map(Fault::IndexRace),
         3 => window().prop_map(Fault::Crash),
         5 => window().prop_map(Fault::Local),
         1 => (1..3u64).prop_map(Fault::IndexReply),
@@ -417,8 +418,8 @@ impl World {
         match fault {
             None => {}
             Some(Fault::WalWrite) => self.faults.fail_wal_writes(1),
-            Some(Fault::IndexWrite) => self.faults.fail_index_writes(1),
-            Some(Fault::IndexRace) => self.faults.set_index_cas_conflicts(1),
+            Some(Fault::IndexWrite(count)) => self.faults.fail_index_writes(count),
+            Some(Fault::IndexRace(count)) => self.faults.set_index_cas_conflicts(count),
             Some(Fault::Crash(window)) => self.faults.crash_at(Some(window)),
             Some(Fault::Local(window)) => self.faults.fail_at(Some(window)),
             Some(Fault::IndexReply(nth)) => self.faults.lose_index_reply(nth),
@@ -430,18 +431,13 @@ impl World {
         }
         let uploaded = &self.uploaded[index];
         let version = self.repo().get_heads_sync().unwrap().version;
-        // The host then finds a newer version in the bucket than it told.
-        let was_behind = self.repo().lag().is_some();
         match publish_at(self.repo(), &uploaded.op, version) {
             Ok(result) if result.ok => {
                 let uploaded = self.uploaded.remove(index);
                 self.fill_gaps_below(uploaded.commit.old);
                 self.acknowledged.push(uploaded.commit);
             }
-            Ok(_) => assert!(
-                fault.is_some() || was_behind,
-                "a publish lost a race that nobody ran"
-            ),
+            Ok(_) => panic!("a publish lost a race that nobody ran"),
             Err(error) if error.is::<MissingObject>() => {
                 let is_lost = uploaded.lost || self.is_on_lost(&uploaded.commit);
                 assert!(is_lost, "{error:#}");

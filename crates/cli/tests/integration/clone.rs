@@ -285,10 +285,8 @@ fn a_clone_killed_between_its_two_operations_does_not_cost_the_next_one_its_file
 /// leftover away armed to degrade. Answers what was published, so the caller
 /// can assert a later clone reproduces it byte for byte.
 ///
-/// `reconcile_jj_op_heads` is best-effort by design — it runs after the publish
-/// is durable and already acknowledged, so it hands back the unmerged heads
-/// whenever it cannot read, order or merge them, rather than failing a publish
-/// that has already landed. The degrade is what leaves the leftover alive as a
+/// The merge of the heads is best-effort by design: when the server cannot read,
+/// order or merge them, it publishes the unmerged heads rather than fail. The degrade is what leaves the leftover alive as a
 /// sibling head instead of an ancestor of the settled one, and every way of
 /// losing a workspace to it needs that state first.
 fn a_leftover_the_server_could_not_merge(fx: &mut ServerFixture) -> Vec<(String, Vec<u8>)> {

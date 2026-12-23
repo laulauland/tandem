@@ -23,10 +23,9 @@ fn env_count(name: &str) -> Option<u64> {
 
 /// A point in the publish path where a test may cut the server off.
 ///
-/// The list is the whole path, not a sample of it: a publish writes the WAL
-/// entry, compare-and-swaps the index, applies the operation locally, records
-/// the metadata, and finally publishes whatever head set the reconcile derived.
-/// A crash sits between each pair, so five windows name every gap there is.
+/// The list is the whole path, not a sample of it: a group writes its WAL
+/// entries, compare-and-swaps the index, applies the heads locally, records the
+/// metadata, and answers. So five windows name every gap there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CrashWindow {
     /// Nothing is durable yet.
@@ -37,7 +36,7 @@ pub enum CrashWindow {
     AfterIndexWrite,
     /// The operation is a local head; the metadata still holds the old version.
     AfterLocalApply,
-    /// Everything but the derived head set is recorded.
+    /// Everything is recorded, and nobody has the answer yet.
     AfterMetadataWrite,
 }
 
@@ -91,6 +90,9 @@ pub struct FaultPoints {
     lost_index_reply: AtomicU64,
     /// Head reconciles still to be answered by leaving the heads unmerged.
     reconcile_failures: AtomicU64,
+    /// The step of a publish group after which the server panics, and how many
+    /// groups pass it before.
+    panic_after: Mutex<Option<(&'static str, u32)>>,
     wal_gate: (Mutex<WalGate>, Condvar),
     object_gate: (Mutex<WalGate>, Condvar),
     replay_apply_gate: (Mutex<WalGate>, Condvar),
@@ -104,10 +106,23 @@ struct WalGate {
     released: bool,
 }
 
+/// Take one of the faults that are left, and return how many there were. Several
+/// threads can ask at the same time.
+fn take_one(left: &AtomicU64) -> Option<u64> {
+    left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        left.checked_sub(1)
+    })
+    .ok()
+}
+
 impl FaultPoints {
     /// Hold exactly the next WAL write until [`Self::release_wal_write`].
     pub fn hold_next_wal_write(&self) {
         let mut gate = self.wal_gate.0.lock().unwrap();
+        // A write that was released must leave before the gate closes again.
+        while gate.entered && gate.released {
+            gate = self.wal_gate.1.wait(gate).unwrap();
+        }
         *gate = WalGate {
             armed: true,
             entered: false,
@@ -139,6 +154,8 @@ impl FaultPoints {
         while !gate.released {
             gate = self.wal_gate.1.wait(gate).unwrap();
         }
+        gate.entered = false;
+        self.wal_gate.1.notify_all();
     }
 
     pub fn hold_next_object_write(&self) {
@@ -219,11 +236,7 @@ impl FaultPoints {
     }
 
     pub(super) fn take_replay_apply_failure(&self) -> bool {
-        self.replay_apply_failures
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        take_one(&self.replay_apply_failures).is_some()
     }
     /// Reject the next index writes while leaving the server running, allowing
     /// another workspace to publish after the failed caller abandons its work.
@@ -232,26 +245,18 @@ impl FaultPoints {
     }
 
     pub(super) fn take_index_write_failure(&self) -> bool {
-        self.index_write_failures
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_sub(1)
-            })
-            .is_ok()
+        take_one(&self.index_write_failures).is_some()
     }
 
     /// Lose the reply to the `nth` index write from now, counted from 1: the
     /// bucket has its new state, and the server sees only a broken connection.
-    /// A publish that merges heads writes the index twice. 0 disarms this.
+    /// 0 disarms this.
     pub fn lose_index_reply(&self, nth: u64) {
         self.lost_index_reply.store(nth, Ordering::Relaxed);
     }
 
     pub(super) fn take_lost_index_reply(&self) -> bool {
-        self.lost_index_reply
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |nth| {
-                nth.checked_sub(1)
-            })
-            == Ok(1)
+        take_one(&self.lost_index_reply) == Some(1)
     }
 
     /// A fault set that does nothing — what the binary always runs with.
@@ -284,11 +289,9 @@ impl FaultPoints {
     }
 
     pub(super) fn take_index_cas_conflict(&self) -> bool {
-        let remaining = self.index_cas_conflicts.load(Ordering::Relaxed);
-        if remaining == 0 {
+        let Some(remaining) = take_one(&self.index_cas_conflicts) else {
             return false;
-        }
-        self.index_cas_conflicts.fetch_sub(1, Ordering::Relaxed);
+        };
         tracing::warn!(remaining, "injecting an index CAS conflict");
         true
     }
@@ -302,11 +305,9 @@ impl FaultPoints {
     }
 
     pub(super) fn take_wal_write_failure(&self) -> bool {
-        let remaining = self.wal_write_failures.load(Ordering::Relaxed);
-        if remaining == 0 {
+        let Some(remaining) = take_one(&self.wal_write_failures) else {
             return false;
-        }
-        self.wal_write_failures.fetch_sub(1, Ordering::Relaxed);
+        };
         tracing::warn!(remaining, "injecting a WAL write failure");
         true
     }
@@ -317,10 +318,9 @@ impl FaultPoints {
     /// documents they may: the heads that were about to be merged are handed
     /// back as they are.
     ///
-    /// This is not a hypothetical path. `reconcile_jj_op_heads` returns the
-    /// unmerged set whenever it cannot read an operation, cannot walk the
-    /// operation parents, or cannot write the merge — and it must, because it
-    /// runs after the publish is already durable and already acknowledged.
+    /// This is not a hypothetical path. `settle_heads` returns the unmerged set
+    /// whenever it cannot read an operation, cannot walk the operation parents,
+    /// or cannot write the merge.
     /// What the fault buys is the state that leaves behind: two sibling heads
     /// that outlive the publish that made them, and the next merge of them,
     /// wherever it happens, deciding a workspace's fate.
@@ -329,21 +329,17 @@ impl FaultPoints {
     }
 
     pub(super) fn take_reconcile_failure(&self) -> bool {
-        let remaining = self.reconcile_failures.load(Ordering::Relaxed);
-        if remaining == 0 {
+        let Some(remaining) = take_one(&self.reconcile_failures) else {
             return false;
-        }
-        self.reconcile_failures.fetch_sub(1, Ordering::Relaxed);
+        };
         tracing::warn!(remaining, "injecting a reconcile failure");
         true
     }
 
-    // ── A bucket that fails on a derived head's WAL entry ──
+    // ── A merge that cannot be stored ──
 
-    /// Stand in for a bucket that fails while the server writes the WAL entry
-    /// of a merge operation it minted itself. That write happens after the
-    /// publish is durable and applied, so the failure must never reach the
-    /// client.
+    /// Make the server fail to store each merge operation that it makes itself.
+    /// The client did not ask for the merge, so the failure must never reach it.
     pub fn fail_derived_head_wal(&self, fail: bool) {
         self.fail_derived_head_wal.store(fail, Ordering::Relaxed);
     }
@@ -353,7 +349,7 @@ impl FaultPoints {
             return None;
         }
         Some(anyhow::anyhow!(
-            "injected bucket failure while writing a derived op head"
+            "injected failure while storing a derived op head"
         ))
     }
 
@@ -374,6 +370,30 @@ impl FaultPoints {
 
     fn stop_next(&self, stop: Option<(CrashWindow, Stop)>) {
         *self.stop.lock().expect("fault lock") = stop;
+    }
+
+    /// Panic once, when a publish group has done the work of this step and
+    /// before anybody hears of it. `groups` others pass first. The names are
+    /// those of the metrics: `plan`, `store`, `write`, `read`, `apply`.
+    pub fn panic_after(&self, step: &'static str, groups: u32) {
+        *self.panic_after.lock().expect("fault lock") = Some((step, groups));
+    }
+
+    pub(super) fn panic_if_armed(&self, step: &str) {
+        let is_due = {
+            let mut armed = self.panic_after.lock().expect("fault lock");
+            match armed.as_mut() {
+                Some((at, 0)) if *at == step => armed.take().is_some(),
+                Some((at, groups)) if *at == step => {
+                    *groups -= 1;
+                    false
+                }
+                _ => false,
+            }
+        };
+        if is_due {
+            panic!("injected panic after the {step} step");
+        }
     }
 
     /// Whether an armed crash has fired.
@@ -410,6 +430,24 @@ impl FaultPoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The entries of a group are written by several threads.
+    #[test]
+    fn no_fault_is_taken_twice() {
+        let left = AtomicU64::new(1000);
+        let taken = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while take_one(&left).is_some() {
+                        taken.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(taken.into_inner(), 1000);
+        assert_eq!(left.into_inner(), 0);
+    }
 
     #[test]
     fn wal_gate_holds_only_one_operation_and_does_not_block_another_repository() {

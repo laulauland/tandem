@@ -2,12 +2,11 @@
 //!
 //! The simulation covers interleaving that a seed can reproduce. It cannot
 //! cover what an operating system does with five processes contending for the
-//! same head — that is genuinely non-deterministic, and it is exactly the case
-//! where the retry loop either stays bounded or does not. So this test stays a
+//! same head — that is genuinely non-deterministic. So this test stays a
 //! subprocess test, and it is the only one of its kind left.
 //!
-//! It also checks that the server says what it is doing while it happens: the
-//! contention fields in the log are how an operator sees a retry storm.
+//! It also checks in the log of the server that no publish is refused because
+//! another one came first.
 
 use crate::common;
 use crate::common::lines::start_log_stream;
@@ -205,7 +204,7 @@ fn run_contention_cycle(harness: &TestHarness, cycle: usize) {
 }
 
 #[test]
-fn log_stream_contains_contention_observability_fields() {
+fn publishes_at_the_same_time_all_succeed_the_first_time() {
     let mut fx = ServerFixture::builder()
         .control_socket()
         .args(&["--log-level", "debug"])
@@ -263,12 +262,13 @@ fn log_stream_contains_contention_observability_fields() {
         handle_b.join().expect("ws-b thread");
     }
 
-    // A contention-failed response is the last thing to arrive, and it is the
-    // one this test exists for. Wait for it by deadline rather than sleeping a
-    // second and hoping the buffer had flushed.
-    let contended = logs.wait_for(Duration::from_secs(10), |line| {
-        is_update_response(line, Some("false"))
-    });
+    // Each client has its answer, so the last response is on its way.
+    for _ in 0..10 {
+        let response = logs.wait_for(Duration::from_secs(10), |line| {
+            is_update_response(line, None)
+        });
+        assert!(response.is_some(), "{}", logs.transcript());
+    }
 
     let _ = logs_child.kill();
     let _ = logs_child.wait();
@@ -279,43 +279,8 @@ fn log_stream_contains_contention_observability_fields() {
     }
     let _ = fx.server.wait();
 
-    let transcript = logs.transcript();
-    assert!(
-        contended.is_some(),
-        "expected at least one contention-failed updateOpHeads log\nstdout:\n{transcript}"
-    );
-
-    let update_responses: Vec<serde_json::Value> = logs
-        .seen()
-        .iter()
-        .filter(|line| is_update_response(line, None))
-        .map(|line| serde_json::from_str(line).expect("already parsed once"))
-        .collect();
-
-    assert!(
-        !update_responses.is_empty(),
-        "expected updateOpHeads rpc response logs\nstdout:\n{transcript}"
-    );
-    assert!(
-        update_responses
-            .iter()
-            .any(|entry| log_field_str(entry, "ok") == Some("true")),
-        "expected at least one successful updateOpHeads log\nstdout:\n{transcript}"
-    );
-
-    for entry in &update_responses {
-        for field in [
-            "rpc_method",
-            "attempt",
-            "cas_retries",
-            "latency_ms",
-            "queue_depth",
-        ] {
-            assert!(
-                log_field_str(entry, field).is_some(),
-                "missing field '{field}' in log entry: {entry}"
-            );
-        }
+    for line in logs.seen() {
+        assert!(!is_update_response(line, Some("false")), "{line}");
     }
 }
 

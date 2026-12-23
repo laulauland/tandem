@@ -1732,12 +1732,15 @@ const OPENAPI_JSON: &str = r##"{
                             }
                         },
                         "412": {
-                            "description": "Head version precondition failed",
+                            "description": "The repository never had this head version",
                             "content": {
                                 "application/json": {
                                     "schema": {"type": "object"}
                                 }
                             }
+                        },
+                        "503": {
+                            "description": "Too many publishes wait, or the bucket does not answer; nothing is lost if the request is repeated after Retry-After"
                         }
                     }
                 }
@@ -1762,6 +1765,9 @@ const OPENAPI_JSON: &str = r##"{
                                     "schema": {"type": "object"}
                                 }
                             }
+                        },
+                        "503": {
+                            "description": "Too many publishes wait, or the bucket does not answer; nothing is lost if the request is repeated after Retry-After"
                         }
                     }
                 }

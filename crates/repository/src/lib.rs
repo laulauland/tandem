@@ -28,14 +28,17 @@ mod durability_tests;
 mod faults;
 mod forge_api;
 mod git_bundle;
+mod group;
 mod heads;
 pub mod history_transfer;
 mod intent;
 #[cfg(test)]
 mod intent_tests;
 mod land;
+mod lane;
 mod mirror;
 pub mod object_transfer;
+mod places;
 mod record;
 mod repair;
 mod restorable;
@@ -49,8 +52,6 @@ pub use forge_api::WorkspaceShard;
 pub use publish::Lag;
 pub use scope::ScopeDenied;
 
-use publish::PhaseClock;
-
 use anyhow::{anyhow, bail, Context, Result};
 use futures::io::Cursor;
 use jj_lib::backend::{CommitId, TreeId};
@@ -61,12 +62,16 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::broadcast;
+
+use group::{Draft, Turn};
+pub use lane::Peer;
+pub use places::{PublishPlace, PublishPlaces, PUBLISH_PLACES};
 
 pub use self::bucket::StagingBudget;
 use jj_tandem_jj::git_object::{self, Kind};
@@ -91,6 +96,7 @@ const HEADS_EVENT_BUFFER: usize = 64;
 pub struct HostResources {
     /// The memory that all publishes on this host may use for object data.
     pub staging_budget: Arc<StagingBudget>,
+    pub publish_places: Arc<PublishPlaces>,
     pub metrics: Metrics,
 }
 
@@ -99,7 +105,7 @@ impl From<Arc<StagingBudget>> for HostResources {
     fn from(staging_budget: Arc<StagingBudget>) -> Self {
         Self {
             staging_budget,
-            metrics: Metrics::default(),
+            ..Self::default()
         }
     }
 }
@@ -130,7 +136,7 @@ pub struct Repository {
     /// The index object as this server last saw it.
     index_seen: Mutex<publish::IndexSeen>,
     /// What the bucket is known to hold. Built by the first publish.
-    evidence: Mutex<Option<restorable::Evidence>>,
+    evidence: RwLock<Option<restorable::Evidence>>,
     /// Object bytes that one WAL entry may carry, if a test makes it smaller.
     #[cfg(test)]
     entry_limit: std::sync::atomic::AtomicUsize,
@@ -145,6 +151,11 @@ pub struct Repository {
     faults: Arc<FaultPoints>,
     host: HostResources,
     lock: Mutex<()>,
+    /// The heads and their version change together for a reader. Held for no
+    /// bucket write, unlike `lock`.
+    heads_lock: Mutex<()>,
+    /// The publishes that wait for `lock`, and go through it in groups.
+    lane: group::PublishLane,
     /// Several op heads and the operation that merges them for readers. It is
     /// never a head itself: see `load_head_repo`.
     merged_heads: Mutex<Option<(Vec<OperationId>, OperationId)>>,
@@ -236,6 +247,24 @@ impl PublishAuthority {
     }
 }
 
+/// Who asks for a publish.
+pub struct Caller {
+    pub authority: PublishAuthority,
+    pub peer: Peer,
+}
+
+impl From<&PublishAuthority> for Caller {
+    fn from(authority: &PublishAuthority) -> Self {
+        Self {
+            authority: authority.clone(),
+            peer: Peer {
+                identity: authority.workspace().unwrap_or_default().to_string(),
+                workspace: String::new(),
+            },
+        }
+    }
+}
+
 // ─── Read failures worth telling apart ────────────────────────────────────────
 
 /// The thing a read asked for is not here.
@@ -281,14 +310,53 @@ impl std::fmt::Display for MissingObject {
 
 impl std::error::Error for MissingObject {}
 
-/// The host has no memory left for the objects of this publish. Nothing was
-/// published, and the same request can succeed later.
-#[derive(Debug)]
-pub struct HostBusy(pub String);
+/// Why this host does not take a publish now. Except for [`Self::Closed`], the
+/// same request can succeed later, and it does no harm if the first one arrived
+/// after all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostBusy {
+    /// The bucket does not answer, or this host cannot follow it.
+    Bucket(String),
+    /// The host has no memory left for the objects of this publish.
+    BudgetFull(String),
+    /// Other hosts moved the index before every attempt.
+    Overtaken,
+    /// The bucket confirmed no write. A late one can still arrive.
+    Unconfirmed,
+    /// Too many publishes wait for this repository.
+    QueueFull,
+    /// Too many of them are from this identity.
+    PeerFull,
+    /// Too many publishes wait on this host, for the share of this repository.
+    HostFull,
+    /// A panic can leave local state that no later publish expects, so only a
+    /// restart helps. This does not say what happened to the publish.
+    Closed,
+}
 
 impl std::fmt::Display for HostBusy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(match self {
+            Self::Bucket(message) | Self::BudgetFull(message) => message,
+            Self::Overtaken => {
+                "nothing was published: other servers changed the repository each time; repeat"
+            }
+            Self::Unconfirmed => {
+                "the bucket did not confirm this publish, and it can still arrive; repeat it"
+            }
+            Self::QueueFull => "nothing was published: the publish queue is full; repeat later",
+            Self::PeerFull => {
+                "nothing was published: this caller has too many publishes in the queue; repeat \
+                 later"
+            }
+            Self::HostFull => {
+                "nothing was published: too many publishes wait on this host; repeat later"
+            }
+            Self::Closed => {
+                "this server takes no more publishes for this repository after a panic; only a \
+                 restart of the server helps"
+            }
+        })
     }
 }
 
@@ -779,7 +847,7 @@ impl Repository {
             bucket,
             bucket_conditional_put,
             index_seen: Mutex::default(),
-            evidence: Mutex::new(None),
+            evidence: RwLock::new(None),
             merged_heads: Mutex::new(None),
             #[cfg(test)]
             entry_limit: std::sync::atomic::AtomicUsize::new(bucket::ENTRY_OBJECT_LIMIT),
@@ -789,6 +857,8 @@ impl Repository {
             faults,
             host,
             lock: Mutex::new(()),
+            heads_lock: Mutex::new(()),
+            lane: group::PublishLane::new(Metrics::default().publisher("")),
             workspace_locks: Mutex::new(HashMap::new()),
             workspace_shards: Mutex::new(BTreeMap::new()),
             stored_shards: Mutex::new(HashSet::new()),
@@ -1049,66 +1119,49 @@ impl Repository {
         Ok(heads)
     }
 
-    /// Merge every operation head into one, and record that one as the head.
+    /// Merge `heads` into one operation, and return the heads after that.
     ///
-    /// The candidates are the operations the op-heads store holds plus the last
-    /// operation each workspace published. The second half matters because a
-    /// head the store has lost — a crash between two writes, a client that
-    /// published and never came back — is otherwise unreachable, and the
-    /// workspace record is the only place it is still named.
+    /// The candidates are the heads plus the last operation each workspace
+    /// published. The second half matters because a head the store has lost — a
+    /// crash between two writes, a client that published and never came back —
+    /// is otherwise unreachable, and the workspace record is the only place it
+    /// is still named.
     ///
-    /// `arriving` is the operation the publish in progress is adding, when
-    /// there is one. It is never made the merge base — see `order_op_heads`.
-    fn reconcile_jj_op_heads(
+    /// `arriving` are the operations that the publish in progress adds. None is
+    /// made the merge base while there is another one — see `order_op_heads`.
+    fn reconcile_op_heads(
         &self,
+        heads: &[String],
         workspace_heads: &BTreeMap<String, String>,
-        arriving: Option<&OperationId>,
+        arriving: &[OperationId],
     ) -> Result<Vec<String>> {
-        let before = self.read_jj_op_heads()?;
-
-        let mut candidate_hex = before.clone();
-        for op_hex in workspace_heads.values() {
-            if !candidate_hex.contains(op_hex) {
-                candidate_hex.push(op_hex.clone());
-            }
-        }
-        candidate_hex.sort();
-        candidate_hex.dedup();
-
+        let candidate_hex: BTreeSet<&String> =
+            heads.iter().chain(workspace_heads.values()).collect();
         if candidate_hex.len() <= 1 {
-            return Ok(before);
+            return Ok(heads.to_vec());
         }
 
         let mut operations = Vec::new();
-        for op_hex in &candidate_hex {
-            let op_id = match from_hex(op_hex) {
-                Ok(bytes) => OperationId::new(bytes),
-                Err(err) => {
-                    tracing::warn!(op_id = %op_hex, error = %err, "skipping invalid workspace head id");
-                    continue;
-                }
-            };
-            match pollster::block_on(self.repo_loader.load_operation(&op_id)) {
+        for &op_hex in &candidate_hex {
+            let loaded = from_hex(op_hex).and_then(|bytes| {
+                pollster::block_on(self.repo_loader.load_operation(&OperationId::new(bytes)))
+                    .map_err(anyhow::Error::from)
+            });
+            match loaded {
                 Ok(op) => operations.push(op),
+                Err(err) if heads.contains(op_hex) => {
+                    return Err(err.context(format!("load operation head {op_hex}")));
+                }
                 Err(err) => {
-                    tracing::warn!(op_id = %op_id.hex(), error = %err, "skipping missing workspace head operation");
+                    tracing::warn!(op_id = %op_hex, error = %err, "skipping missing workspace head operation");
                 }
             }
         }
 
-        if operations.len() <= 1 {
-            return Ok(before);
-        }
-
-        // The degrade below, on demand. Armed only by a test, and armed here
-        // rather than at one of the three real causes because what is under
-        // test is the state it leaves, not which of them produced it.
+        // The degrade of the caller, on demand. What a test looks at is the
+        // state that it leaves, not which of the real causes produced it.
         if self.faults.take_reconcile_failure() {
-            tracing::warn!(
-                candidates = candidate_hex.len(),
-                "injected reconcile failure; leaving the heads unmerged"
-            );
-            return Ok(before);
+            bail!("injected reconcile failure");
         }
 
         // ── Ancestors first, then the merge ──
@@ -1126,24 +1179,8 @@ impl Repository {
         // change. That is the whole of the auto-workspace-name flake.
         //
         // So the candidates are filtered down to real heads, exactly as
-        // `jj_lib::op_heads_store` does it. What is emphatically *not* dropped
-        // is the removal: every candidate that is not the settled head is still
-        // named to `update_op_heads`, so an ancestor that is sitting in the
-        // op-heads store is taken out of it. Filtering the merge without
-        // filtering the removal is what leaves stale heads in the store, and
-        // that is what makes clients see a divergent operation history.
-        let ordered = match order_op_heads(operations, arriving) {
-            Ok(ordered) => ordered,
-            Err(err) => {
-                tracing::warn!(
-                    candidates = candidate_hex.len(),
-                    error = %err,
-                    "could not order divergent operation heads; leaving them unmerged"
-                );
-                return Ok(before);
-            }
-        };
-
+        // `jj_lib::op_heads_store` does it.
+        let mut ordered = order_op_heads(operations, arriving)?;
         tracing::debug!(
             candidates = candidate_hex.len(),
             heads = ordered.len(),
@@ -1152,35 +1189,14 @@ impl Repository {
         );
 
         let settled_op = if ordered.len() == 1 {
-            // One real head, and every other candidate is behind it. There is
-            // nothing to merge, but there may still be stale ids to retire.
-            ordered.into_iter().next().expect("one head")
+            // One real head, and every other candidate is behind it.
+            ordered.remove(0)
         } else {
-            match pollster::block_on(self.repo_loader.merge_operations(
-                ordered,
-                None,
-                Some("reconcile divergent operations"),
-                [],
-            )) {
-                Ok((repo, _)) => repo.operation().clone(),
-                // Merging views is a convenience, not a correctness requirement:
-                // multiple op heads are a state every jj client already resolves on
-                // its own. Some head pairs cannot be merged at all — a workspace
-                // whose working-copy commit differs across the two sides and is the
-                // root commit on one of them needs a merge commit the git backend
-                // refuses to write. Failing here would fail the publish that has
-                // already been made durable and already been applied, and the
-                // client's retry would rewrite the same change a second time, which
-                // is how a change id goes divergent. Hand back the unmerged heads.
-                Err(err) => {
-                    tracing::warn!(
-                        candidates = candidate_hex.len(),
-                        error = %err,
-                        "could not merge divergent operation heads; leaving them unmerged"
-                    );
-                    return Ok(before);
-                }
-            }
+            let merge = Some("reconcile divergent operations");
+            pollster::block_on(self.repo_loader.merge_operations(ordered, None, merge, []))?
+                .0
+                .operation()
+                .clone()
         };
 
         // The merge just made is checked here, where its parents are the heads
@@ -1223,47 +1239,10 @@ impl Repository {
         // it by hand rather than through another `merge_operations` is what
         // keeps a view merge against an outdated base from resurrecting the
         // commits that base has since had rewritten.
-        let settled_op = match self.record_merged_parents(settled_op, &candidate_hex) {
-            Ok(op) => op,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "could not record the merged operations as parents; \
-                     acknowledging the merge without them"
-                );
-                return Ok(before);
-            }
-        };
-
-        let mut old_ids = Vec::new();
-        for op_hex in candidate_hex {
-            if let Ok(bytes) = from_hex(&op_hex) {
-                let op_id = OperationId::new(bytes);
-                if op_id != *settled_op.id() {
-                    old_ids.push(op_id);
-                }
-            }
-        }
-
-        if old_ids.is_empty() && before == [settled_op.id().hex()] {
-            return Ok(before);
-        }
-
-        pollster::block_on(
-            self.op_heads_store
-                .update_op_heads(&old_ids, settled_op.id()),
-        )
-        .map_err(|e| anyhow!("reconcile op heads update failed: {e}"))?;
-
-        let after = self.read_jj_op_heads()?;
-        if after != before {
-            tracing::debug!(
-                before_heads = before.len(),
-                after_heads = after.len(),
-                "reconciled operation heads"
-            );
-        }
-        Ok(after)
+        let settled_op = self
+            .record_merged_parents(settled_op, candidate_hex)
+            .context("record the merged operations as parents")?;
+        Ok(vec![settled_op.id().hex()])
     }
 
     /// Name the already-merged candidates as parents of the settled head.
@@ -1276,7 +1255,7 @@ impl Repository {
     fn record_merged_parents(
         &self,
         settled: jj_lib::operation::Operation,
-        candidate_hex: &[String],
+        candidate_hex: BTreeSet<&String>,
     ) -> Result<jj_lib::operation::Operation> {
         let mut parents = vec![settled.id().clone()];
         for op_hex in candidate_hex {
@@ -1613,7 +1592,7 @@ impl Repository {
     /// becomes divergent. Several heads are a normal state. Each jj client
     /// merges them and publishes the merge.
     pub fn get_heads_sync(&self) -> Result<HeadsState> {
-        let _guard = self.acquire_lock("get_heads")?;
+        let _reads = self.lock_heads()?;
         let metadata = self.read_heads_metadata()?;
         let heads = self.read_jj_op_heads()?;
 
@@ -1628,73 +1607,85 @@ impl Repository {
         })
     }
 
+    /// Publish an uploaded operation as a head.
+    ///
+    /// `expected_version` is the version that the client saw. Any version that
+    /// this repository has had will do: the operation takes the place of its
+    /// parents only, so what came after them stays, and the server merges the
+    /// two. A client that got a refusal would send the same operation again
+    /// with the newer version, to the same effect. Only a version from the
+    /// future is refused, because it comes from another repository or from a
+    /// history that the bucket has lost.
     pub fn update_op_heads_sync(
         &self,
         new_id: Vec<u8>,
         expected_version: u64,
         workspace_id: Option<String>,
-        authority: &PublishAuthority,
+        caller: impl Into<Caller>,
     ) -> Result<UpdateResult> {
         let new_op_id = OperationId::new(new_id);
         check_operation_id(&new_op_id)?;
-        let _guard = self.begin_publish("update_heads")?;
-        let mut clock = PhaseClock::start();
-        let metadata = self.read_heads_metadata()?;
+        let Caller { authority, peer } = caller.into();
+        let published = self.publish(peer, Turn::Upload, move |repository, draft| {
+            if expected_version > draft.version {
+                return Ok(false);
+            }
+            repository.plan_upload(draft, &new_op_id, workspace_id.as_deref(), &authority)?;
+            Ok(true)
+        });
+        let (ok, state) = match published {
+            Ok(published) => published,
+            // This is what a client repeats on its own.
+            Err(error) if matches!(error.downcast_ref(), Some(HostBusy::Overtaken)) => {
+                (false, Arc::new(self.get_heads_sync()?))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(UpdateResult {
+            ok,
+            heads: head_ids_for_wire(&state.heads),
+            version: state.version,
+            workspace_heads: state.workspace_heads.clone(),
+        })
+    }
 
-        if metadata.version != expected_version {
-            // Same rule as get_heads: reporting a stale version is a read, and
-            // a read does not reconcile. The client is about to retry, and the
-            // retry's publish reconciles on the write path.
-            let current_heads = self.read_jj_op_heads()?;
-            tracing::debug!(
-                expected_version,
-                actual_version = metadata.version,
-                "update_op_heads version mismatch"
-            );
-            return Ok(UpdateResult {
-                ok: false,
-                heads: head_ids_for_wire(&current_heads),
-                version: metadata.version,
-                workspace_heads: metadata.workspace_heads,
-            });
-        }
-
+    fn plan_upload(
+        &self,
+        draft: &mut Draft,
+        new: &OperationId,
+        workspace_id: Option<&str>,
+        authority: &PublishAuthority,
+    ) -> Result<()> {
         // An operation below the present heads must not become a head again:
         // its WAL entry can be gone, and a merge would bring back an old state.
         // The client only repeats a publish whose answer it did not get.
-        let heads = self.read_jj_op_heads()?;
-        if !heads.contains(&new_op_id.hex()) && self.is_operation_published(&new_op_id)? {
-            tracing::debug!(operation = %new_op_id.hex(), "operation is already published");
-            return Ok(UpdateResult {
-                ok: true,
-                heads: head_ids_for_wire(&heads),
-                version: metadata.version,
-                workspace_heads: metadata.workspace_heads,
-            });
+        let is_head = draft.heads().contains(new);
+        if !is_head && (draft.has_arrived(new) || self.is_operation_published(new)?) {
+            tracing::debug!(operation = %new.hex(), "operation is already published");
+            return Ok(());
         }
 
         // Only its parents: a head that the client wants to drop for another
         // reason, as `jj op abandon` does, may hold what the bucket has nowhere
         // else.
-        let replaced = self.operation_parents(&new_op_id)?;
+        let parents = self.operation_parents(new)?;
 
         // ── The scope check ──
         //
-        // Before anything durable happens, and after the CAS version check, so
-        // that a client that simply lost the race still gets told it lost the
-        // race. A workspace token is checked against what its operation does to
-        // the view; the admin token is the integrator and is not.
+        // Before anything durable happens. A workspace token is checked against
+        // what its operation does to the view; the admin token is the integrator
+        // and is not.
         if let Some(scoped_workspace) = authority.workspace() {
-            self.check_publish_scope(scoped_workspace, &new_op_id)?;
+            self.check_publish_scope(scoped_workspace, new, draft.heads())?;
         }
 
-        let next_workspace_heads = updated_workspace_heads(
-            &metadata.workspace_heads,
-            workspace_id.as_deref(),
-            &new_op_id.hex(),
-        );
-        clock.finish("validation");
-        self.commit_operation(metadata, &replaced, &new_op_id, next_workspace_heads)
+        if let Some(workspace) = workspace_id.filter(|id| !id.is_empty()) {
+            draft
+                .workspace_heads
+                .insert(workspace.to_string(), new.hex());
+        }
+        draft.add(new.clone(), &parents);
+        Ok(())
     }
 
     /// The parents of an uploaded operation, as its file names them.
@@ -1749,6 +1740,10 @@ impl Repository {
         }
     }
 
+    fn lock_heads(&self) -> Result<MutexGuard<'_, ()>> {
+        self.heads_lock.lock().map_err(|_| publish::poisoned())
+    }
+
     fn read_heads_metadata(&self) -> Result<HeadsMetadata> {
         let bytes = fs::read(self.tandem_dir.join("heads.json"))?;
         let metadata = serde_json::from_slice(&bytes)?;
@@ -1791,7 +1786,7 @@ pub struct HeadsState {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Keep the operations nothing else in the set descends from, oldest first,
-/// and never let the operation that just arrived be the oldest.
+/// and never let an operation that just arrived be the oldest.
 ///
 /// Both halves of the first part come from `jj_lib::op_heads_store::
 /// resolve_op_heads`, which is the reference implementation for this:
@@ -1813,13 +1808,13 @@ pub struct HeadsState {
 /// commit. Winning that merge would replace a workspace's last published
 /// snapshot with an empty tree.
 ///
-/// `arriving` is the operation this publish is adding, and it is pinned last:
-/// what was already settled stays settled, and a head that has only just
-/// turned up merges onto it rather than under it. See
+/// `arriving` are the operations this publish is adding, and they are pinned
+/// last, in their order: what was already settled stays settled, and a head
+/// that has only just turned up merges onto it rather than under it. See
 /// `tests/integration/clone.rs::a_clone_killed_between_its_two_operations_does_not_cost_the_next_one_its_files`.
 fn order_op_heads(
     operations: Vec<jj_lib::operation::Operation>,
-    arriving: Option<&OperationId>,
+    arriving: &[OperationId],
 ) -> Result<Vec<jj_lib::operation::Operation>> {
     let heads = jj_lib::dag_walk::heads_ok(
         operations.into_iter().map(Ok),
@@ -1834,7 +1829,8 @@ fn order_op_heads(
     let mut heads: Vec<_> = heads.into_iter().collect();
     heads.sort_by_key(|op| {
         (
-            arriving.is_some_and(|id| op.id() == id),
+            // `None`, which is what all settled heads have, sorts first.
+            arriving.iter().position(|id| op.id() == id),
             op.metadata().time.end.timestamp,
             // The heads come out of a hash set. Without a last word, operations
             // of one millisecond would merge in another order at every open.
@@ -1842,20 +1838,6 @@ fn order_op_heads(
         )
     });
     Ok(heads)
-}
-
-fn updated_workspace_heads(
-    current: &BTreeMap<String, String>,
-    workspace_id: Option<&str>,
-    new_id: &str,
-) -> BTreeMap<String, String> {
-    let mut next = current.clone();
-    if let Some(ws_id) = workspace_id {
-        if !ws_id.is_empty() {
-            next.insert(ws_id.to_string(), new_id.to_string());
-        }
-    }
-    next
 }
 
 /// Write a content-addressed file, once.
