@@ -235,7 +235,7 @@ fn a_read_error_is_no_verdict_on_a_record() {
     let op = upload_operation(&repo, &initial_op(&repo), &commit);
     publish(&repo, &op);
     let id = CommitId::new(commit.clone());
-    repo.write_shard(&id).unwrap();
+    repo.store_shard(&id).unwrap();
     let key = (RecordKind::Commit, commit.clone());
     let record = repo.read_record(&key).unwrap().unwrap();
     let side = gaps::local_file(&repo, &sides[0]);
@@ -284,6 +284,35 @@ fn a_shard_is_usable_if_it_brings_its_commit_back() {
     let other = repo.bucket.get(&shard(&two)).unwrap().unwrap();
     repo.bucket.put_overwrite(&shard(&one), &other).unwrap();
     assert!(!repo.has_usable_shard(&one).unwrap());
+}
+
+/// Two hosts see the same damaged shard, and the slower one writes last.
+#[test]
+fn a_late_shard_does_not_replace_a_newer_one() {
+    let host = Host::new();
+    let repo = host.start();
+    let saved = ["one", "two"].map(|name| snapshot(&repo, name, "note", name.as_bytes()));
+    let id = CommitId::new(from_hex(&saved[0]).unwrap());
+    let [key, other] = saved.map(|id| format!("shards/{id}"));
+    let good = repo.bucket.get(&key).unwrap().unwrap();
+    let damaged = repo.bucket.put_overwrite(&key, b"damaged").unwrap();
+
+    // Not the bytes that this host writes, so that a second write is visible.
+    let mut newer = WalEntry::decode(&good).unwrap();
+    let other = WalEntry::decode(&repo.bucket.get(&other).unwrap().unwrap()).unwrap();
+    newer.records.extend(other.records);
+    let newer = newer.encode().unwrap();
+    repo.bucket.put_overwrite(&key, &newer).unwrap();
+
+    for version in [Some(damaged.as_str()), None] {
+        repo.write_shard(&id, version).unwrap();
+        assert_eq!(repo.bucket.get(&key).unwrap().unwrap(), newer);
+    }
+    // The other write is an answer only if it can be used.
+    repo.bucket.put_overwrite(&key, b"damaged again").unwrap();
+    repo.write_shard(&id, Some(&damaged)).unwrap_err();
+    repo.store_shard(&id).unwrap();
+    assert_eq!(repo.bucket.get(&key).unwrap().unwrap(), good);
 }
 
 /// The file of the commit below is lost, so the save must not be acknowledged.

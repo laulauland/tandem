@@ -355,6 +355,7 @@ mod tests {
             name("/data/repos/x/bucket/repos/app/").as_deref(),
             Some("app")
         );
+        assert_eq!(name("s3://b/repos/app@0a1b?x=y").as_deref(), Some("app"));
         assert_eq!(name("/data/bucket"), None);
         assert_eq!(name("/data/repos/"), None);
     }
@@ -463,24 +464,6 @@ mod tests {
         let failure = check_access(store.as_ref()).unwrap_err();
         assert_eq!(failure.reason, "bucket_write_failed");
         assert!(!root.exists(), "a check must not make a new bucket");
-    }
-
-    #[test]
-    fn the_startup_probe_refuses_a_bucket_without_real_conditional_writes() {
-        let probe = |compare_and_put| {
-            crate::probe_conditional_put(&Scripted {
-                put_overwrite: || Ok("etag".into()),
-                get: || Ok(None),
-                compare_and_put,
-            })
-        };
-        // It ignores the condition, or it refuses every conditional write.
-        assert!(!probe(|| Ok("etag".into())).unwrap());
-        assert!(!probe(|| Err(CasError::Conflict)).unwrap());
-        assert!(probe(|| Err(CasError::Other(anyhow::anyhow!("offline")))).is_err());
-        let dir = tempfile::tempdir().unwrap();
-        let store = open_directory(dir.path(), &Metrics::default()).unwrap();
-        assert!(crate::probe_conditional_put(store.as_ref()).unwrap());
     }
 
     #[test]

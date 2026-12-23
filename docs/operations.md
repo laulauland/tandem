@@ -267,8 +267,12 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
   `github:<owner>/<repo>` (add `--mirror` to enable one-way push mirroring).
 - `td repo export`: downloads a Git bundle (`GET /api/export/git-bundle`) and
   unpacks bookmarks (or `--rev` into `--branch`), or saves `--bundle`.
-- `td repo delete`: removes the repo from the catalog and deletes the host cache
-  (`--purge` / `?purge=true` also deletes `repos/<name>/`).
+- `td repo delete`: removes the repo from the catalog. Its data in the bucket and
+  its host cache stay, and a new repository with the same name gets the old data
+  back. `--purge` / `?purge=true` deletes both, also the damaged caches.
+  The data is under `repos/<directory>/`. The directory is `<name>@<id>`, and
+  `<name>` for a repository that a release up to v0.5.0 created;
+  `_forge/catalog.json` has it as `storage`.
 - `td repo mirror status` / `td repo mirror sync`: inspects or triggers
   one-way GitHub push mirroring (admin access required to configure, sync, or
   remove a mirror).
@@ -277,19 +281,19 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
 
 The host cache of a repository also keeps uploads whose publish never came.
 Nothing removes them automatically. To get this space back, run a compaction,
-stop the forge, move `repos/<name>` out of its cache directory, and start the
-forge: it restores the repository from the bucket. Delete the moved directory
+stop the forge, move `repos/<directory>` out of its cache directory (the name is
+the same as in the bucket), and start the forge: it restores the repository from the bucket. Delete the moved directory
 only after an exact byte check. Uploads without a publish are lost, and their
 clients must run the command again.
 
 ### Damaged host caches
 
 When the forge cannot open the host cache of a repository, it moves the cache to
-`damaged/<name>/<number>` in its cache directory and builds a new one from the
+`damaged/<directory>/<number>` in its cache directory and builds a new one from the
 bucket. Before the move, the log names the error and the directory. The old
 cache can have the only copy of an object that a release up to v0.5.0 did not store. Read some
-files of the repository, then delete the directory. The forge does not delete
-it, except together with the repository, so it uses disk space until then.
+files of the repository, then delete the directory. The forge deletes it only when
+you purge the repository, so it uses disk space until then.
 
 An error of the bucket does not move a cache. An error of the operating system,
 such as too many open files, a full disk, or a missing permission, does not

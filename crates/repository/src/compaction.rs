@@ -228,14 +228,7 @@ impl Repository {
     }
 
     pub(super) fn write_storage_manifest(&self, bytes: &[u8], etag: Option<&str>) -> Result<()> {
-        let written = if self.bucket_conditional_put {
-            let written = self.bucket.compare_and_put(MANIFEST_KEY, bytes, etag);
-            written.map(drop)
-        } else {
-            let written = self.bucket.put_overwrite(MANIFEST_KEY, bytes);
-            written.map(drop).map_err(CasError::Other)
-        };
-        let error = match written {
+        let error = match self.bucket.compare_and_put(MANIFEST_KEY, bytes, etag) {
             Ok(_) if !self.faults.take_lost_manifest_reply() => return Ok(()),
             Ok(_) => CasError::Other(anyhow!("the reply to the manifest write was lost")),
             Err(error) => error,

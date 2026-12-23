@@ -2,10 +2,13 @@
 
 use crate::common;
 
+use std::collections::HashMap;
 use std::process::Child;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::extract::Request;
 use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
@@ -97,21 +100,56 @@ fn metrics_on_the_main_listener_need_an_administrator() {
 /// bucket to use, and a signal for each probe that hangs.
 fn bucket_with_hanging_probe(runtime: &tokio::runtime::Runtime) -> (String, mpsc::Receiver<()>) {
     let (probed, probes) = mpsc::channel();
+    let objects: Arc<Mutex<HashMap<String, (String, Bytes)>>> = Arc::default();
+    let writes = Arc::new(AtomicU64::new(0));
     let answer = move |request: Request| {
-        let probed = probed.clone();
+        let (probed, objects, writes) = (probed.clone(), objects.clone(), writes.clone());
         async move {
-            if request.uri().path().ends_with("/_tandem/ready") {
+            let key = request.uri().path().to_string();
+            if key.ends_with("/_tandem/ready") {
                 probed.send(()).unwrap();
                 std::future::pending::<()>().await;
             }
-            // Nothing exists, so only an unconditional write or a create works.
-            if request.method() != Method::PUT {
-                StatusCode::NOT_FOUND.into_response()
-            } else if request.headers().contains_key(header::IF_MATCH) {
-                StatusCode::PRECONDITION_FAILED.into_response()
-            } else {
-                [(header::ETAG, "\"1\"")].into_response()
+            let (parts, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let mut objects = objects.lock().unwrap();
+            let present = objects.get(&key).cloned();
+            if parts.method == Method::GET {
+                return match present {
+                    Some((etag, bytes)) => {
+                        let time = "Wed, 21 Oct 2015 07:28:00 GMT";
+                        let headers = [(header::ETAG, &*etag), (header::LAST_MODIFIED, time)];
+                        (headers, bytes).into_response()
+                    }
+                    None if parts
+                        .uri
+                        .query()
+                        .is_some_and(|query| query.contains("prefix=")) =>
+                    {
+                        "<ListBucketResult></ListBucketResult>".into_response()
+                    }
+                    None => StatusCode::NOT_FOUND.into_response(),
+                };
             }
+            // The only POST is a delete, and these objects need no delete.
+            if parts.method == Method::POST {
+                return "<DeleteResult><Deleted><Key>probe</Key></Deleted></DeleteResult>"
+                    .into_response();
+            }
+            let expected = parts.headers.get(header::IF_MATCH);
+            let refused = match &present {
+                Some((etag, _)) => {
+                    parts.headers.contains_key(header::IF_NONE_MATCH)
+                        || expected.is_some_and(|expected| expected != etag)
+                }
+                None => expected.is_some(),
+            };
+            if refused {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            let etag = format!("\"{}\"", writes.fetch_add(1, Ordering::Relaxed));
+            objects.insert(key, (etag.clone(), body));
+            [(header::ETAG, etag)].into_response()
         }
     };
     let listener = runtime

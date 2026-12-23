@@ -741,7 +741,7 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
         nested_bytes
     );
 
-    let soft_bucket = bucket.join("repos/server-local-repo");
+    let soft_bucket = common::repository_dir(&bucket, "server-local-repo");
     assert!(soft_bucket.exists());
     common::assert_ok(
         &common::run_tandem_in(
@@ -762,7 +762,7 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
         "soft delete should leave bucket prefix intact"
     );
 
-    let purge_bucket = bucket.join("repos/bundle-repo");
+    let purge_bucket = common::repository_dir(&bucket, "bundle-repo");
     assert!(purge_bucket.exists());
     common::assert_ok(
         &common::run_tandem_in(

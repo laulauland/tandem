@@ -446,3 +446,20 @@ pub fn api_get(addr: &str, path: &str) -> reqwest::blocking::Response {
     );
     response
 }
+
+/// The directory of a repository in a filesystem bucket. Its name ends with an
+/// id that the server made up.
+#[allow(dead_code)]
+pub fn repository_dir(bucket: &Path, name: &str) -> PathBuf {
+    let prefix = format!("{name}@");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(bucket.join("repos"))
+        .expect("read the repositories of the bucket")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let file_name = path.file_name().unwrap().to_string_lossy();
+            file_name.starts_with(&prefix)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{name}: {found:?}");
+    found.remove(0)
+}

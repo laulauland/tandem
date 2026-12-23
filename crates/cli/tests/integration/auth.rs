@@ -1681,7 +1681,7 @@ fn live_tailscale_end_to_end_self_hosting_smoke() {
         }
         out
     }
-    let remaining = remaining_files(&bucket.join("repos/live-smoke"));
+    let remaining = remaining_files(&bucket.join("repos"));
     assert!(
         remaining.is_empty(),
         "live purge left files behind: {remaining:?}"

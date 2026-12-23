@@ -70,11 +70,36 @@ struct Held {
 #[derive(Default)]
 pub struct WriterRoles {
     held: Mutex<HashMap<String, Held>>,
+    /// Runs once, between the end of a sweep and what its caller does next.
+    #[cfg(test)]
+    after_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl WriterRoles {
-    pub fn new() -> Self {
-        Self::default()
+    /// Forget all holds, because their repository is gone.
+    pub fn clear(&self) {
+        *self.held.lock().expect("writer role lock") = HashMap::new();
+    }
+
+    /// Forget the holds that ran out, and the memory they had. Returns whether
+    /// a hold is left.
+    pub fn prune(&self) -> bool {
+        let now = Instant::now();
+        let mut held = self.held.lock().expect("writer role lock");
+        held.retain(|_, entry| entry.expires_at > now);
+        held.shrink_to_fit();
+        let has_claims = !held.is_empty();
+        drop(held);
+        #[cfg(test)]
+        if let Some(action) = self.after_prune.lock().unwrap().take() {
+            action();
+        }
+        has_claims
+    }
+
+    #[cfg(test)]
+    pub fn after_prune(&self, action: impl FnOnce() + Send + 'static) {
+        *self.after_prune.lock().unwrap() = Some(Box::new(action));
     }
 
     /// Take the writer role for `workspace_id`, or keep it.
@@ -139,8 +164,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_table_keeps_no_memory_for_holds_that_are_gone() {
+        let roles = WriterRoles::default();
+        let claim_many = |ttl| {
+            for n in 0..1024 {
+                roles.claim(&n.to_string(), "holder", ttl).unwrap();
+            }
+        };
+        let capacity = || roles.held.lock().unwrap().capacity();
+        claim_many(DEFAULT_WRITER_TTL);
+        assert!(roles.prune());
+        assert!(capacity() >= 1024, "these holds are in use");
+        roles.clear();
+        assert_eq!(capacity(), 0);
+
+        claim_many(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(!roles.prune());
+        assert_eq!(capacity(), 0);
+    }
+
+    #[test]
     fn an_unheld_workspace_goes_to_whoever_asks() {
-        let roles = WriterRoles::new();
+        let roles = WriterRoles::default();
         let role = roles
             .claim("agent-a", "daemon-1", DEFAULT_WRITER_TTL)
             .expect("nobody held it");
@@ -153,7 +199,7 @@ mod tests {
 
     #[test]
     fn the_holder_renews_and_a_second_client_is_refused() {
-        let roles = WriterRoles::new();
+        let roles = WriterRoles::default();
         roles
             .claim("agent-a", "daemon-1", DEFAULT_WRITER_TTL)
             .expect("first claim");
@@ -171,7 +217,7 @@ mod tests {
 
     #[test]
     fn an_unrenewed_claim_expires_and_the_next_client_takes_it() {
-        let roles = WriterRoles::new();
+        let roles = WriterRoles::default();
         roles
             .claim("agent-a", "daemon-1", Duration::from_millis(0))
             .expect("first claim");
@@ -185,7 +231,7 @@ mod tests {
 
     #[test]
     fn one_workspace_being_held_says_nothing_about_another() {
-        let roles = WriterRoles::new();
+        let roles = WriterRoles::default();
         roles
             .claim("agent-a", "daemon-1", DEFAULT_WRITER_TTL)
             .expect("agent-a");
@@ -200,7 +246,7 @@ mod tests {
 
     #[test]
     fn a_ttl_past_the_ceiling_is_clamped() {
-        let roles = WriterRoles::new();
+        let roles = WriterRoles::default();
         let role = roles
             .claim("agent-a", "daemon-1", MAX_WRITER_TTL * 3)
             .expect("claim");

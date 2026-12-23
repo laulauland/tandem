@@ -291,15 +291,9 @@ impl Repository {
         if self.faults.take_index_write_failure() {
             bail!("injected bucket failure while writing the index object");
         }
-        let written = if self.bucket_conditional_put {
-            self.bucket
-                .compare_and_put(wal::INDEX_KEY, &encoded, expected.as_deref())
-        } else {
-            // No conditional put: this server's mutex is the only arbiter.
-            self.bucket
-                .put_overwrite(wal::INDEX_KEY, &encoded)
-                .map_err(CasError::Other)
-        };
+        let written = self
+            .bucket
+            .compare_and_put(wal::INDEX_KEY, &encoded, expected.as_deref());
         if self.faults.take_lost_index_reply() {
             bail!("injected loss of the reply to an index write");
         }

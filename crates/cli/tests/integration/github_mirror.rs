@@ -1114,18 +1114,8 @@ fn github_mirror_cli_cold_recovery_background_sync_auth_and_redaction() {
     assert_no_secrets("server-1 logs", &server1_logs, &secrets);
     assert_no_secrets("server-2 logs", &forge.logs(), &secrets);
 
-    let github_json = bucket
-        .join("repos")
-        .join(TANDEM_REPO)
-        .join("mirror")
-        .join("github.json");
-    let status_json = bucket
-        .join("repos")
-        .join(TANDEM_REPO)
-        .join("mirror")
-        .join("status.json");
-    assert!(github_json.is_file(), "missing {}", github_json.display());
-    assert!(status_json.is_file(), "missing {}", status_json.display());
+    let mirror = common::repository_dir(&bucket, TANDEM_REPO).join("mirror/github.json");
+    assert!(mirror.is_file(), "missing {}", mirror.display());
     for file in files_under(&bucket) {
         let bytes = std::fs::read(&file)
             .unwrap_or_else(|error| panic!("read bucket file {}: {error}", file.display()));

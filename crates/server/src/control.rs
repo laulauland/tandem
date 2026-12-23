@@ -24,7 +24,6 @@ use tokio::sync::broadcast;
 pub struct BucketStatus {
     pub backend: String,
     pub location: String,
-    pub conditional_put: bool,
     /// Whether this process started on an empty directory and materialized the
     /// repo from the bucket.
     pub materialized: bool,

@@ -1,6 +1,7 @@
 //! Network host around the headless Tandem repository authority.
 
 pub mod auth;
+mod catalog;
 mod compat_v0_5;
 pub mod control;
 pub mod forge;
@@ -38,8 +39,8 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
-    Caller, Directory, HostResources, Lag, MalformedId, NotFound, PublishAuthority, Repository,
-    ScopeDenied, UpdateResult,
+    Caller, Directory, HostResources, Lag, MalformedId, Mirror, NotFound, PublishAuthority,
+    Repository, ScopeDenied, UpdateResult,
 };
 use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
 use tokio::sync::broadcast;
@@ -47,7 +48,7 @@ use tokio::sync::broadcast;
 pub struct Server {
     repository: Arc<Repository>,
     auth_mode: AuthMode,
-    writer_roles: writer::WriterRoles,
+    writer_roles: Arc<writer::WriterRoles>,
     body_admission: BodyAdmission,
     /// All publishes of this repository together read one of the largest bodies
     /// at a time, so that its saves cannot take all of `repository_bodies`.
@@ -189,7 +190,7 @@ impl Server {
         Self {
             repository: Arc::new(repository.with_name(name)),
             auth_mode,
-            writer_roles: writer::WriterRoles::new(),
+            writer_roles: Arc::default(),
             body_admission,
             publish_bodies: Arc::new(tokio::sync::Semaphore::new(LARGEST_BODY as usize)),
             repository_bodies: Arc::new(tokio::sync::Semaphore::new(REPOSITORY_BODY_UNITS)),
@@ -246,6 +247,11 @@ impl Server {
             uncompacted_entries: uncompacted.entries,
             uncompacted_bytes: uncompacted.bytes,
         }
+    }
+
+    pub(crate) fn with_writer_roles(mut self, writer_roles: Arc<writer::WriterRoles>) -> Self {
+        self.writer_roles = writer_roles;
+        self
     }
 
     /// Share one limit between all repositories of a host.
@@ -475,24 +481,22 @@ impl Server {
     }
 
     pub fn get_github_mirror_sync(&self) -> Result<GitHubMirrorResponse> {
-        Ok(GitHubMirrorResponse {
-            app_configured: self.github_app.current().is_some(),
-            config: self.repository.get_github_mirror_config_sync()?,
-            status: self.repository.get_github_mirror_status_sync()?,
-        })
+        Ok(self.mirror_response(self.repository.get_github_mirror_sync()?))
     }
 
     pub fn set_github_mirror_sync(
         &self,
         req: SetGitHubMirrorRequest,
     ) -> Result<GitHubMirrorResponse> {
-        let config = self.repository.set_github_mirror_config_sync(req)?;
-        let status = self.repository.get_github_mirror_status_sync()?;
-        Ok(GitHubMirrorResponse {
+        Ok(self.mirror_response(self.repository.set_github_mirror_config_sync(req)?))
+    }
+
+    fn mirror_response(&self, mirror: Mirror) -> GitHubMirrorResponse {
+        GitHubMirrorResponse {
             app_configured: self.github_app.current().is_some(),
-            config: Some(config),
-            status,
-        })
+            config: mirror.config,
+            status: mirror.status,
+        }
     }
 
     pub fn delete_github_mirror_sync(&self) -> Result<bool> {
@@ -510,16 +514,12 @@ impl Server {
     ) -> Result<MirrorSyncResponse> {
         let _guard = self.mirror_sync_lock.lock().await;
         let server = Arc::clone(self);
-        let (config, previous_status) = tokio::task::spawn_blocking(move || {
-            Ok::<_, anyhow::Error>((
-                server.repository.get_github_mirror_config_sync()?,
-                server.repository.get_github_mirror_status_sync()?,
-            ))
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("mirror state task failed: {error}"))??;
-
-        let Some(config) = config else {
+        let mirror =
+            tokio::task::spawn_blocking(move || server.repository.get_github_mirror_sync())
+                .await
+                .map_err(|error| anyhow::anyhow!("mirror state task failed: {error}"))??;
+        let previous_status = mirror.status;
+        let Some(config) = mirror.config else {
             return Err(anyhow::Error::new(jj_tandem_repository::InvalidRequest(
                 "GitHub mirror is not configured".to_string(),
             )));
@@ -631,7 +631,7 @@ impl Server {
                 tokio::task::spawn_blocking(move || {
                     server
                         .repository
-                        .record_github_mirror_status_sync(&status_to_store)
+                        .record_github_mirror_status_sync(&config, &status_to_store)
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("mirror status write task failed: {error}"))??;
@@ -651,7 +651,9 @@ impl Server {
                 };
                 let server = Arc::clone(self);
                 if let Err(record_err) = tokio::task::spawn_blocking(move || {
-                    server.repository.record_github_mirror_status_sync(&status)
+                    server
+                        .repository
+                        .record_github_mirror_status_sync(&config, &status)
                 })
                 .await
                 .map_err(|join_err| anyhow::anyhow!("mirror status write task failed: {join_err}"))
@@ -810,6 +812,29 @@ pub struct ServeOptions {
     pub state_dir: Option<PathBuf>,
 }
 
+/// 16 random bytes, for a name that nobody else has.
+pub(crate) fn random_id() -> Result<String> {
+    use ring::rand::{SecureRandom as _, SystemRandom};
+    let mut bytes = [0; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("generate a random id failed"))?;
+    Ok(jj_tandem_protocol::hex::to_hex(&bytes))
+}
+
+/// Tandem does not start on a bucket without conditional writes, because it can
+/// lose acknowledged data there.
+async fn check_bucket(spec: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let bucket = jj_tandem_storage::open(&spec, &Metrics::default())
+            .with_context(|| format!("open bucket {spec}"))?;
+        jj_tandem_storage::check_conditional_writes(bucket.as_ref(), &random_id()?)
+            .with_context(|| format!("check bucket {}", bucket.describe()))
+    })
+    .await
+    .context("bucket check task failed")?
+}
+
 /// Give the server a chance to note a clean stop, with [`StoppedServer`].
 pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
     let (log_tx, _) = broadcast::channel::<control::LogEvent>(1024);
@@ -853,6 +878,10 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
 
     let auth_mode = opts.auth.into_mode();
     let (host, api, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
+        // Without this option, the bucket is a directory that only we use.
+        if let Some(bucket) = opts.bucket.clone() {
+            check_bucket(bucket).await?;
+        }
         let server = Arc::new(
             Server::new(cache_root.clone(), opts.bucket.as_deref(), auth_mode)?
                 .with_github_app_slot(Arc::clone(&github_slot))
@@ -871,6 +900,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
             .bucket
             .clone()
             .unwrap_or_else(|| cache_root.join("bucket").to_string_lossy().into_owned());
+        check_bucket(bucket_spec.clone()).await?;
         let forge = Arc::new(
             forge::ForgeServer::new(cache_root.clone(), bucket_spec.clone(), auth_mode)?
                 .with_github_app_slot(Arc::clone(&github_slot))
@@ -885,7 +915,6 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
         let bucket_status = control::BucketStatus {
             backend: "forge".to_string(),
             location: bucket_spec,
-            conditional_put: true,
             materialized: false,
             replayed_heads: 0,
             replayed_entries: 0,
@@ -1147,7 +1176,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
 pub struct StoppedServer {
     cache_root: PathBuf,
     /// Held by a repair, which has a thread of its own.
-    repair: Arc<tokio::sync::Mutex<PathBuf>>,
+    repair: Arc<tokio::sync::Mutex<String>>,
 }
 
 impl StoppedServer {
@@ -1181,7 +1210,6 @@ impl From<jj_tandem_repository::BucketStatus> for control::BucketStatus {
         Self {
             backend: value.backend,
             location: value.location,
-            conditional_put: value.conditional_put,
             materialized: value.materialized,
             replayed_heads: value.replayed_heads,
             replayed_entries: value.replayed_entries,

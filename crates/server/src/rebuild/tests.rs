@@ -20,8 +20,16 @@ struct Running {
     router: Router,
 }
 
+/// The storage name of the one repository, see `CatalogRepo::storage`.
+fn storage_of(root: &Path) -> String {
+    let mut names = entries(&root.join("bucket/repos")).map(|entry| entry.file_name());
+    let name = names.next().unwrap().into_string().unwrap();
+    assert!(names.next().is_none());
+    name
+}
+
 fn cache_of(root: &Path) -> PathBuf {
-    root.join("host/repos/app")
+    root.join("host/repos").join(storage_of(root))
 }
 
 fn start(root: &Path) -> Running {
@@ -232,7 +240,6 @@ proptest! {
         rounds in prop::collection::vec((1_usize..4, 0_usize..4, any::<u64>()), 1..3),
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let cache = cache_of(dir.path());
         let mut told = Told::default();
         let mut serial = 0;
         for (crashes, (before, after, seed)) in rounds.into_iter().enumerate() {
@@ -249,7 +256,7 @@ proptest! {
                     server.work(serial, &mut told).await;
                     serial += 1;
                 }
-                let earlier = files(&cache);
+                let earlier = files(&cache_of(dir.path()));
                 for _ in 0..after {
                     server.work(serial, &mut told).await;
                     serial += 1;
@@ -257,6 +264,7 @@ proptest! {
                 earlier
             });
             drop(runtime);
+            let cache = cache_of(dir.path());
             lose_power(&cache, &earlier, &mut chance(seed));
             restart_system(&cache);
         }
@@ -278,11 +286,11 @@ proptest! {
 fn the_simulated_damage_is_real() {
     let hurts = |seed| {
         let dir = tempfile::tempdir().unwrap();
-        let cache = cache_of(dir.path());
         let mut told = Told::default();
         runtime().block_on(async {
             let server = start(dir.path());
             server.create().await;
+            let cache = cache_of(dir.path());
             server.work(0, &mut told).await;
             let earlier = files(&cache);
             server.work(1, &mut told).await;
@@ -301,8 +309,6 @@ fn the_simulated_damage_is_real() {
 #[test]
 fn a_restart_without_a_power_loss_keeps_the_cache() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = cache_of(dir.path());
-    let witness = cache.join(".jj/witness");
     let mut told = Told::default();
     let mut run = |serial| {
         runtime().block_on(async {
@@ -315,7 +321,10 @@ fn a_restart_without_a_power_loss_keeps_the_cache() {
             assert!(server.untrusted().ends_with(" 0"));
         });
     };
-    let repair = Arc::<tokio::sync::Mutex<PathBuf>>::default();
+    run(0);
+    let cache = cache_of(dir.path());
+    let witness = cache.join(".jj/witness");
+    let repair = Arc::<tokio::sync::Mutex<String>>::default();
     let stop = || {
         let stopped = crate::StoppedServer {
             cache_root: dir.path().join("host"),
@@ -326,7 +335,6 @@ fn a_restart_without_a_power_loss_keeps_the_cache() {
             .unwrap()
             .contains("session")
     };
-    run(0);
     fs::write(&witness, b"").unwrap();
     // A repair can still write.
     let running = repair.try_lock().unwrap();
@@ -354,12 +362,15 @@ fn a_restart_without_a_power_loss_keeps_the_cache() {
 #[tokio::test]
 async fn an_untrusted_cache_waits_for_the_bucket() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = cache_of(dir.path());
-    let replaced = dir.path().join("host/replaced/app");
     let mut told = Told::default();
     let server = start(dir.path());
     server.create().await;
     server.work(0, &mut told).await;
+    let cache = cache_of(dir.path());
+    let replaced = dir
+        .path()
+        .join("host/replaced")
+        .join(storage_of(dir.path()));
     assert_eq!(server.forge.evict_idle(), 1);
     fs::write(cache.join(".jj/witness"), b"").unwrap();
     restart_system(&cache);
@@ -367,7 +378,7 @@ async fn an_untrusted_cache_waits_for_the_bucket() {
     break_bucket(dir.path());
     for _ in 0..3 {
         let (status, _) = server.send(Method::GET, &format!("{API}/heads"), "").await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(replaced.join(".jj/witness").exists());
         assert_eq!(server.old_caches(), 0);
         assert!(server.untrusted().ends_with(" 1"), "{}", server.untrusted());
@@ -380,7 +391,10 @@ async fn an_untrusted_cache_waits_for_the_bucket() {
 }
 
 fn index_of(root: &Path) -> PathBuf {
-    root.join("bucket/repos/app/index/heads.json")
+    let storage = storage_of(root);
+    root.join("bucket/repos")
+        .join(storage)
+        .join("index/heads.json")
 }
 
 /// The bucket gives an error for the index until [`mend_bucket`].
@@ -474,7 +488,8 @@ fn a_kill_at_any_step_of_a_rebuild_loses_nothing() {
                     break_bucket(dir.path());
                 }
                 let forge = start(dir.path()).forge;
-                let ended = killed_after(steps, || forge.open_engine("app", false).is_ok());
+                let record = forge.catalog.read().unwrap().repos["app"].clone();
+                let ended = killed_after(steps, || forge.open_engine(&record, false).is_ok());
                 drop(forge);
                 if !bucket_works {
                     mend_bucket(dir.path());
@@ -486,10 +501,14 @@ fn a_kill_at_any_step_of_a_rebuild_loses_nothing() {
                     assert_eq!(server.wrong(&told).await, None, "{place}");
                 });
                 let host = dir.path().join("host");
-                assert!(!host.join("replaced/app").exists(), "{place}");
-                let mut places: Vec<_> = entries(&host.join("damaged/app"))
-                    .map(|entry| entry.path())
-                    .collect();
+                assert!(
+                    !host.join("replaced").join(storage_of(dir.path())).exists(),
+                    "{place}"
+                );
+                let mut places: Vec<_> =
+                    entries(&host.join("damaged").join(storage_of(dir.path())))
+                        .map(|entry| entry.path())
+                        .collect();
                 places.push(cache.clone());
                 let kept = places
                     .iter()
@@ -596,17 +615,65 @@ fn a_restart_loop_does_not_fill_the_disk() {
 #[tokio::test]
 async fn a_git_directory_alone_does_not_stop_a_cold_open() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = cache_of(dir.path());
     let mut told = Told::default();
     let server = start(dir.path());
     server.create().await;
     server.work(0, &mut told).await;
     drop(server);
+    let cache = cache_of(dir.path());
     restart_system(&cache);
     fs::remove_dir_all(cache.join(".jj")).unwrap();
     fs::write(cache.join(".git/HEAD"), b"").unwrap();
     fs::write(cache.join(".git/config"), b"").unwrap();
     assert_eq!(start(dir.path()).wrong(&told).await, None);
+}
+
+/// A host that did not see the deletion still has the caches of the old
+/// repository. A new one with the same name uses none of them.
+#[tokio::test]
+async fn a_new_repository_never_meets_the_caches_of_an_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut told = Told::default();
+    let server = start(dir.path());
+    server.create().await;
+    server.work(0, &mut told).await;
+    let (storage, cache) = (storage_of(dir.path()), cache_of(dir.path()));
+    let saved = dir.path().join("saved");
+    copy_dir(&cache, &saved);
+    let (status, _) = server
+        .send(Method::DELETE, "/api/repos/app?purge=true", "")
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    drop(server);
+    let host = dir.path().join("host");
+    let old = [
+        cache,
+        host.join("replaced").join(&storage),
+        host.join("damaged").join(&storage).join("1"),
+    ];
+    for old in &old {
+        copy_dir(&saved, old);
+    }
+
+    let server = start(dir.path());
+    server.create().await;
+    let (commit, path) = told.files.keys().next().unwrap();
+    assert_ne!(server.read(commit, path).await.0, StatusCode::OK);
+    let mut new = Told::default();
+    server.work(1, &mut new).await;
+    assert_eq!(server.wrong(&new).await, None);
+    // The same after a restart on an untrusted cache.
+    let storage = server.forge.catalog.read().unwrap().repos["app"]
+        .storage()
+        .to_string();
+    drop(server);
+    restart_system(&host.join("repos").join(storage));
+    let server = start(dir.path());
+    assert_eq!(server.wrong(&new).await, None);
+    assert_ne!(server.read(commit, path).await.0, StatusCode::OK);
+    for old in &old {
+        assert_eq!(files(old), files(&saved), "{old:?}");
+    }
 }
 
 /// The directory of a server without a forge is also a workspace of its user.

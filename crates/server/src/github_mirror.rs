@@ -470,7 +470,10 @@ impl GitHubAppAuth {
         Ok(parsed.token)
     }
 
-    /// Push materialized refs to the target GitHub repository using env-only auth.
+    /// Push materialized refs to the target GitHub repository.
+    ///
+    /// A forced push replaces only what GitHub had just before it. So a push
+    /// that a server started long ago cannot put back an old state.
     pub fn push_refs_sync(
         &self,
         git_dir: &Path,
@@ -483,47 +486,60 @@ impl GitHubAppAuth {
         if refs.is_empty() {
             return Ok(());
         }
+        let branches: Vec<_> = refs
+            .keys()
+            .map(|branch| format!("refs/heads/{branch}"))
+            .collect();
+        let seen = match force {
+            true => Some(self.remote_refs(owner, repo, token, &branches)?),
+            false => None,
+        };
+        self.push_branches(git_dir, owner, repo, &branches, token, seen.as_ref())
+    }
 
-        let remote_url = format!("{}/{owner}/{repo}.git", self.web_base.trim_end_matches('/'));
-        let basic_b64 = BASE64_STANDARD.encode(format!("x-access-token:{token}"));
-        let auth_header = format!("AUTHORIZATION: basic {basic_b64}");
-
-        let mut command = Command::new("git");
-        command.arg("--git-dir").arg(git_dir).arg("push");
-        if force {
-            command.arg("--force");
-        }
-        command.arg(&remote_url);
-        for branch in refs.keys() {
-            command.arg(format!("refs/heads/{branch}:refs/heads/{branch}"));
-        }
-        command
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "/bin/true")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", format!("http.{remote_url}.extraHeader"))
-            .env("GIT_CONFIG_VALUE_0", &auth_header)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let output = command.output().map_err(|error| {
-            mirror_error(format!(
-                "spawn git push to {owner}/{repo} failed: {}",
-                redact_secrets(&error.to_string(), &[token, basic_b64.as_str()])
-            ))
+    /// With `seen`, a branch can also go back or aside, but only from the value
+    /// in there.
+    fn push_branches(
+        &self,
+        git_dir: &Path,
+        owner: &str,
+        repo: &str,
+        branches: &[String],
+        token: &str,
+        seen: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        self.run_git("push to", owner, repo, token, |command, url| {
+            command.arg("--git-dir").arg(git_dir).arg("push");
+            for branch in branches.iter().filter(|_| seen.is_some()) {
+                // Empty: the branch must not exist.
+                let id = seen.and_then(|seen| seen.get(branch));
+                let id = id.map_or("", String::as_str);
+                command.arg(format!("--force-with-lease={branch}:{id}"));
+            }
+            command.arg(url);
+            command.args(branches.iter().map(|branch| format!("{branch}:{branch}")));
         })?;
-        if !output.status.success() {
-            let detail = format_git_failure(&output);
-            let redacted = redact_secrets(&detail, &[token, basic_b64.as_str()]);
-            return Err(mirror_error(format!(
-                "git push to {owner}/{repo} failed: {redacted}"
-            )));
-        }
         Ok(())
     }
 
-    /// Clone a GitHub repository into a bare directory using env-only auth.
+    fn remote_refs(
+        &self,
+        owner: &str,
+        repo: &str,
+        token: &str,
+        branches: &[String],
+    ) -> Result<BTreeMap<String, String>> {
+        let listing = self.run_git("ls-remote of", owner, repo, token, |command, url| {
+            command.arg("ls-remote").arg(url).args(branches);
+        })?;
+        Ok(String::from_utf8_lossy(&listing)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(id, name)| (name.to_string(), id.to_string()))
+            .collect())
+    }
+
+    /// Clone a GitHub repository into a bare directory.
     pub fn clone_bare_sync(
         &self,
         owner: &str,
@@ -531,40 +547,54 @@ impl GitHubAppAuth {
         token: &str,
         dest_bare_dir: &Path,
     ) -> Result<()> {
+        self.run_git("clone of", owner, repo, token, |command, url| {
+            command.args(["clone", "--bare", "--quiet"]);
+            command.arg(url).arg(dest_bare_dir);
+        })?;
+        Ok(())
+    }
+
+    /// Run one git command against GitHub and give its output. The token is
+    /// only in the environment, where other users of the host cannot see it.
+    fn run_git(
+        &self,
+        action: &str,
+        owner: &str,
+        repo: &str,
+        token: &str,
+        arguments: impl FnOnce(&mut Command, &str),
+    ) -> Result<Vec<u8>> {
         let remote_url = format!("{}/{owner}/{repo}.git", self.web_base.trim_end_matches('/'));
         let basic_b64 = BASE64_STANDARD.encode(format!("x-access-token:{token}"));
-        let auth_header = format!("AUTHORIZATION: basic {basic_b64}");
-
+        let secrets = [token, basic_b64.as_str()];
         let mut command = Command::new("git");
-        command
-            .arg("clone")
-            .arg("--bare")
-            .arg("--quiet")
-            .arg(&remote_url)
-            .arg(dest_bare_dir)
+        arguments(&mut command, &remote_url);
+        let output = command
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "/bin/true")
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", format!("http.{remote_url}.extraHeader"))
-            .env("GIT_CONFIG_VALUE_0", &auth_header)
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("AUTHORIZATION: basic {basic_b64}"),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let output = command.output().map_err(|error| {
-            mirror_error(format!(
-                "spawn git clone of {owner}/{repo} failed: {}",
-                redact_secrets(&error.to_string(), &[token, basic_b64.as_str()])
-            ))
-        })?;
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                mirror_error(format!(
+                    "spawn git {action} {owner}/{repo} failed: {}",
+                    redact_secrets(&error.to_string(), &secrets)
+                ))
+            })?;
         if !output.status.success() {
-            let detail = format_git_failure(&output);
-            let redacted = redact_secrets(&detail, &[token, basic_b64.as_str()]);
+            let detail = redact_secrets(&format_git_failure(&output), &secrets);
             return Err(mirror_error(format!(
-                "git clone of {owner}/{repo} failed: {redacted}"
+                "git {action} {owner}/{repo} failed: {detail}"
             )));
         }
-        Ok(())
+        Ok(output.stdout)
     }
 }
 
@@ -2013,7 +2043,8 @@ mod tests {
         assert!(!last_error.contains(&b64));
 
         // Verify raw bucket mirror JSON files contain zero secrets.
-        for key in ["mirror/github.json", "mirror/status.json"] {
+        {
+            let key = "mirror/github.json";
             let content = std::fs::read_to_string(bucket.join(key)).unwrap();
             assert!(!content.contains(&token), "{key} leaked raw token");
             assert!(!content.contains(&b64), "{key} leaked base64 header");
@@ -2478,5 +2509,59 @@ mod tests {
         assert!(!message.contains(token));
         assert!(!message.contains(&b64));
         server.abort();
+    }
+
+    /// The server can stop for any time between the look at GitHub and the push.
+    #[test]
+    fn a_late_forced_push_does_not_put_back_an_old_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "--bare", "--quiet", "acme/app.git"]);
+        git(&["init", "--bare", "--quiet", "mine.git"]);
+        let tree = git(&["-C", "mine.git", "hash-object", "-wt", "tree", "/dev/null"]);
+        let mut commits = ["old", "foreign", "new"]
+            .map(|message| git(&["-C", "mine.git", "commit-tree", &tree, "-m", message]));
+        let set = |commit: &str| {
+            git(&["-C", "mine.git", "update-ref", "refs/heads/main", commit]);
+        };
+        let remote = || git(&["-C", "acme/app.git", "rev-parse", "refs/heads/main"]);
+        let app = GitHubAppAuth::from_config(GitHubAppConfig {
+            app_id: 1,
+            private_key_pem: generate_rsa_pems().0,
+            default_installation_id: None,
+            api_base: String::new(),
+            web_base: format!("file://{}", dir.path().display()),
+        })
+        .unwrap();
+        let mine = dir.path().join("mine.git");
+        let [old, foreign, new] = &mut commits;
+        let refs = BTreeMap::from([("main".to_string(), old.clone())]);
+        let push = |force| app.push_refs_sync(&mine, "acme", "app", &refs, "token", force);
+
+        // A forced push creates a branch, and replaces what somebody else did.
+        for commit in [&*foreign, &*old] {
+            set(commit);
+            push(true).unwrap();
+            assert_eq!(remote(), *commit);
+        }
+        let branches = ["refs/heads/main".to_string()];
+        let seen = app.remote_refs("acme", "app", "token", &branches).unwrap();
+        set(new);
+        assert!(push(false).is_err(), "it is not a child of the old one");
+        push(true).unwrap();
+
+        set(old);
+        let late = app.push_branches(&mine, "acme", "app", &branches, "token", Some(&seen));
+        assert!(late.is_err());
+        assert_eq!(remote(), *new);
     }
 }

@@ -58,6 +58,7 @@ mod trees;
 
 pub use faults::{CrashWindow, FaultPoints};
 pub use forge_api::WorkspaceShard;
+pub use mirror::{is_mirror_enabled, Mirror, MIRROR_KEY};
 pub use publish::Lag;
 pub use scope::ScopeDenied;
 
@@ -164,8 +165,6 @@ pub struct Repository {
     nvme_cache_max_bytes: u64,
     /// The durable source of truth: WAL entries plus the CAS'd index object.
     bucket: Arc<dyn ObjectStore>,
-    /// Whether the bucket was proven to enforce conditional puts at startup.
-    bucket_conditional_put: bool,
     /// The index object as this server last saw it.
     index_seen: Mutex<publish::IndexSeen>,
     /// What the bucket is known to hold. Built by the first publish.
@@ -200,10 +199,6 @@ pub struct Repository {
     workspace_shards: Mutex<BTreeMap<String, WorkspaceShard>>,
     /// Commits that have a shard, as have all unpublished commits below them.
     stored_shards: Mutex<HashSet<CommitId>>,
-    /// Serializes check metadata read-modify-write when the bucket has no CAS.
-    checks_lock: Mutex<()>,
-    /// Serializes GitHub mirror metadata read-modify-write when the bucket has no CAS.
-    mirror_lock: Mutex<()>,
     /// Wake-ups for every `/api/events` subscriber.
     heads_events: broadcast::Sender<u64>,
     /// Forge events for HTTP/SSE subscribers (heads, workspaces, landings).
@@ -251,7 +246,6 @@ pub enum PrefixResolution {
 pub struct BucketStatus {
     pub backend: String,
     pub location: String,
-    pub conditional_put: bool,
     pub materialized: bool,
     pub replayed_heads: u64,
     pub replayed_entries: u64,
@@ -837,21 +831,11 @@ impl Repository {
                 .context("open repo-local bucket")?,
         };
 
-        let bucket_conditional_put = object_store::probe_conditional_put(bucket.as_ref())
-            .with_context(|| format!("probe bucket {}", bucket.describe()))?;
         tracing::info!(
             bucket = %bucket.describe(),
             backend = bucket.backend_name(),
-            conditional_put = bucket_conditional_put,
             "bucket ready"
         );
-        if !bucket_conditional_put {
-            tracing::warn!(
-                bucket = %bucket.describe(),
-                "bucket does not enforce conditional puts; index writes rely on \
-                 this server being the only writer"
-            );
-        }
 
         // The caches live inside the disposable repo cache directory so
         // wiping the local repo wipes them cleanly too. Each has a half of the
@@ -892,7 +876,6 @@ impl Repository {
             nvme,
             nvme_cache_max_bytes,
             bucket,
-            bucket_conditional_put,
             index_seen: Mutex::default(),
             evidence: RwLock::new(None),
             merged_heads: Mutex::new(None),
@@ -909,8 +892,6 @@ impl Repository {
             workspace_locks: Mutex::new(HashMap::new()),
             workspace_shards: Mutex::new(BTreeMap::new()),
             stored_shards: Mutex::new(HashSet::new()),
-            checks_lock: Mutex::new(()),
-            mirror_lock: Mutex::new(()),
             heads_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
             forge_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
         };
@@ -1146,7 +1127,6 @@ impl Repository {
         BucketStatus {
             backend: self.bucket.backend_name().to_string(),
             location: self.bucket.describe(),
-            conditional_put: self.bucket_conditional_put,
             materialized: self.bootstrapped,
             replayed_heads: replay.heads,
             replayed_entries: replay.entries,
@@ -1968,26 +1948,6 @@ mod tests {
         assert!(
             validate_operation_publish_size(&vec![0; MAX_OPERATION_BYTES + 1], &operation).is_err()
         );
-    }
-
-    #[test]
-    fn a_repository_does_not_open_when_the_conditional_write_probe_fails() {
-        let dir = TestTempDir::new("probe-failure");
-        let bucket = dir.path().join("bucket");
-        // A directory in the place of the probe object makes the write fail.
-        let object = bucket.join("_tandem/conditional-put-probe");
-        fs::create_dir_all(&object).unwrap();
-        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
-            jj_lib::config::StackedConfig::with_defaults(),
-            None,
-        )
-        .unwrap();
-        let open = || Repository::new(&settings, dir.path().join("repo"), bucket.to_str());
-        let error = open().err().expect("the probe cannot succeed");
-        assert!(error.to_string().contains("probe bucket"), "{error}");
-
-        fs::remove_dir(&object).unwrap();
-        assert!(open().unwrap().bucket_conditional_put);
     }
 
     /// A head id that will not parse is dropped, not sent as an empty id.

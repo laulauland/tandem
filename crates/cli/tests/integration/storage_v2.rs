@@ -471,7 +471,8 @@ fn a_new_client_does_not_need_the_source_of_a_landed_commit() {
     });
     drop(client);
     drop(forge);
-    std::fs::remove_dir_all(bucket.join("repos/project/workspaces")).expect("lose the workspaces");
+    std::fs::remove_dir_all(common::repository_dir(&bucket, "project").join("workspaces"))
+        .expect("lose the workspaces");
 
     let addr = common::free_addr();
     let _forge = ForgeProcess::start(&tmp.path().join("second"), &addr, &bucket, &home, &[]);
@@ -531,8 +532,11 @@ fn a_running_server_compacts_a_long_tail_by_itself() {
             common::wait_for_forge_server(&addr, &mut server.child);
             let create = ["repo", "create", "--server", &addr, "project"];
             common::assert_ok(&common::run_tandem_in(tmp.path(), &create, &home), "create");
-            let runs = bucket.join("repos/project/runs");
-            (format!("http://{addr}/repos/project"), runs)
+            // The name of the directory has the id of the repository.
+            let mut repos = std::fs::read_dir(bucket.join("repos")).unwrap();
+            let project = repos.next().unwrap().unwrap().path();
+            assert!(repos.next().is_none());
+            (format!("http://{addr}/repos/project"), project.join("runs"))
         } else {
             common::wait_for_server(&addr, &mut server.child);
             (format!("http://{addr}"), bucket.join("runs"))

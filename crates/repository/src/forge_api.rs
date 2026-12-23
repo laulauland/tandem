@@ -397,40 +397,34 @@ impl Repository {
         let key = Self::workspace_key(workspace);
         let data = serde_json::to_vec_pretty(&shard).context("encode workspace shard metadata")?;
 
-        if self.bucket_conditional_put {
-            // The etag must describe the shard used to build this commit. A
-            // different server may have advanced the pointer since startup.
-            let (stored, expected_etag) = self
-                .bucket
-                .get_with_etag(&key)
-                .with_context(|| format!("read current workspace metadata {key}"))?
-                .unzip();
-            let stored = stored.as_deref().map(serde_json::from_slice).transpose()?;
-            if stored != current {
+        // The etag must describe the shard used to build this commit. A
+        // different server may have advanced the pointer since startup.
+        let (stored, expected_etag) = self
+            .bucket
+            .get_with_etag(&key)
+            .with_context(|| format!("read current workspace metadata {key}"))?
+            .unzip();
+        let stored = stored.as_deref().map(serde_json::from_slice).transpose()?;
+        if stored != current {
+            return self.shard_conflict(workspace, actual, stored);
+        }
+        match self
+            .bucket
+            .compare_and_put(&key, &data, expected_etag.as_deref())
+        {
+            Ok(_) => {}
+            Err(jj_tandem_storage::CasError::Conflict) => {
+                let stored = self
+                    .bucket
+                    .get(&key)?
+                    .as_deref()
+                    .map(serde_json::from_slice)
+                    .transpose()?;
                 return self.shard_conflict(workspace, actual, stored);
             }
-            match self
-                .bucket
-                .compare_and_put(&key, &data, expected_etag.as_deref())
-            {
-                Ok(_) => {}
-                Err(jj_tandem_storage::CasError::Conflict) => {
-                    let stored = self
-                        .bucket
-                        .get(&key)?
-                        .as_deref()
-                        .map(serde_json::from_slice)
-                        .transpose()?;
-                    return self.shard_conflict(workspace, actual, stored);
-                }
-                Err(jj_tandem_storage::CasError::Other(err)) => {
-                    return Err(err.context(format!("write workspace metadata {key}")));
-                }
+            Err(jj_tandem_storage::CasError::Other(err)) => {
+                return Err(err.context(format!("write workspace metadata {key}")));
             }
-        } else {
-            self.bucket
-                .put_overwrite(&key, &data)
-                .with_context(|| format!("write workspace metadata {key}"))?;
         }
 
         self.workspace_shards

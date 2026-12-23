@@ -480,13 +480,16 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"))
     }
 
-    /// The failures of this host. An outage of the bucket is worth a retry.
     pub(crate) fn internal(error: anyhow::Error) -> Self {
-        let status = match error.is::<BucketUnavailable>() {
-            true => StatusCode::SERVICE_UNAVAILABLE,
-            false => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self::new(status, format!("{error:#}"))
+        Self::new(failure_status(&error), format!("{error:#}"))
+    }
+}
+
+/// The status of a failure of this host. An outage of the bucket is worth a retry.
+pub(crate) fn failure_status(error: &anyhow::Error) -> StatusCode {
+    match error.is::<BucketUnavailable>() {
+        true => StatusCode::SERVICE_UNAVAILABLE,
+        false => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

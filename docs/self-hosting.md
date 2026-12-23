@@ -20,7 +20,8 @@ manual cleanup. External lifecycle or expiration rules can delete live data.
 Your provider must support read-after-write consistency and atomic conditional
 writes (`If-None-Match` and `If-Match` ETags — see AWS's
 [conditional-write docs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html));
-ignoring write preconditions can lose concurrent history.
+ignoring write preconditions can lose concurrent history. The server tests this
+at each start, and does not start on a bucket without it.
 
 Keep credentials in `/etc/tandem/host.env`, never in the bucket URL:
 

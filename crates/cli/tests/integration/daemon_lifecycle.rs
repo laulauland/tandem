@@ -155,7 +155,9 @@ fn a_forge_notes_a_clean_stop_in_its_caches() {
     let bucket = tmp.path().join("bucket");
     std::fs::create_dir_all(&bucket).unwrap();
     let writer = || {
-        let mark = std::fs::read(cache.join("repos/app/.tandem-cache")).unwrap();
+        let mut caches = std::fs::read_dir(cache.join("repos")).unwrap();
+        let app = caches.next().unwrap().unwrap().path();
+        let mark = std::fs::read(app.join(".tandem-cache")).unwrap();
         let mark: serde_json::Value = serde_json::from_slice(&mark).unwrap();
         mark["writer"].clone()
     };

@@ -98,6 +98,20 @@ The bucket stores compressed history segments, periodic checkpoints, and
 trailing write-ahead entries. Changes are persisted to the bucket before being
 acknowledged; the bounded local NVMe cache only accelerates reads.
 
+A request can arrive at the bucket long after its server gave up on it, so no
+write may do harm when it is late:
+
+- An object is created once, or replaced by compare-and-swap. There is no
+  unconditional write of data, and the server does not start on a bucket that
+  ignores the conditions.
+- Each repository has a directory that no other one ever had, also if an earlier
+  repository had the same name.
+- The catalog (`crates/server/src/catalog.rs`) has a revision that grows with each
+  write. At the start, and after a write without a clear answer, the server writes
+  a new revision before it trusts what it reads. A catalog write that is still on
+  its way can then not arrive.
+- A forced GitHub push replaces only the value that the server saw just before.
+
 One rule protects every publish: before the index names a head, the bucket holds
 every object that the head reaches. Uploads, saves, imports, lands, merges, and
 bookmark changes all go through the same step

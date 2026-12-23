@@ -1,15 +1,15 @@
 //! Durable GitHub push mirror configuration and sync status stored in the bucket.
 //!
-//! Mirror settings live at `mirror/github.json` and the last push status lives
-//! at `mirror/status.json`. Changing the target `owner` or `repo` clears stale
-//! sync status so `pushed_refs` from a previous target never suppress pushes to
-//! the new destination.
+//! `mirror/github.json` holds the settings and the status of the last push. It
+//! is one object, so that a status can never be about another target than the
+//! settings, and it is never deleted: a write that arrives late then always
+//! meets a newer version and has no effect.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_tandem_protocol::forge::{
@@ -18,12 +18,14 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::hex::from_hex;
 use jj_tandem_storage::CasError;
+use serde::{Deserialize, Serialize};
 
 use crate::git_bundle::validate_git_branch_name;
 use crate::{InvalidRequest, Repository};
 
-const MIRROR_CONFIG_KEY: &str = "mirror/github.json";
-const MIRROR_STATUS_KEY: &str = "mirror/status.json";
+pub const MIRROR_KEY: &str = "mirror/github.json";
+/// Where v0.5.0 keeps the status, beside an object with only the settings.
+const OLD_STATUS_KEY: &str = "mirror/status.json";
 const MAX_CAS_ATTEMPTS: usize = 16;
 
 fn invalid_request(message: impl Into<String>) -> anyhow::Error {
@@ -37,14 +39,45 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn decode_config(bytes: &[u8]) -> Result<GitHubMirrorConfig> {
-    serde_json::from_slice(bytes)
-        .with_context(|| format!("decode mirror config {MIRROR_CONFIG_KEY}"))
+/// What the bucket knows about the mirror. No mirror is an empty one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mirror {
+    pub config: Option<GitHubMirrorConfig>,
+    pub status: Option<MirrorSyncStatus>,
+    /// Grows with each write, so no two versions have the same bytes. Without
+    /// it, a late write for the first of two equal versions would replace the
+    /// second one.
+    #[serde(default)]
+    revision: u64,
 }
 
-fn decode_status(bytes: &[u8]) -> Result<MirrorSyncStatus> {
-    serde_json::from_slice(bytes)
-        .with_context(|| format!("decode mirror status {MIRROR_STATUS_KEY}"))
+impl Mirror {
+    fn is_to(&self, other: &GitHubMirrorConfig) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.owner == other.owner && config.repo == other.repo)
+    }
+}
+
+/// The two forms of [`MIRROR_KEY`].
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredMirror {
+    Old(GitHubMirrorConfig),
+    Current(Mirror),
+}
+
+fn decode_mirror(bytes: &[u8]) -> Result<StoredMirror> {
+    serde_json::from_slice(bytes).with_context(|| format!("decode {MIRROR_KEY}"))
+}
+
+/// Whether the settings in this object ask for background pushes.
+pub fn is_mirror_enabled(bytes: &[u8]) -> Result<bool> {
+    let config = match decode_mirror(bytes)? {
+        StoredMirror::Old(config) => Some(config),
+        StoredMirror::Current(mirror) => mirror.config,
+    };
+    Ok(config.is_some_and(|config| config.enabled))
 }
 
 fn normalize_bookmarks(bookmarks: Option<Vec<String>>) -> Result<Vec<String>> {
@@ -69,219 +102,108 @@ fn normalize_bookmarks(bookmarks: Option<Vec<String>>) -> Result<Vec<String>> {
 }
 
 impl Repository {
-    /// Load the configured GitHub mirror settings from the bucket, if any.
-    pub fn get_github_mirror_config_sync(&self) -> Result<Option<GitHubMirrorConfig>> {
-        match self
-            .bucket
-            .get(MIRROR_CONFIG_KEY)
-            .with_context(|| format!("read mirror config {MIRROR_CONFIG_KEY}"))?
-        {
-            Some(bytes) => Ok(Some(decode_config(&bytes)?)),
-            None => Ok(None),
+    fn read_mirror(&self) -> Result<(Mirror, Option<String>)> {
+        let stored = self.bucket.get_with_etag(MIRROR_KEY);
+        let Some((bytes, etag)) = stored.with_context(|| format!("read {MIRROR_KEY}"))? else {
+            return Ok((Mirror::default(), None));
+        };
+        let mirror = match decode_mirror(&bytes)? {
+            StoredMirror::Current(mirror) => mirror,
+            StoredMirror::Old(config) => {
+                let status = self.bucket.get(OLD_STATUS_KEY);
+                let status = status.with_context(|| format!("read {OLD_STATUS_KEY}"))?;
+                let status = status.map(|bytes| serde_json::from_slice(&bytes));
+                Mirror {
+                    config: Some(config),
+                    status: status
+                        .transpose()
+                        .with_context(|| format!("decode {OLD_STATUS_KEY}"))?,
+                    revision: 0,
+                }
+            }
+        };
+        Ok((mirror, Some(etag)))
+    }
+
+    /// Write what `edit` changes. It runs again if another write was first.
+    fn update_mirror<T>(&self, mut edit: impl FnMut(&mut Mirror) -> T) -> Result<T> {
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            let (before, etag) = self.read_mirror()?;
+            let mut mirror = before.clone();
+            let result = edit(&mut mirror);
+            mirror.revision = before.revision;
+            if mirror == before {
+                return Ok(result);
+            }
+            mirror.revision += 1;
+            let data = serde_json::to_vec_pretty(&mirror).context("encode the mirror")?;
+            match self
+                .bucket
+                .compare_and_put(MIRROR_KEY, &data, etag.as_deref())
+            {
+                Ok(_) => return Ok(result),
+                Err(CasError::Conflict) => {}
+                Err(CasError::Other(error)) => {
+                    return Err(error.context(format!("write {MIRROR_KEY}")))
+                }
+            }
         }
+        bail!("write {MIRROR_KEY}: lost {MAX_CAS_ATTEMPTS} conditional-put races")
+    }
+
+    /// The settings and the status, both of one version.
+    pub fn get_github_mirror_sync(&self) -> Result<Mirror> {
+        Ok(self.read_mirror()?.0)
     }
 
     /// Validate and durably persist GitHub mirror configuration.
     ///
     /// Preserves the existing `enabled` flag when `req.enabled` is `None` (and
-    /// defaults to `true` for a new config). Clears `mirror/status.json` if
-    /// `owner` or `repo` changed relative to the previous configuration.
-    pub fn set_github_mirror_config_sync(
-        &self,
-        req: SetGitHubMirrorRequest,
-    ) -> Result<GitHubMirrorConfig> {
+    /// defaults to `true` for a new config). A new target starts without a
+    /// status: what was pushed to the old one says nothing about it.
+    pub fn set_github_mirror_config_sync(&self, req: SetGitHubMirrorRequest) -> Result<Mirror> {
         validate_github_owner(&req.owner).map_err(invalid_request)?;
         validate_github_repo(&req.repo).map_err(invalid_request)?;
         let bookmarks = normalize_bookmarks(req.bookmarks)?;
         let updated_at = now_unix_secs();
-
-        let (config, target_changed) = if self.bucket_conditional_put {
-            let mut result = None;
-            for attempt in 1..=MAX_CAS_ATTEMPTS {
-                let (existing, expected_etag) = match self
-                    .bucket
-                    .get_with_etag(MIRROR_CONFIG_KEY)
-                    .with_context(|| {
-                    format!("read mirror config {MIRROR_CONFIG_KEY}")
-                })? {
-                    Some((bytes, etag)) => (Some(decode_config(&bytes)?), Some(etag)),
-                    None => (None, None),
-                };
-                let enabled = req
-                    .enabled
-                    .unwrap_or_else(|| existing.as_ref().is_none_or(|cfg| cfg.enabled));
-                let target_changed = existing
-                    .as_ref()
-                    .is_some_and(|prev| prev.owner != req.owner || prev.repo != req.repo);
-                let config = GitHubMirrorConfig {
-                    owner: req.owner.clone(),
-                    repo: req.repo.clone(),
-                    installation_id: req.installation_id,
-                    bookmarks: bookmarks.clone(),
-                    force: req.force,
-                    enabled,
-                    updated_at,
-                };
-                let data = serde_json::to_vec_pretty(&config).context("encode mirror config")?;
-                match self.bucket.compare_and_put(
-                    MIRROR_CONFIG_KEY,
-                    &data,
-                    expected_etag.as_deref(),
-                ) {
-                    Ok(_) => {
-                        result = Some((config, target_changed));
-                        break;
-                    }
-                    Err(CasError::Conflict) => {
-                        if attempt == MAX_CAS_ATTEMPTS {
-                            break;
-                        }
-                    }
-                    Err(CasError::Other(err)) => {
-                        return Err(err.context(format!("write mirror config {MIRROR_CONFIG_KEY}")));
-                    }
-                }
-            }
-            match result {
-                Some(pair) => pair,
-                None => bail!(
-                    "write mirror config {MIRROR_CONFIG_KEY}: lost {MAX_CAS_ATTEMPTS} conditional-put races"
-                ),
-            }
-        } else {
-            let _guard = self
-                .mirror_lock
-                .lock()
-                .map_err(|err| anyhow!("mirror lock: {err}"))?;
-            let existing = match self
-                .bucket
-                .get(MIRROR_CONFIG_KEY)
-                .with_context(|| format!("read mirror config {MIRROR_CONFIG_KEY}"))?
-            {
-                Some(bytes) => Some(decode_config(&bytes)?),
-                None => None,
-            };
-            let enabled = req
-                .enabled
-                .unwrap_or_else(|| existing.as_ref().is_none_or(|cfg| cfg.enabled));
-            let target_changed = existing
-                .as_ref()
-                .is_some_and(|prev| prev.owner != req.owner || prev.repo != req.repo);
+        self.update_mirror(|mirror| {
+            let enabled = mirror.config.as_ref().is_none_or(|config| config.enabled);
             let config = GitHubMirrorConfig {
-                owner: req.owner,
-                repo: req.repo,
+                owner: req.owner.clone(),
+                repo: req.repo.clone(),
                 installation_id: req.installation_id,
-                bookmarks,
+                bookmarks: bookmarks.clone(),
                 force: req.force,
-                enabled,
+                enabled: req.enabled.unwrap_or(enabled),
                 updated_at,
             };
-            let data = serde_json::to_vec_pretty(&config).context("encode mirror config")?;
-            self.bucket
-                .put_overwrite(MIRROR_CONFIG_KEY, &data)
-                .with_context(|| format!("write mirror config {MIRROR_CONFIG_KEY}"))?;
-            if target_changed {
-                self.bucket
-                    .delete(MIRROR_STATUS_KEY)
-                    .with_context(|| format!("delete stale mirror status {MIRROR_STATUS_KEY}"))?;
+            if !mirror.is_to(&config) {
+                mirror.status = None;
             }
-            return Ok(config);
-        };
-
-        if target_changed {
-            self.bucket
-                .delete(MIRROR_STATUS_KEY)
-                .with_context(|| format!("delete stale mirror status {MIRROR_STATUS_KEY}"))?;
-        }
-        Ok(config)
+            mirror.config = Some(config);
+            mirror.clone()
+        })
     }
 
-    /// Delete GitHub mirror configuration and status from the bucket.
+    /// Remove the GitHub mirror configuration and status.
     ///
-    /// Returns `true` when a configuration object existed before deletion.
+    /// Returns `true` when there was a configuration.
     pub fn delete_github_mirror_config_sync(&self) -> Result<bool> {
-        let _guard = if self.bucket_conditional_put {
-            None
-        } else {
-            Some(
-                self.mirror_lock
-                    .lock()
-                    .map_err(|err| anyhow!("mirror lock: {err}"))?,
-            )
-        };
-        let existed = self
-            .bucket
-            .get_with_etag(MIRROR_CONFIG_KEY)
-            .with_context(|| format!("read mirror config {MIRROR_CONFIG_KEY}"))?
-            .is_some();
-        if existed {
-            self.bucket
-                .delete(MIRROR_CONFIG_KEY)
-                .with_context(|| format!("delete mirror config {MIRROR_CONFIG_KEY}"))?;
-        }
-        self.bucket
-            .delete(MIRROR_STATUS_KEY)
-            .with_context(|| format!("delete mirror status {MIRROR_STATUS_KEY}"))?;
-        Ok(existed)
+        self.update_mirror(|mirror| std::mem::take(mirror).config.is_some())
     }
 
-    /// Load the last recorded GitHub mirror sync status from the bucket, if any.
-    pub fn get_github_mirror_status_sync(&self) -> Result<Option<MirrorSyncStatus>> {
-        match self
-            .bucket
-            .get(MIRROR_STATUS_KEY)
-            .with_context(|| format!("read mirror status {MIRROR_STATUS_KEY}"))?
-        {
-            Some(bytes) => Ok(Some(decode_status(&bytes)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// Durably record GitHub mirror sync status in the bucket.
-    pub fn record_github_mirror_status_sync(&self, status: &MirrorSyncStatus) -> Result<()> {
-        let data = serde_json::to_vec_pretty(status).context("encode mirror status")?;
-        if self.bucket_conditional_put {
-            let mut written = false;
-            for attempt in 1..=MAX_CAS_ATTEMPTS {
-                let expected_etag = self
-                    .bucket
-                    .get_with_etag(MIRROR_STATUS_KEY)
-                    .with_context(|| format!("read mirror status {MIRROR_STATUS_KEY}"))?
-                    .map(|(_, etag)| etag);
-                match self.bucket.compare_and_put(
-                    MIRROR_STATUS_KEY,
-                    &data,
-                    expected_etag.as_deref(),
-                ) {
-                    Ok(_) => {
-                        written = true;
-                        break;
-                    }
-                    Err(CasError::Conflict) => {
-                        if attempt == MAX_CAS_ATTEMPTS {
-                            break;
-                        }
-                    }
-                    Err(CasError::Other(err)) => {
-                        return Err(err.context(format!("write mirror status {MIRROR_STATUS_KEY}")));
-                    }
-                }
+    /// Durably record how the last push to the target of `config` ended. It has
+    /// no effect if the mirror has another target now, or none.
+    pub fn record_github_mirror_status_sync(
+        &self,
+        config: &GitHubMirrorConfig,
+        status: &MirrorSyncStatus,
+    ) -> Result<()> {
+        self.update_mirror(|mirror| {
+            if mirror.is_to(config) {
+                mirror.status = Some(status.clone());
             }
-            if !written {
-                bail!(
-                    "write mirror status {MIRROR_STATUS_KEY}: lost {MAX_CAS_ATTEMPTS} conditional-put races"
-                );
-            }
-        } else {
-            let _guard = self
-                .mirror_lock
-                .lock()
-                .map_err(|err| anyhow!("mirror lock: {err}"))?;
-            self.bucket
-                .put_overwrite(MIRROR_STATUS_KEY, &data)
-                .with_context(|| format!("write mirror status {MIRROR_STATUS_KEY}"))?;
-        }
-        Ok(())
+        })
     }
 
     /// Resolve configured mirror bookmarks against the current head view.
@@ -337,6 +259,17 @@ impl Repository {
             target_refs.push((format!("refs/heads/{branch}"), CommitId::new(bytes)));
         }
         self.materialize_git_refs_to_temp_repo(&target_refs)
+    }
+}
+
+#[cfg(test)]
+impl Repository {
+    fn get_github_mirror_config_sync(&self) -> Result<Option<GitHubMirrorConfig>> {
+        Ok(self.get_github_mirror_sync()?.config)
+    }
+
+    fn get_github_mirror_status_sync(&self) -> Result<Option<MirrorSyncStatus>> {
+        Ok(self.get_github_mirror_sync()?.status)
     }
 }
 
@@ -437,7 +370,9 @@ mod tests {
                 force: false,
                 enabled: None,
             })
-            .expect("create mirror config");
+            .expect("create mirror config")
+            .config
+            .unwrap();
         assert_eq!(created.owner, "octocat");
         assert_eq!(created.repo, "hello-world");
         assert_eq!(created.installation_id, Some(42));
@@ -463,7 +398,9 @@ mod tests {
                 force: true,
                 enabled: None,
             })
-            .expect("update mirror config");
+            .expect("update mirror config")
+            .config
+            .unwrap();
         assert_eq!(
             updated.bookmarks,
             vec!["feature".to_string(), "main".to_string()]
@@ -481,7 +418,9 @@ mod tests {
                 force: false,
                 enabled: Some(false),
             })
-            .expect("disable mirror config");
+            .expect("disable mirror config")
+            .config
+            .unwrap();
         assert!(!disabled.enabled);
         assert_eq!(disabled.bookmarks, vec!["main".to_string()]);
 
@@ -494,7 +433,9 @@ mod tests {
                 force: false,
                 enabled: None,
             })
-            .expect("wildcard mirror config");
+            .expect("wildcard mirror config")
+            .config
+            .unwrap();
         assert!(!wildcard.enabled, "disabled flag preserved when omitted");
         assert_eq!(wildcard.bookmarks, vec!["*".to_string()]);
 
@@ -554,7 +495,8 @@ mod tests {
             last_error: None,
             pushed_refs: BTreeMap::from([("main".to_string(), "deadbeef".to_string())]),
         };
-        repo.record_github_mirror_status_sync(&status).unwrap();
+        repo.record_github_mirror_status_sync(&wildcard, &status)
+            .unwrap();
         drop(repo);
 
         let cold =
@@ -572,6 +514,41 @@ mod tests {
     }
 
     #[test]
+    fn a_late_enable_does_not_undo_a_second_delete() {
+        let root = tempfile::TempDir::new().unwrap();
+        let spec = new_bucket(root.path());
+        let repo =
+            Repository::new(&test_settings(), root.path().join("cache"), Some(&spec)).unwrap();
+        let enable = |target: &str| {
+            repo.set_github_mirror_config_sync(SetGitHubMirrorRequest {
+                owner: "octocat".into(),
+                repo: target.into(),
+                installation_id: None,
+                bookmarks: None,
+                force: true,
+                enabled: Some(true),
+            })
+            .unwrap()
+        };
+        let old = enable("old");
+        assert!(repo.delete_github_mirror_config_sync().unwrap());
+        // One request read the first empty mirror and stops before its write.
+        let (_, expected) = repo.read_mirror().unwrap();
+        enable("new");
+        assert!(repo.delete_github_mirror_config_sync().unwrap());
+        let late = repo.bucket.compare_and_put(
+            MIRROR_KEY,
+            &serde_json::to_vec_pretty(&old).unwrap(),
+            expected.as_deref(),
+        );
+        assert!(matches!(late, Err(CasError::Conflict)), "{late:?}");
+        // An edit without an effect writes nothing.
+        let before = repo.read_mirror().unwrap();
+        assert!(!repo.delete_github_mirror_config_sync().unwrap());
+        assert_eq!(repo.read_mirror().unwrap(), before);
+    }
+
+    #[test]
     fn changing_mirror_target_clears_stale_status() {
         let root = tempfile::TempDir::new().unwrap();
         let bucket_spec = new_bucket(root.path());
@@ -580,15 +557,18 @@ mod tests {
             Repository::new(&settings, root.path().join("cache-one"), Some(&bucket_spec)).unwrap();
         repo.durably_initialize().unwrap();
 
-        repo.set_github_mirror_config_sync(SetGitHubMirrorRequest {
-            owner: "octocat".to_string(),
-            repo: "alpha".to_string(),
-            installation_id: Some(1),
-            bookmarks: Some(vec!["main".to_string()]),
-            force: false,
-            enabled: Some(true),
-        })
-        .unwrap();
+        let alpha = repo
+            .set_github_mirror_config_sync(SetGitHubMirrorRequest {
+                owner: "octocat".to_string(),
+                repo: "alpha".to_string(),
+                installation_id: Some(1),
+                bookmarks: Some(vec!["main".to_string()]),
+                force: false,
+                enabled: Some(true),
+            })
+            .unwrap()
+            .config
+            .unwrap();
 
         let status = MirrorSyncStatus {
             state: MirrorSyncState::Synced,
@@ -597,7 +577,8 @@ mod tests {
             last_error: None,
             pushed_refs: BTreeMap::from([("main".to_string(), "0123456789abcdef".to_string())]),
         };
-        repo.record_github_mirror_status_sync(&status).unwrap();
+        repo.record_github_mirror_status_sync(&alpha, &status)
+            .unwrap();
 
         // Updating non-target fields preserves status.
         repo.set_github_mirror_config_sync(SetGitHubMirrorRequest {
@@ -614,20 +595,28 @@ mod tests {
             Some(status.clone())
         );
 
-        // Changing repo clears status.
-        repo.set_github_mirror_config_sync(SetGitHubMirrorRequest {
-            owner: "octocat".to_string(),
-            repo: "beta".to_string(),
-            installation_id: Some(2),
-            bookmarks: Some(vec!["*".to_string()]),
-            force: false,
-            enabled: None,
-        })
-        .unwrap();
+        // Changing repo clears status, and a push to the old one that ends only
+        // now does not bring it back.
+        let beta = repo
+            .set_github_mirror_config_sync(SetGitHubMirrorRequest {
+                owner: "octocat".to_string(),
+                repo: "beta".to_string(),
+                installation_id: Some(2),
+                bookmarks: Some(vec!["*".to_string()]),
+                force: false,
+                enabled: None,
+            })
+            .unwrap()
+            .config
+            .unwrap();
+        assert!(repo.get_github_mirror_status_sync().unwrap().is_none());
+        repo.record_github_mirror_status_sync(&alpha, &status)
+            .unwrap();
         assert!(repo.get_github_mirror_status_sync().unwrap().is_none());
 
         // Changing owner also clears status, including across cold recovery.
-        repo.record_github_mirror_status_sync(&status).unwrap();
+        repo.record_github_mirror_status_sync(&beta, &status)
+            .unwrap();
         repo.set_github_mirror_config_sync(SetGitHubMirrorRequest {
             owner: "hubot".to_string(),
             repo: "beta".to_string(),
@@ -643,6 +632,51 @@ mod tests {
         let cold =
             Repository::new(&settings, root.path().join("cache-two"), Some(&bucket_spec)).unwrap();
         assert!(cold.get_github_mirror_status_sync().unwrap().is_none());
+    }
+
+    /// v0.5.0 wrote the settings and the status as two objects.
+    #[test]
+    fn the_mirror_of_an_old_bucket_keeps_its_status() {
+        let root = tempfile::TempDir::new().unwrap();
+        let bucket_spec = new_bucket(root.path());
+        let disk = root.path().join("cache");
+        let repo = Repository::new(&test_settings(), disk, Some(&bucket_spec)).unwrap();
+        let config = br#"{"owner":"octocat","repo":"alpha","bookmarks":["main"],"force":false,"enabled":false,"updatedAt":7}"#;
+        let status = br#"{"state":"synced","lastSuccessAt":11,"pushedRefs":{"main":"0123"}}"#;
+        repo.bucket.put_immutable(MIRROR_KEY, config).unwrap();
+        repo.bucket.put_immutable(OLD_STATUS_KEY, status).unwrap();
+        assert!(!is_mirror_enabled(config).unwrap());
+
+        let old = repo.get_github_mirror_config_sync().unwrap().unwrap();
+        assert_eq!((&*old.repo, old.updated_at), ("alpha", 7));
+        let pushed = |repo: &Repository| {
+            let status = repo.get_github_mirror_status_sync().unwrap();
+            status.map(|status| status.pushed_refs["main"].clone())
+        };
+        assert_eq!(pushed(&repo).as_deref(), Some("0123"));
+
+        let request = |repo: &str| SetGitHubMirrorRequest {
+            owner: "octocat".to_string(),
+            repo: repo.to_string(),
+            installation_id: None,
+            bookmarks: None,
+            force: false,
+            enabled: Some(true),
+        };
+        repo.set_github_mirror_config_sync(request("alpha"))
+            .unwrap();
+        assert_eq!(pushed(&repo).as_deref(), Some("0123"));
+        let stored = repo.bucket.get(MIRROR_KEY).unwrap().unwrap();
+        assert!(is_mirror_enabled(&stored).unwrap());
+
+        // From the first write on, the old status object has no meaning.
+        repo.set_github_mirror_config_sync(request("beta")).unwrap();
+        assert_eq!(pushed(&repo), None);
+        assert!(repo.delete_github_mirror_config_sync().unwrap());
+        assert!(repo.get_github_mirror_config_sync().unwrap().is_none());
+        assert_eq!(pushed(&repo), None);
+        let stored = repo.bucket.get(MIRROR_KEY).unwrap().unwrap();
+        assert!(!is_mirror_enabled(&stored).unwrap());
     }
 
     #[test]

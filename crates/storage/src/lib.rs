@@ -27,7 +27,7 @@ pub mod runs;
 pub mod segment_cache;
 pub mod segments;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 #[cfg(feature = "s3")]
 use object_store::ObjectStoreExt as _;
 use std::fmt;
@@ -104,7 +104,8 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
 
     fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>>;
 
-    /// Unconditional write. Used only when the backend has no conditional put.
+    /// Unconditional write. A call that arrives late would replace newer data,
+    /// so only [`check_access`] uses it, which always writes the same bytes.
     fn put_overwrite(&self, key: &str, data: &[u8]) -> Result<String>;
 
     /// Compare-and-swap. `expected` of `None` means "must not exist yet".
@@ -161,7 +162,8 @@ pub fn open(spec: &str, metrics: &Metrics) -> Result<Arc<dyn ObjectStore>> {
 fn repository_of(spec: &str) -> Option<String> {
     let path = spec.split('?').next()?;
     let (_, name) = path.rsplit_once("/repos/")?;
-    let name = name.trim_matches('/');
+    // `<name>@<id>`: the prefix of one creation of the repository.
+    let name = name.trim_matches('/').split('@').next()?;
     (!name.is_empty()).then(|| name.to_string())
 }
 
@@ -223,34 +225,58 @@ pub fn check_access(store: &dyn ObjectStore) -> std::result::Result<(), AccessFa
     })
 }
 
-const PROBE_KEY: &str = "_tandem/conditional-put-probe";
+const PROBE_PREFIX: &str = "_tandem/probe/";
 const STALE_ETAG: &str = "\"tandem-deliberately-stale-etag\"";
 
-/// Probe whether the backend really enforces conditional puts.
+/// Prove that the bucket enforces conditional writes, or fail.
 ///
-/// Config is not evidence: a store that silently ignores `If-Match` would let
-/// a lost update through unnoticed, so the probe writes a canary, then asserts
-/// that a stale etag is rejected and a fresh one is accepted.
-///
-/// An error proves nothing about the bucket. A caller must not read it as
-/// "unsupported": that would switch off the protection against a second host.
-pub fn probe_conditional_put(store: &dyn ObjectStore) -> Result<bool> {
-    let etag = store
-        .put_overwrite(PROBE_KEY, b"tandem conditional put probe\n")
-        .context("probe: write canary")?;
-
-    match store.compare_and_put(PROBE_KEY, b"tandem probe: stale write\n", Some(STALE_ETAG)) {
-        Err(CasError::Conflict) => {}
-        Ok(_) => return Ok(false),
-        Err(CasError::Other(err)) => return Err(err.context("probe: stale conditional put")),
-    }
-
-    match store.compare_and_put(PROBE_KEY, b"tandem probe: fresh write\n", Some(&etag)) {
-        Ok(_) => Ok(true),
-        Err(CasError::Conflict) => Ok(false),
-        Err(CasError::Other(err)) => Err(err.context("probe: fresh conditional put")),
-    }
+/// Config is not evidence: a store that silently ignores a condition lets a
+/// lost update through unnoticed. So this makes such writes under a key of its
+/// own and believes only what a read then returns. `id` must be new for each
+/// call, because two servers can check one bucket at one time.
+pub fn check_conditional_writes(store: &dyn ObjectStore, id: &str) -> Result<()> {
+    let key = format!("{PROBE_PREFIX}{id}");
+    let checked = check_conditions(store, &key);
+    let deleted = store.delete(&key).context("delete the probe object");
+    checked.and(deleted)
 }
+
+fn check_conditions(store: &dyn ObjectStore, key: &str) -> Result<()> {
+    let read = || -> Result<(Vec<u8>, String)> {
+        let object = store.get_with_etag(key).context("read the probe object")?;
+        object.context("the probe object is missing just after it was written")
+    };
+    // The replies are not evidence: the client can repeat a write that worked,
+    // and then reports a conflict with itself.
+    store
+        .put_immutable(key, b"first")
+        .context("create the probe object")?;
+    store
+        .put_immutable(key, b"second")
+        .context("create the probe object again")?;
+    let (bytes, etag) = read()?;
+    ensure!(
+        bytes == b"first",
+        "the bucket ignores `If-None-Match` on a write: {UNSUPPORTED}"
+    );
+    let replace = |bytes: &[u8], etag: &str| match store.compare_and_put(key, bytes, Some(etag)) {
+        Ok(_) | Err(CasError::Conflict) => Ok(()),
+        Err(CasError::Other(error)) => Err(error.context("replace the probe object")),
+    };
+    replace(b"stale", STALE_ETAG)?;
+    ensure!(
+        read()?.0 == b"first",
+        "the bucket ignores `If-Match` on a write: {UNSUPPORTED}"
+    );
+    replace(b"fresh", &etag)?;
+    ensure!(
+        read()?.0 == b"fresh",
+        "the bucket refuses a write with a correct `If-Match`: {UNSUPPORTED}"
+    );
+    Ok(())
+}
+
+const UNSUPPORTED: &str = "Tandem needs a bucket with conditional writes";
 
 // ─── Keys and etags ───────────────────────────────────────────────────────────
 
@@ -500,17 +526,12 @@ impl S3ObjectStore {
         let options = object_store::PutOptions::from(mode);
         self.block_on(async move { inner.put_opts(&location, payload, options).await })
     }
+}
 
-    fn etag_of(&self, key: &str) -> Result<String> {
-        tracing::debug!(key_fingerprint = %content_etag(key.as_bytes()), "S3 ETag follow-up HEAD");
-        let location = self.location(key)?;
-        let inner = self.inner.clone();
-        let meta = self
-            .block_on(async move { inner.head(&location).await })
-            .with_context(|| format!("head {key}"))?;
-        meta.e_tag
-            .ok_or_else(|| anyhow!("bucket did not return an ETag for {key}"))
-    }
+/// A version that the bucket did not name cannot protect the next write.
+#[cfg(feature = "s3")]
+fn required_etag(etag: Option<String>, key: &str) -> Result<String> {
+    etag.ok_or_else(|| anyhow!("the bucket did not return an ETag for {key}"))
 }
 
 #[cfg(feature = "s3")]
@@ -557,13 +578,7 @@ impl ObjectStore for S3ObjectStore {
             Ok::<_, object_store::Error>((bytes, e_tag))
         });
         match result {
-            Ok((bytes, e_tag)) => {
-                let etag = match e_tag {
-                    Some(etag) => etag,
-                    None => content_etag(&bytes),
-                };
-                Ok(Some((bytes.to_vec(), etag)))
-            }
+            Ok((bytes, e_tag)) => Ok(Some((bytes.to_vec(), required_etag(e_tag, key)?))),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(anyhow!("get {key}: {err}")),
         }
@@ -574,10 +589,7 @@ impl ObjectStore for S3ObjectStore {
         let result = self
             .put_with_mode(key, data, object_store::PutMode::Overwrite)
             .map_err(|err| anyhow!("put {key}: {err}"))?;
-        match result.e_tag {
-            Some(etag) => Ok(etag),
-            None => self.etag_of(key),
-        }
+        required_etag(result.e_tag, key)
     }
 
     fn compare_and_put(
@@ -595,10 +607,7 @@ impl ObjectStore for S3ObjectStore {
             None => object_store::PutMode::Create,
         };
         match self.put_with_mode(key, data, mode) {
-            Ok(result) => match result.e_tag {
-                Some(etag) => Ok(etag),
-                None => Ok(self.etag_of(key)?),
-            },
+            Ok(result) => Ok(required_etag(result.e_tag, key)?),
             Err(object_store::Error::Precondition { .. })
             | Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::NotFound { .. }) => Err(CasError::Conflict),
@@ -833,12 +842,6 @@ mod tests {
         assert!(attempts[1]["fields"]["inter_attempt_us"].as_u64().unwrap() > 0);
         assert_eq!(attempts[1]["fields"]["etag_present"], true);
         assert_eq!(attempts[2]["fields"]["etag_present"], false);
-        assert_eq!(
-            rows.iter()
-                .filter(|e| e["fields"]["message"] == "S3 ETag follow-up HEAD")
-                .count(),
-            0
-        );
     }
 
     /// Every backend must behave the same way for the WAL and index writes.
@@ -886,7 +889,116 @@ mod tests {
         assert_eq!(bytes, b"v2");
         assert_eq!(read_etag, etag2);
 
-        assert!(probe_conditional_put(store).unwrap());
+        check_conditional_writes(store, salt).unwrap();
+        assert_eq!(store.list_prefix(PROBE_PREFIX).unwrap(), [""; 0]);
+    }
+
+    /// A bucket that does not keep the contract in one way.
+    #[derive(Debug)]
+    struct Broken {
+        inner: FsObjectStore,
+        fault: Fault,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fault {
+        IgnoresCreateOnly,
+        IgnoresTheVersion,
+        RefusesEachVersion,
+        /// Each write works, but its reply says that another one was first.
+        RepeatsItsWrites,
+        Offline,
+    }
+
+    impl ObjectStore for Broken {
+        fn backend_name(&self) -> &'static str {
+            "broken"
+        }
+        fn describe(&self) -> String {
+            "broken".into()
+        }
+        fn put_immutable(&self, key: &str, data: &[u8]) -> Result<bool> {
+            match self.fault {
+                Fault::IgnoresCreateOnly => self.inner.put_overwrite(key, data).map(|_| true),
+                Fault::RepeatsItsWrites => self.inner.put_immutable(key, data).map(|_| false),
+                _ => self.inner.put_immutable(key, data),
+            }
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
+            self.inner.get_with_etag(key)
+        }
+        fn put_overwrite(&self, key: &str, data: &[u8]) -> Result<String> {
+            self.inner.put_overwrite(key, data)
+        }
+        fn compare_and_put(
+            &self,
+            key: &str,
+            data: &[u8],
+            expected: Option<&str>,
+        ) -> std::result::Result<String, CasError> {
+            match self.fault {
+                Fault::IgnoresTheVersion => Ok(self.inner.put_overwrite(key, data)?),
+                Fault::RefusesEachVersion => Err(CasError::Conflict),
+                Fault::RepeatsItsWrites => {
+                    self.inner.compare_and_put(key, data, expected)?;
+                    Err(CasError::Conflict)
+                }
+                Fault::Offline => Err(CasError::Other(anyhow!("offline"))),
+                Fault::IgnoresCreateOnly => self.inner.compare_and_put(key, data, expected),
+            }
+        }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list_prefix(prefix)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn the_check_refuses_a_bucket_without_real_conditional_writes() {
+        let check = |fault| {
+            let dir = tempfile::tempdir().unwrap();
+            let inner = FsObjectStore::open(dir.path()).unwrap();
+            let store = Broken { inner, fault };
+            let checked = check_conditional_writes(&store, "one");
+            assert_eq!(store.list_prefix("").unwrap(), [""; 0], "{fault:?}");
+            checked.map_err(|error| format!("{error:#}"))
+        };
+        for fault in [
+            Fault::IgnoresCreateOnly,
+            Fault::IgnoresTheVersion,
+            Fault::RefusesEachVersion,
+        ] {
+            let error = check(fault).unwrap_err();
+            assert!(error.contains(UNSUPPORTED), "{fault:?}: {error}");
+        }
+        check(Fault::RepeatsItsWrites).unwrap();
+        // No answer is not the answer "not supported".
+        let error = check(Fault::Offline).unwrap_err();
+        assert!(error.contains("offline"), "{error}");
+        assert!(!error.contains(UNSUPPORTED), "{error}");
+    }
+
+    #[test]
+    fn two_servers_can_check_one_bucket_at_one_time() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for server in 0..4 {
+                let store = FsObjectStore::open(dir.path()).unwrap();
+                scope.spawn(move || {
+                    for round in 0..20 {
+                        check_conditional_writes(&store, &format!("{server}-{round}")).unwrap();
+                    }
+                });
+            }
+        });
     }
 
     #[test]

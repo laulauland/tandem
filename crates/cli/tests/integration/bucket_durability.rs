@@ -411,3 +411,28 @@ fn restart_work_is_bounded_by_the_checkpoint() {
         }
     }
 }
+
+/// A bucket that cannot run the check of its conditional writes is as bad as
+/// one that fails it.
+#[test]
+fn a_server_does_not_start_when_its_bucket_check_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = common::isolated_home(tmp.path());
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(bucket.join("_tandem")).unwrap();
+    std::fs::write(bucket.join("_tandem/probe"), b"not a directory").unwrap();
+    // The address is taken, so a server that ignores the check ends too.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let (data, bucket) = (tmp.path().join("data"), bucket.to_string_lossy());
+    for mode in [&[][..], &["--single-repo"]] {
+        let data = data.to_string_lossy();
+        let mut args = vec!["serve", "--auth", "none", "--listen", &addr];
+        args.extend(["--repo", &data, "--bucket", &bucket]);
+        args.extend(mode);
+        let output = common::run_tandem_in(tmp.path(), &args, &home);
+        let errors = common::stderr_str(&output);
+        assert!(!output.status.success(), "{errors}");
+        assert!(errors.contains("the probe object"), "{errors}");
+    }
+}

@@ -17,10 +17,11 @@
 //! the bucket damages the shard of a parent later, and it writes the next saves
 //! on top. The next start finds the damage, and repairs it if the disk is there.
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, ensure, Context as _, Result};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
+use jj_tandem_storage::CasError;
 use jj_tandem_wal::{self as wal, RecordKind};
 use std::collections::{HashMap, HashSet};
 
@@ -78,9 +79,7 @@ impl Repository {
                 Step::Store(id) => {
                     // An existing shard says nothing about the commits below
                     // it. Hence the walk goes on to them.
-                    if !self.has_usable_shard(&id)? {
-                        self.write_shard(&id)?;
-                    }
+                    self.store_shard(&id)?;
                     self.stored_shards()?.insert(id);
                 }
             }
@@ -94,8 +93,21 @@ impl Repository {
             .map_err(|e| anyhow!("stored shards lock: {e}"))
     }
 
+    /// Give the commit a shard if it has no usable one.
+    pub(super) fn store_shard(&self, id: &CommitId) -> Result<()> {
+        let (shard, version) = self.read_shard(&id.hex())?;
+        if self.is_usable(id, shard)? {
+            return Ok(());
+        }
+        self.write_shard(id, version.as_deref())
+    }
+
+    /// Put a shard in the place of the unusable `version`, or of nothing. A
+    /// later write of another saver or host stays: each writer brings all that
+    /// the bucket did not have, so either shard is enough.
+    ///
     /// The caller has made sure that the bucket can restore the parents.
-    pub(super) fn write_shard(&self, id: &CommitId) -> Result<()> {
+    pub(super) fn write_shard(&self, id: &CommitId, version: Option<&str>) -> Result<()> {
         let node = self.commit(id)?;
         let node = node.ok_or_else(|| missing(&(RecordKind::Commit, id.to_bytes())))?;
         let mut records = Vec::new();
@@ -108,13 +120,19 @@ impl Repository {
             records,
         };
         let key = Self::shard_key(&id.hex());
-        self.bucket
-            // This replaces a damaged shard, or the one that another saver wrote
-            // since the check. Each writer brings all that the bucket did not
-            // have, so either shard is enough.
-            .put_overwrite(&key, &entry.encode()?)
-            .with_context(|| format!("write workspace shard {key}"))?;
-        Ok(())
+        match self.bucket.compare_and_put(&key, &entry.encode()?, version) {
+            Ok(_) => Ok(()),
+            Err(CasError::Conflict) => {
+                ensure!(
+                    self.has_usable_shard(id)?,
+                    "workspace shard {key} changed while it was written"
+                );
+                Ok(())
+            }
+            Err(CasError::Other(error)) => {
+                Err(error.context(format!("write workspace shard {key}")))
+            }
+        }
     }
 
     /// `None` if only a segment can serve the object, because its packed form
@@ -131,7 +149,11 @@ impl Repository {
 
     /// Whether an empty disk gets the commit back from its shard and its parents.
     pub(super) fn has_usable_shard(&self, id: &CommitId) -> Result<bool> {
-        let Shard::Entry(entry) = self.read_shard(&id.hex())? else {
+        self.is_usable(id, self.read_shard(&id.hex())?.0)
+    }
+
+    fn is_usable(&self, id: &CommitId, shard: Shard) -> Result<bool> {
+        let Shard::Entry(entry) = shard else {
             return Ok(false);
         };
         let mut absent: HashSet<ObjectKey> = match self.commit(id)? {
@@ -153,26 +175,28 @@ impl Repository {
         Ok(true)
     }
 
-    fn read_shard(&self, commit_hex: &str) -> Result<Shard> {
+    /// The shard, and the version of its object.
+    fn read_shard(&self, commit_hex: &str) -> Result<(Shard, Option<String>)> {
         let key = Self::shard_key(commit_hex);
-        let bytes = self
+        let object = self
             .bucket
-            .get(&key)
+            .get_with_etag(&key)
             .with_context(|| format!("read workspace shard {key}"))?;
-        let Some(bytes) = bytes else {
-            return Ok(Shard::Absent);
+        let Some((bytes, version)) = object else {
+            return Ok((Shard::Absent, None));
         };
-        match wal::WalEntry::decode(&bytes) {
-            Ok(entry) if entry.op_id == from_hex(commit_hex)? => Ok(Shard::Entry(entry)),
+        let shard = match wal::WalEntry::decode(&bytes) {
+            Ok(entry) if entry.op_id == from_hex(commit_hex)? => Shard::Entry(entry),
             Ok(_) => {
                 tracing::error!(%key, "workspace shard holds another commit");
-                Ok(Shard::Damaged)
+                Shard::Damaged
             }
             Err(error) => {
                 tracing::error!(%key, %error, "workspace shard is damaged");
-                Ok(Shard::Damaged)
+                Shard::Damaged
             }
-        }
+        };
+        Ok((shard, Some(version)))
     }
 
     /// Bring the commits at and below `head_hex` to the local store. Fails
@@ -208,7 +232,7 @@ impl Repository {
                     if self.is_complete(&key) {
                         continue;
                     }
-                    let entry = match self.read_shard(&hex)? {
+                    let entry = match self.read_shard(&hex)?.0 {
                         Shard::Entry(entry) => entry,
                         _ if self.commit(&id)?.is_none() => return Err(self.why_missing(&key)),
                         Shard::Absent => continue,

@@ -6,7 +6,6 @@
 //! authority. A scraper without an identity uses the optional monitoring
 //! listener, which the operator must turn on.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -55,6 +54,15 @@ impl Host {
         }
     }
 
+    fn prune_writer_claims(&self) {
+        match self {
+            Self::Forge(forge) => forge.prune_gates(),
+            Self::Single(server) => {
+                server.writer_roles.prune();
+            }
+        }
+    }
+
     /// Woken when a repository wants a compaction before the timer starts one.
     pub(crate) fn compaction_due(&self) -> Arc<tokio::sync::Notify> {
         match self {
@@ -84,18 +92,27 @@ impl Host {
         }
     }
 
-    fn open_repositories(&self) -> Vec<Arc<Repository>> {
+    fn open_repositories(&self) -> Vec<(String, Arc<Repository>)> {
         match self {
             Self::Forge(forge) => forge.open_repositories(),
-            Self::Single(server) => vec![Arc::clone(&server.repository)],
+            Self::Single(server) => {
+                vec![(crate::SINGLE_REPOSITORY.into(), server.repository.clone())]
+            }
         }
     }
 
-    /// The open repositories that take no writes.
-    fn repositories_behind(&self) -> Vec<Arc<Repository>> {
+    /// The names of the open repositories that take no writes.
+    fn repositories_behind(&self) -> Vec<String> {
         let mut open = self.open_repositories();
-        open.retain(|repository| repository.lag().is_some());
-        open
+        open.retain(|(_, repository)| repository.lag().is_some());
+        open.into_iter().map(|(name, _)| name).collect()
+    }
+
+    fn catch_up(&self, name: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Forge(forge) => forge.catch_up(name),
+            Self::Single(server) => server.repository.catch_up(),
+        }
     }
 }
 
@@ -106,7 +123,7 @@ pub(crate) struct Ops {
     status: watch::Sender<HostStatus>,
     probe_threads: Arc<Semaphore>,
     /// Held by the running repair, with the repository that it tried last.
-    repair: Arc<Mutex<PathBuf>>,
+    repair: Arc<Mutex<String>>,
 }
 
 impl Ops {
@@ -148,7 +165,7 @@ impl Ops {
     }
 
     /// Free only if no repair runs.
-    pub(crate) fn repair(&self) -> Arc<Mutex<PathBuf>> {
+    pub(crate) fn repair(&self) -> Arc<Mutex<String>> {
         Arc::clone(&self.repair)
     }
 
@@ -165,9 +182,10 @@ impl Ops {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            for repository in self.host.open_repositories() {
+            for (_, repository) in self.host.open_repositories() {
                 repository.report_slow_step();
             }
+            self.host.prune_writer_claims();
             self.probe_bucket().await;
             if self.status.borrow().last_failure.is_none() {
                 self.repair_repositories();
@@ -198,7 +216,10 @@ impl Ops {
         };
         std::thread::Builder::new()
             .name("repository-repair".into())
-            .spawn(move || repair_until(Instant::now() + REPAIR_TIME, &mut last_tried, behind))
+            .spawn({
+                let host = self.host.clone();
+                move || repair_until(&host, Instant::now() + REPAIR_TIME, &mut last_tried, behind)
+            })
             .inspect_err(|error| tracing::error!(%error, "cannot start the repair thread"))
             .ok()
     }
@@ -237,23 +258,21 @@ impl Ops {
 /// call continues after `last_tried`, so that slow ones do not shut out the
 /// others. Returns how many had no turn.
 fn repair_until(
+    host: &Host,
     deadline: Instant,
-    last_tried: &mut PathBuf,
-    mut behind: Vec<Arc<Repository>>,
+    last_tried: &mut String,
+    mut behind: Vec<String>,
 ) -> usize {
-    behind.sort_by_key(|repository| {
-        let path = repository.repo_dir();
-        (path <= last_tried.as_path(), path.to_path_buf())
-    });
+    behind.sort_by_key(|name| (*name <= *last_tried, name.clone()));
     let mut waiting = behind.iter();
     while Instant::now() < deadline {
         let Some(repository) = waiting.next() else {
             break;
         };
-        *last_tried = repository.repo_dir().to_path_buf();
-        if let Err(error) = repository.catch_up() {
+        last_tried.clone_from(repository);
+        if let Err(error) = host.catch_up(repository) {
             tracing::error!(
-                repository = %last_tried.display(),
+                %repository,
                 error = format!("{error:#}"),
                 "this repository takes no writes; reads and other repositories continue"
             );
@@ -491,7 +510,7 @@ mod tests {
             (
                 forge_harness(AuthMode::None),
                 "/repos/app/api",
-                "bucket/repos/app/index/heads.json",
+                "index/heads.json",
             ),
             (
                 single_harness(),
@@ -525,7 +544,10 @@ mod tests {
             harness.ops.probe_bucket().await;
             assert_eq!(get(router, "/readyz").await.0, StatusCode::OK);
 
-            let index = harness.dir.path().join(index);
+            let index = match &harness.ops.host {
+                Host::Forge(_) => harness.repository_dir("app").join(index),
+                Host::Single(_) => harness.dir.path().join(index),
+            };
             let hidden = index.with_extension("hidden");
             std::fs::rename(&index, &hidden).unwrap();
             assert_ne!(land().await.0, StatusCode::OK);
@@ -558,6 +580,18 @@ mod tests {
     }
 
     impl Harness {
+        /// The directory in the bucket of the only repository with this name.
+        fn repository_dir(&self, name: &str) -> std::path::PathBuf {
+            let start = format!("{name}@");
+            let mut dirs = std::fs::read_dir(self.dir.path().join("bucket/repos")).unwrap();
+            let found = dirs.find_map(|dir| {
+                let dir = dir.unwrap();
+                let name = dir.file_name().into_string().unwrap();
+                name.starts_with(&start).then(|| dir.path())
+            });
+            found.unwrap()
+        }
+
         /// Run one repair, and return how many repositories had no turn.
         fn repair(&self) -> Option<usize> {
             let repair = self.ops.repair_repositories()?;
@@ -582,25 +616,27 @@ mod tests {
             let save = r#"{"changes":[{"path":"a","action":"upsert","contentBase64":"YQ=="}]}"#;
             let saved = post("workspaces/w/snapshot", save).await;
             assert_eq!(saved.0, StatusCode::OK);
-            let index = format!("bucket/repos/{name}/index/heads.json");
-            std::fs::remove_file(harness.dir.path().join(index)).unwrap();
+            let index = harness.repository_dir(name).join("index/heads.json");
+            std::fs::remove_file(index).unwrap();
             let land = r#"{"source":"workspace:w","targetBookmark":"main"}"#;
             assert_ne!(post("land", land).await.0, StatusCode::OK);
         }
-        let mut behind = harness.ops.host.repositories_behind();
-        behind.sort_by_key(|repository| repository.repo_dir().to_path_buf());
-        let [a, b, c] = [0, 1, 2].map(|i| behind[i].repo_dir().to_path_buf());
+        let host = &harness.ops.host;
+        let [a, b, c] = ["a", "b", "c"].map(String::from);
+        let mut behind = host.repositories_behind();
+        behind.sort();
+        assert_eq!(behind, [a.clone(), b.clone(), c.clone()]);
         behind.reverse();
 
         // No time: nobody has a turn, and the place is kept.
         let mut last_tried = a.clone();
-        let no_turn = repair_until(Instant::now(), &mut last_tried, behind.clone());
+        let no_turn = repair_until(host, Instant::now(), &mut last_tried, behind.clone());
         assert_eq!((no_turn, &last_tried), (3, &a));
         // The turn goes round, and one that fails does not end it.
-        for (after, last) in [(&a, &a), (&b, &b), (&c, &c), (&PathBuf::new(), &c)] {
+        for (after, last) in [(&a, &a), (&b, &b), (&c, &c), (&String::new(), &c)] {
             let mut last_tried = after.clone();
             let deadline = Instant::now() + REPAIR_TIME;
-            let no_turn = repair_until(deadline, &mut last_tried, behind.clone());
+            let no_turn = repair_until(host, deadline, &mut last_tried, behind.clone());
             assert_eq!((no_turn, &last_tried), (0, last));
         }
 

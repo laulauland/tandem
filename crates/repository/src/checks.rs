@@ -1,17 +1,18 @@
 //! Durable CI checks keyed by jj Change ID.
 //!
-//! Each change's checks live at `checks/<change_id_hex>.json` in the bucket as
-//! a JSON map from check name to `CheckRun`. Keying by Change ID means a check
-//! survives a describe or rebase rewrite that changes only the commit ID.
+//! Each change's checks live at `checks/<change_id_hex>.json` in the bucket, by
+//! name. Keying by Change ID means a check survives a describe or rebase rewrite
+//! that changes only the commit ID.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use jj_lib::object_id::ObjectId as _;
 use jj_tandem_protocol::forge::{CheckRun, ForgeEvent, ListChecksResponse, ReportCheckRequest};
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::CasError;
+use serde::{Deserialize, Serialize};
 
 use crate::{InvalidRequest, Repository};
 
@@ -75,8 +76,31 @@ fn checks_key(change_id_hex: &str) -> String {
     format!("{CHECKS_KEY_PREFIX}{change_id_hex}.json")
 }
 
-fn decode_checks(bytes: &[u8], key: &str) -> Result<BTreeMap<String, CheckRun>> {
-    serde_json::from_slice(bytes).with_context(|| format!("decode checks metadata {key}"))
+#[derive(Default, Serialize, Deserialize)]
+struct StoredChecks {
+    /// Grows with each write. Without it, the object could get its old bytes
+    /// back, and a late write that expects them would replace a newer result.
+    revision: u64,
+    checks: BTreeMap<String, CheckRun>,
+}
+
+fn decode_checks(bytes: &[u8], key: &str) -> Result<StoredChecks> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Current(StoredChecks),
+        V0_5(BTreeMap<String, CheckRun>),
+    }
+    let stored = serde_json::from_slice(bytes);
+    Ok(
+        match stored.with_context(|| format!("decode checks metadata {key}"))? {
+            Stored::Current(stored) => stored,
+            Stored::V0_5(checks) => StoredChecks {
+                revision: 0,
+                checks,
+            },
+        },
+    )
 }
 
 impl Repository {
@@ -98,58 +122,39 @@ impl Repository {
         };
         let key = checks_key(&change_id);
 
-        if self.bucket_conditional_put {
-            let mut written = false;
-            for attempt in 1..=MAX_CAS_ATTEMPTS {
-                let (mut checks, expected_etag) = match self
-                    .bucket
-                    .get_with_etag(&key)
-                    .with_context(|| format!("read checks metadata {key}"))?
-                {
-                    Some((bytes, etag)) => (decode_checks(&bytes, &key)?, Some(etag)),
-                    None => (BTreeMap::new(), None),
-                };
-                checks.insert(name.clone(), check.clone());
-                let data = serde_json::to_vec_pretty(&checks).context("encode checks metadata")?;
-                match self
-                    .bucket
-                    .compare_and_put(&key, &data, expected_etag.as_deref())
-                {
-                    Ok(_) => {
-                        written = true;
-                        break;
-                    }
-                    Err(CasError::Conflict) => {
-                        if attempt == MAX_CAS_ATTEMPTS {
-                            break;
-                        }
-                    }
-                    Err(CasError::Other(err)) => {
-                        return Err(err.context(format!("write checks metadata {key}")));
-                    }
-                }
-            }
-            if !written {
-                bail!("write checks metadata {key}: lost {MAX_CAS_ATTEMPTS} conditional-put races");
-            }
-        } else {
-            let _guard = self
-                .checks_lock
-                .lock()
-                .map_err(|err| anyhow!("checks lock: {err}"))?;
-            let mut checks = match self
+        let mut written = false;
+        for attempt in 1..=MAX_CAS_ATTEMPTS {
+            let (mut stored, expected_etag) = match self
                 .bucket
-                .get(&key)
+                .get_with_etag(&key)
                 .with_context(|| format!("read checks metadata {key}"))?
             {
-                Some(bytes) => decode_checks(&bytes, &key)?,
-                None => BTreeMap::new(),
+                Some((bytes, etag)) => (decode_checks(&bytes, &key)?, Some(etag)),
+                None => (StoredChecks::default(), None),
             };
-            checks.insert(name.clone(), check.clone());
-            let data = serde_json::to_vec_pretty(&checks).context("encode checks metadata")?;
-            self.bucket
-                .put_overwrite(&key, &data)
-                .with_context(|| format!("write checks metadata {key}"))?;
+            stored.revision += 1;
+            stored.checks.insert(name.clone(), check.clone());
+            let data = serde_json::to_vec_pretty(&stored).context("encode checks metadata")?;
+            match self
+                .bucket
+                .compare_and_put(&key, &data, expected_etag.as_deref())
+            {
+                Ok(_) => {
+                    written = true;
+                    break;
+                }
+                Err(CasError::Conflict) => {
+                    if attempt == MAX_CAS_ATTEMPTS {
+                        break;
+                    }
+                }
+                Err(CasError::Other(err)) => {
+                    return Err(err.context(format!("write checks metadata {key}")));
+                }
+            }
+        }
+        if !written {
+            bail!("write checks metadata {key}: lost {MAX_CAS_ATTEMPTS} conditional-put races");
         }
 
         let _ = self.forge_events.send(ForgeEvent::CheckUpdated {
@@ -197,7 +202,7 @@ impl Repository {
                 .get(&key)
                 .with_context(|| format!("read checks metadata {key}"))?
             {
-                checks.extend(decode_checks(&bytes, &key)?.into_values());
+                checks.extend(decode_checks(&bytes, &key)?.checks.into_values());
             }
         } else {
             let keys = self
@@ -218,7 +223,7 @@ impl Repository {
                 else {
                     continue;
                 };
-                checks.extend(decode_checks(&bytes, &key)?.into_values());
+                checks.extend(decode_checks(&bytes, &key)?.checks.into_values());
             }
         }
 
@@ -330,6 +335,57 @@ mod tests {
     }
 
     #[test]
+    fn a_late_result_cannot_replace_the_result_of_a_new_run() {
+        let root = TestTempDir::new("late-check");
+        let repo = open_repo(
+            &test_settings(),
+            root.path().join("repo"),
+            &bucket_spec(root.path()),
+        );
+        let write = |status| {
+            repo.report_check_sync(report("lint", "aa", "bb", status), "ci".into())
+                .unwrap()
+        };
+        let key = checks_key("aa");
+        // Again when the clock goes to the next second in between.
+        for _ in 0..5 {
+            let first = write(CheckStatus::Queued);
+            let (_, etag) = repo.bucket.get_with_etag(&key).unwrap().unwrap();
+            write(CheckStatus::Running);
+            if first.updated_at != write(CheckStatus::Queued).updated_at {
+                continue;
+            }
+            let late = repo.bucket.compare_and_put(&key, b"late", Some(&etag));
+            assert!(matches!(late, Err(CasError::Conflict)), "{late:?}");
+            return;
+        }
+        panic!("no three reports in the same second");
+    }
+
+    #[test]
+    fn checks_of_v0_5_0_stay_and_accept_new_ones() {
+        let root = TestTempDir::new("old-checks");
+        let spec = bucket_spec(root.path());
+        let repo = open_repo(&test_settings(), root.path().join("repo"), &spec);
+        let check = |name: &str| {
+            let check = report(name, "aa", "bb", CheckStatus::Passed);
+            repo.report_check_sync(check, "ci".into()).unwrap()
+        };
+        // The names of the fields of the new object are possible check names.
+        let old = BTreeMap::from(["checks", "revision"].map(|name| (name, check(name))));
+        let old = serde_json::to_vec_pretty(&old).unwrap();
+        repo.bucket.put_overwrite(&checks_key("aa"), &old).unwrap();
+        check("lint");
+        let mut names: Vec<_> = repo
+            .list_checks_sync(Some("aa"), None, None)
+            .unwrap()
+            .checks;
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<_> = names.iter().map(|check| &check.name[..]).collect();
+        assert_eq!(names, ["checks", "lint", "revision"]);
+    }
+
+    #[test]
     fn reporting_status_transitions_keeps_sibling_checks() {
         let settings = test_settings();
         let root = TestTempDir::new("transitions");
@@ -418,8 +474,7 @@ mod tests {
             .get(&key)
             .expect("read bucket key")
             .expect("key exists");
-        let map: BTreeMap<String, CheckRun> =
-            serde_json::from_slice(&stored).expect("decode bucket json");
+        let map = decode_checks(&stored, &key).unwrap().checks;
         assert_eq!(map.len(), 2);
         assert_eq!(map["lint"].status, CheckStatus::Passed);
         assert_eq!(map["unit"].status, CheckStatus::Queued);

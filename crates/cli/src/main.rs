@@ -2410,9 +2410,6 @@ fn run_status(json: bool, control_socket: Option<&str>) -> ExitCode {
                 println!("  Version:  {}", status.version);
                 if let Some(bucket) = status.bucket.as_ref() {
                     println!("  Bucket:   {} ({})", bucket.location, bucket.backend);
-                    if !bucket.conditional_put {
-                        println!("  Bucket warning: no conditional puts; single writer only");
-                    }
                     if bucket.materialized || bucket.replayed_entries > 0 {
                         let verb = if bucket.materialized {
                             "Materialized"
