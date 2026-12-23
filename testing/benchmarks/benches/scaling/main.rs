@@ -10,6 +10,11 @@
 //! | `TANDEM_BENCH_BIN` | binary under test (default: a release build) |
 //! | `TANDEM_BENCH_BACKENDS` | list of `directory`, `latency`, `s3` |
 //! | `TANDEM_BENCH_BUCKET_RTT_MS` | delay per bucket request for `latency` (default 20) |
+//! | `TANDEM_BENCH_FLEET_AGENTS` | writers (100, including four daemons, minimum 4) |
+//! | `TANDEM_BENCH_FLEET_REPOS` | repositories sharing the host (1) |
+//! | `TANDEM_BENCH_FLEET_SECS` | measurement time (60) after one warm-up save per writer |
+//! | `TANDEM_BENCH_FLEET_RATE` | operations/s across all writers (0 = closed loop) |
+//! | `TANDEM_BENCH_FLEET_SEED` | workload seed (42) |
 //! | `TANDEM_BENCH_PUBLISH_SECS` | time per publisher count (default 10) |
 //! | `TANDEM_TEST_S3_BUCKET` | real bucket for the `s3` backend |
 //! | `TANDEM_BENCH_OUTPUT_DIR` | absolute output directory |
@@ -20,6 +25,7 @@
 #[path = "../bench_support.rs"]
 mod bench_support;
 mod doubles;
+mod fleet;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +55,7 @@ use tempfile::TempDir;
 
 const FILE_BYTES: usize = 1024;
 const SEED_CHUNK: usize = 1000;
-const RETRY_PAUSE: Duration = Duration::from_millis(20);
+use doubles::RETRY_PAUSE;
 /// A host that refuses one change for this long is broken, not busy.
 const RETRY_LIMIT: Duration = Duration::from_secs(300);
 
@@ -66,12 +72,13 @@ fn main() -> Result<()> {
             "directory,latency".into()
         }
     });
-    type Scenario = fn(&Host) -> Result<Value>;
-    let scenarios: [(&str, Scenario); 4] = [
-        ("land", land),
-        ("publishers", publishers),
-        ("compaction", compaction),
-        ("clone", clone),
+    type Scenario = fn(&mut Host) -> Result<Value>;
+    let scenarios: [(&str, Scenario); 5] = [
+        ("land", |host| land(host)),
+        ("publishers", |host| publishers(host)),
+        ("compaction", |host| compaction(host)),
+        ("clone", |host| clone(host)),
+        ("fleet", fleet::run),
     ];
     for name in &wanted {
         ensure!(
@@ -84,12 +91,16 @@ fn main() -> Result<()> {
             if !wanted.is_empty() && !wanted.iter().any(|wanted| wanted == name) {
                 continue;
             }
+            if *name == "fleet" && backend == "s3" {
+                eprintln!("Skipping fleet, which crash-tests only local buckets");
+                continue;
+            }
             eprintln!("── {name} / {backend}");
             // A process per scenario: no scenario inherits a warm cache or a
             // resident engine from the one before it.
-            let host = Host::start(backend)?;
+            let mut host = Host::start(backend, *name == "fleet")?;
             let started = Instant::now();
-            let result = run(&host).with_context(|| format!("{name} on {backend}"))?;
+            let result = run(&mut host).with_context(|| format!("{name} on {backend}"))?;
             let report = json!({
                 "scenario": name,
                 "backend": backend,
@@ -120,6 +131,7 @@ struct Host {
     root: TempDir,
     origin: String,
     http: Client,
+    command: Command,
     child: Child,
     bucket: Bucket,
 }
@@ -132,7 +144,7 @@ impl Drop for Host {
 }
 
 impl Host {
-    fn start(backend: &str) -> Result<Self> {
+    fn start(backend: &str, fleet: bool) -> Result<Self> {
         let root = TempDir::new()?;
         let (bucket, spec) = match backend {
             "directory" => {
@@ -154,21 +166,28 @@ impl Host {
             }
             other => bail!("unknown backend {other}"),
         };
-        let home = isolated_home(root.path())?;
+        let disk = root.path().join("disk");
+        let home = isolated_home(&disk)?;
         let addr = free_addr()?;
         let mut command = Command::new(tandem_bin_path());
         command
             .args(["serve", "--auth", "none", "--listen", &addr, "--repo"])
-            .arg(root.path().join("cache"))
-            .args(["--bucket", &spec, "--log-level", "error"])
+            .arg(disk.join("cache"))
+            .args(["--bucket", &spec])
             // The scenario decides when compaction runs, not a timer.
             .args(["--compact-interval-secs", "0"])
             .args(["--mirror-interval-secs", "0"]);
         isolate_env(&mut command, &home);
-        let child = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        command.stdout(Stdio::null());
+        if fleet {
+            command
+                .env("TANDEM_STATE_DIR", disk.join("state"))
+                .args(["--log-level", "debug", "--log-format", "json"])
+                .stderr(fs::File::create(root.path().join("server.log"))?);
+        } else {
+            command.args(["--log-level", "error"]).stderr(Stdio::null());
+        }
+        let child = command.spawn()?;
         let mut host = Self {
             root,
             origin: format!("http://{addr}"),
@@ -176,6 +195,7 @@ impl Host {
                 .no_proxy()
                 .timeout(Duration::from_secs(600))
                 .build()?,
+            command,
             child,
             bucket,
         };

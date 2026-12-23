@@ -24,6 +24,8 @@ use axum::Router;
 use futures::TryStreamExt as _;
 use serde::Serialize;
 
+pub const RETRY_PAUSE: Duration = Duration::from_millis(20);
+
 #[derive(Default)]
 struct Counters {
     requests: AtomicU64,
@@ -249,6 +251,7 @@ fn precondition_holds(headers: &HeaderMap, current: Option<&str>) -> bool {
 // ─── Client to server ────────────────────────────────────────────────────────
 
 struct ProxyState {
+    refusals: Option<Mutex<BTreeMap<u16, u64>>>,
     counters: Counters,
     target: String,
     http: reqwest::Client,
@@ -262,8 +265,21 @@ pub struct ClientProxy {
 
 impl ClientProxy {
     pub fn start(target: &str, rtt: Duration) -> Result<Self> {
+        Self::new(target, rtt, false)
+    }
+
+    pub fn fleet(target: &str) -> Result<Self> {
+        Self::new(target, Duration::ZERO, true)
+    }
+
+    pub fn take_refusals(&self) -> BTreeMap<u16, u64> {
+        std::mem::take(&mut *self.state.refusals.as_ref().unwrap().lock().unwrap())
+    }
+
+    fn new(target: &str, rtt: Duration, retry: bool) -> Result<Self> {
         let runtime = runtime()?;
         let state = Arc::new(ProxyState {
+            refusals: retry.then(Mutex::default),
             counters: Counters::default(),
             target: target.to_string(),
             http: reqwest::Client::builder().no_proxy().build()?,
@@ -292,15 +308,35 @@ async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Resp
     state.counters.admit(&body).await;
     let mut headers = parts.headers;
     strip_hop_headers(&mut headers);
-    let sent = state
+    // Retry at the wire so native daemon attempts are visible too. A CAS
+    // conflict goes back to jj, which owns the new operation and version.
+    let request = state
         .http
         .request(parts.method, format!("{}{}", state.target, parts.uri))
         .headers(headers)
-        .body(body)
-        .send()
-        .await;
-    let Ok(answer) = sent else {
-        return StatusCode::BAD_GATEWAY.into_response();
+        .body(body);
+    let answer = loop {
+        let Ok(answer) = request.try_clone().expect("buffered body").send().await else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let Some(counts) = &state.refusals else {
+            break answer;
+        };
+        let status = answer.status();
+        if status.is_client_error() || status.is_server_error() {
+            *counts.lock().unwrap().entry(status.as_u16()).or_default() += 1;
+        }
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            break answer;
+        }
+        let delay = answer
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(RETRY_PAUSE);
+        drop(answer);
+        tokio::time::sleep(delay).await;
     };
     let status = answer.status();
     let mut headers = answer.headers().clone();
@@ -329,4 +365,41 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
     ] {
         headers.remove(name);
     }
+}
+
+#[test]
+fn fleet_replays_the_same_body_and_leaves_cas_conflicts_to_the_caller() -> Result<()> {
+    let rt = runtime()?;
+    let attempts = Arc::new(AtomicU64::new(0));
+    let router = Router::new().fallback(move |headers: HeaderMap, body: Bytes| {
+        let n = attempts.fetch_add(1, Ordering::Relaxed);
+        async move {
+            if headers[header::IF_MATCH] != "v7" || body != b"prepared\0bytes"[..] {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if n == 0 {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                )
+                    .into_response()
+            } else {
+                StatusCode::PRECONDITION_FAILED.into_response()
+            }
+        }
+    });
+    let proxy = ClientProxy::fleet(&spawn(&rt, router)?)?;
+    let start = std::time::Instant::now();
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(&proxy.origin)
+        .header(header::IF_MATCH, "v7")
+        .body("prepared\0bytes")
+        .send()?;
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(proxy.take_refusals(), BTreeMap::from([(503, 1), (412, 1)]));
+    assert!(proxy.take_refusals().is_empty());
+    Ok(())
 }
