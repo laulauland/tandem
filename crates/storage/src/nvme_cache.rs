@@ -1,14 +1,22 @@
 //! Bounded local NVMe LRU cache for immutable objects.
+//!
+//! File work is done without a lock, so one slow read does not stop the others.
+//! The files take no more than [`book`] counts, and that is within the limit but
+//! for the files that are being removed. On disk this can add one file for each
+//! thread that removes files at that moment. A file that cannot be removed goes
+//! on to count, and what needed its room is not cached.
+
+mod book;
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use self::book::{Book, Key};
 use crate::metrics::CacheMetrics;
 
 pub const NVME_CACHE_MAX_BYTES_ENV: &str = "TANDEM_NVME_CACHE_MAX_BYTES";
@@ -16,8 +24,6 @@ pub const DEFAULT_NVME_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const NVME_CACHE_MAGIC: &[u8; 8] = b"TDMNVM02";
 const HEADER_LEN: usize = 8 + 16;
-
-type Key = (u8, Vec<u8>);
 
 pub fn max_bytes_from_env() -> u64 {
     match std::env::var(NVME_CACHE_MAX_BYTES_ENV) {
@@ -57,28 +63,14 @@ pub struct NvmeCacheStats {
     pub evictions: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CacheEntry {
-    last_used: u64,
-    file_size: u64,
-}
-
-#[derive(Default)]
-struct Inner {
-    entries: HashMap<Key, CacheEntry>,
-    access_seq: u64,
-    hits: u64,
-    misses: u64,
-    evictions: u64,
-}
-
 pub struct NvmeCache {
     root: PathBuf,
     max_bytes: u64,
-    inner: Mutex<Inner>,
-    /// Changes only under the lock of `inner`. It is outside, because that lock
-    /// is held during file reads and a scrape must not wait for a disk.
-    used_bytes: AtomicU64,
+    /// Never held during file work.
+    book: Mutex<Book>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
     metrics: CacheMetrics,
 }
 
@@ -248,218 +240,181 @@ impl NvmeCache {
         found: Vec<(PathBuf, Key, u64, SystemTime)>,
         metrics: CacheMetrics,
     ) -> Result<Self> {
-        let mut inner = Inner::default();
-        let mut used_bytes = 0;
-        for (path, key, size, _modified) in found {
-            if inner.entries.contains_key(&key) {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-            inner.access_seq += 1;
-            inner.entries.insert(
-                key,
-                CacheEntry {
-                    last_used: inner.access_seq,
-                    file_size: size,
-                },
-            );
-            used_bytes += size;
+        let mut book = Book::new(max_bytes);
+        for (_path, key, size, _modified) in found {
+            book.found(key, size);
         }
+        let victims = book.shrink();
         let cache = Self {
             root,
             max_bytes,
-            inner: Mutex::new(inner),
-            used_bytes: AtomicU64::new(used_bytes),
+            book: Mutex::new(book),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
             metrics,
         };
-        {
-            let mut guard = cache.lock_inner();
-            cache.evict_lru_excluding(&mut guard, None);
+        for victim in &victims {
+            cache.evict(cache.busy(victim));
         }
         Ok(cache)
     }
 
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Local disk in use. It never waits for a cache operation.
+    /// Local disk in use.
     pub fn used_bytes(&self) -> u64 {
-        self.used_bytes.load(Ordering::Relaxed)
+        self.book().used_bytes()
     }
 
     pub fn get(&self, kind: u8, id: &[u8]) -> Option<Vec<u8>> {
+        let payload = self.read(kind, id);
+        let (count, metric) = match &payload {
+            Some(_) => (&self.hits, &self.metrics.hits),
+            None => (&self.misses, &self.metrics.misses),
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        metric.inc();
+        payload
+    }
+
+    fn read(&self, kind: u8, id: &[u8]) -> Option<Vec<u8>> {
         let key = (kind, id.to_vec());
-        let mut inner = self.lock_inner();
-        if !inner.entries.contains_key(&key) {
-            inner.misses += 1;
-            self.metrics.misses.inc();
-            return None;
-        }
-        let path = path_for(&self.root, kind, id);
-        let payload = match fs::read(&path) {
-            Ok(bytes) => validate_file(kind, id, &bytes).map(|payload| payload.to_vec()),
-            Err(_) => None,
-        };
-        let Some(payload) = payload else {
-            if let Err(err) = fs::remove_file(&path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to remove corrupt NVMe cache file"
-                    );
-                }
+        let edition = self.book().find(&key)?;
+        // An eviction can remove the file now, and a put can write it again. An
+        // id has only one content, so whatever passes the check is right.
+        if let Ok(mut bytes) = fs::read(path_for(&self.root, kind, id)) {
+            if validate_file(kind, id, &bytes).is_some() {
+                bytes.drain(..HEADER_LEN);
+                return Some(bytes);
             }
-            if let Some(entry) = inner.entries.remove(&key) {
-                self.used_bytes
-                    .fetch_sub(entry.file_size, Ordering::Relaxed);
-            }
-            inner.misses += 1;
-            self.metrics.misses.inc();
-            return None;
-        };
-        inner.access_seq += 1;
-        let sequence = inner.access_seq;
-        if let Some(entry) = inner.entries.get_mut(&key) {
-            entry.last_used = sequence;
         }
-        inner.hits += 1;
-        self.metrics.hits.inc();
-        Some(payload)
+        let is_mine = self.book().reject(&key, edition);
+        if is_mine {
+            self.remove(self.busy(&key));
+        }
+        None
     }
 
     pub fn put(&self, kind: u8, id: &[u8], data: &[u8]) {
-        if id.is_empty() || self.max_bytes == 0 {
+        if id.is_empty() {
             return;
         }
-        let Some(encoded_len) = (HEADER_LEN as u64).checked_add(data.len() as u64) else {
-            return;
-        };
-        if encoded_len > self.max_bytes {
-            return;
-        }
-
         let key = (kind, id.to_vec());
+        let size = (HEADER_LEN + data.len()) as u64;
+        let Some(victims) = self.book().begin_write(&key, size) else {
+            return;
+        };
+        let writing = self.busy(&key);
+        let victims: Vec<_> = victims.iter().map(|key| self.busy(key)).collect();
+        if !victims.into_iter().all(|victim| self.evict(victim)) {
+            return;
+        }
         let path = path_for(&self.root, kind, id);
-        let mut inner = self.lock_inner();
-        if inner.entries.contains_key(&key) && path.exists() {
-            inner.access_seq += 1;
-            let sequence = inner.access_seq;
-            if let Some(entry) = inner.entries.get_mut(&key) {
-                entry.last_used = sequence;
-            }
-            return;
-        }
-        if let Some(old) = inner.entries.remove(&key) {
-            self.used_bytes.fetch_sub(old.file_size, Ordering::Relaxed);
-        }
-
-        let mut encoded = Vec::with_capacity(encoded_len as usize);
-        encoded.extend_from_slice(NVME_CACHE_MAGIC);
-        encoded.extend_from_slice(&checksum(kind, id, data));
-        encoded.extend_from_slice(data);
-
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if let Err(err) = fs::create_dir_all(parent) {
-            tracing::warn!(
-                path = %parent.display(),
-                error = %err,
-                "failed to create NVMe cache shard directory"
-            );
-            return;
-        }
-        let Some(file_name) = path.file_name() else {
-            return;
-        };
-        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-        let serial = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(
-            "{}.tmp-{}-{serial}",
-            file_name.to_string_lossy(),
-            std::process::id()
-        ));
-        if let Err(err) = fs::write(&tmp, &encoded) {
-            tracing::warn!(
-                path = %tmp.display(),
-                error = %err,
-                "failed to write NVMe cache file"
-            );
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        if let Err(err) = fs::rename(&tmp, &path) {
+        let written = write_file(&path, kind, id, data);
+        writing.finish(written.is_ok());
+        if let Err(err) = &written {
             tracing::warn!(
                 path = %path.display(),
-                error = %err,
-                "failed to publish NVMe cache file"
+                error = %format!("{err:#}"),
+                "failed to write NVMe cache file"
             );
-            let _ = fs::remove_file(&tmp);
-            return;
         }
-
-        inner.access_seq += 1;
-        let sequence = inner.access_seq;
-        let file_size = encoded.len() as u64;
-        inner.entries.insert(
-            key.clone(),
-            CacheEntry {
-                last_used: sequence,
-                file_size,
-            },
-        );
-        self.used_bytes.fetch_add(file_size, Ordering::Relaxed);
-        self.evict_lru_excluding(&mut inner, Some(&key));
     }
 
-    fn evict_lru_excluding(&self, inner: &mut Inner, exclude: Option<&Key>) {
-        while self.used_bytes() > self.max_bytes {
-            let candidate = inner
-                .entries
-                .iter()
-                .filter(|entry| match exclude {
-                    Some(excluded) => entry.0 != excluded,
-                    None => true,
-                })
-                .min_by_key(|entry| entry.1.last_used)
-                .map(|entry| entry.0.clone());
-            let Some(key) = candidate else { break };
-            if let Some(entry) = inner.entries.remove(&key) {
-                self.used_bytes
-                    .fetch_sub(entry.file_size, Ordering::Relaxed);
-                let path = path_for(&self.root, key.0, &key.1);
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            error = %err,
-                            "failed to delete evicted NVMe cache file"
-                        );
-                    }
-                }
-                inner.evictions += 1;
-                self.metrics.evictions.inc();
-            }
+    /// The book said that the caller has to work on the file of `key`.
+    fn busy<'a>(&'a self, key: &'a Key) -> Busy<'a> {
+        Busy {
+            cache: self,
+            key,
+            ok: false,
         }
+    }
+
+    fn evict(&self, victim: Busy) -> bool {
+        let is_gone = self.remove(victim);
+        if is_gone {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            self.metrics.evictions.inc();
+        }
+        is_gone
+    }
+
+    /// Remove a file that the book gave up. `false` if it is still there.
+    fn remove(&self, file: Busy) -> bool {
+        let path = path_for(&self.root, file.key.0, &file.key.1);
+        let error = match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Some(error),
+            _ => None,
+        };
+        file.finish(error.is_none());
+        if let Some(error) = &error {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to remove NVMe cache file"
+            );
+        }
+        error.is_none()
     }
 
     pub fn stats(&self) -> NvmeCacheStats {
-        let inner = self.lock_inner();
+        let book = self.book();
         NvmeCacheStats {
             max_bytes: self.max_bytes,
-            used_bytes: self.used_bytes(),
-            entries: inner.entries.len(),
-            hits: inner.hits,
-            misses: inner.misses,
-            evictions: inner.evictions,
+            used_bytes: book.used_bytes(),
+            entries: book.entries(),
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Work on the file of a key. It failed if nobody says how it ended, so that
+/// neither an early return nor a panic leaves the key busy.
+struct Busy<'a> {
+    cache: &'a NvmeCache,
+    key: &'a Key,
+    ok: bool,
+}
+
+impl Busy<'_> {
+    fn finish(mut self, ok: bool) {
+        self.ok = ok;
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.cache.book().finish(self.key, self.ok);
+    }
+}
+
+/// A reader sees the whole file or none.
+fn write_file(path: &Path, kind: u8, id: &[u8], data: &[u8]) -> Result<()> {
+    let mut encoded = Vec::with_capacity(HEADER_LEN + data.len());
+    encoded.extend_from_slice(NVME_CACHE_MAGIC);
+    encoded.extend_from_slice(&checksum(kind, id, data));
+    encoded.extend_from_slice(data);
+
+    let parent = path.parent().context("a cache file has a directory")?;
+    let file_name = path.file_name().context("a cache file has a name")?;
+    fs::create_dir_all(parent).context("create the shard directory")?;
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp-{}-{serial}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = fs::write(&tmp, &encoded).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.context("write the file")
 }
 
 #[cfg(test)]
@@ -488,13 +443,148 @@ mod tests {
         assert_eq!(host.evictions.get(), 2);
     }
 
+    /// A pipe stands for a file on a slow disk: the read lasts until somebody
+    /// writes into it.
+    #[cfg(unix)]
     #[test]
-    fn the_size_is_readable_while_a_cache_operation_holds_the_lock() {
+    fn a_slow_read_does_not_stop_other_work() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let tmp = tempfile::tempdir().unwrap();
-        let cache = NvmeCache::open(tmp.path(), 1024, CacheMetrics::default()).unwrap();
-        cache.put(1, b"a", &[b'a'; 100]);
-        let _busy = cache.lock_inner();
-        assert_eq!(cache.used_bytes(), encoded_size(100));
+        let limit = encoded_size(100) * 2;
+        let cache = NvmeCache::open(tmp.path(), limit, CacheMetrics::default()).unwrap();
+        cache.put(1, b"slow", &[b's'; 100]);
+        let path = path_for(tmp.path(), 1, b"slow");
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that lives until the call returns.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| cache.get(1, b"slow"));
+            // Opens only when the reader is there. Do not block on that: a cache
+            // that reads no file must fail this test, not hang it.
+            let mut open = fs::OpenOptions::new();
+            open.write(true).custom_flags(libc::O_NONBLOCK);
+            let mut pipe = loop {
+                match open.open(&path) {
+                    Ok(pipe) => break pipe,
+                    Err(err) => assert_eq!(err.raw_os_error(), Some(libc::ENXIO)),
+                }
+                assert!(!slow.is_finished(), "nobody reads the file");
+                std::thread::yield_now();
+            };
+            let (done, finished) = mpsc::channel();
+            let cache = &cache;
+            scope.spawn(move || {
+                cache.put(1, b"other", &[b'o'; 100]);
+                let other = cache.get(1, b"other");
+                // This one evicts the file that is being read.
+                cache.put(1, b"third", &[b't'; 100]);
+                let _ = done.send((other, cache.used_bytes()));
+            });
+            let others = finished.recv_timeout(Duration::from_secs(20));
+            std::io::Write::write_all(&mut pipe, &bytes).unwrap();
+            drop(pipe);
+            assert_eq!(slow.join().unwrap().unwrap(), [b's'; 100]);
+            let (other, used) = others.expect("the other work waited for the slow read");
+            assert_eq!(other.unwrap(), [b'o'; 100]);
+            assert_eq!(used, limit);
+        });
+        assert!(!path.exists(), "a read of the pipe would never end");
+        assert!(cache.get(1, b"slow").is_none());
+    }
+
+    #[test]
+    fn threads_get_the_right_bytes_and_leave_no_unknown_file() {
+        const IDS: u8 = 40;
+        let data = |id: u8| vec![id; 50 + 7 * usize::from(id)];
+        let tmp = tempfile::tempdir().unwrap();
+        let limit = 3000;
+        let cache = NvmeCache::open(tmp.path(), limit, CacheMetrics::default()).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..8u32 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let mut random = 0x9e37_79b9 + thread;
+                    for _ in 0..2000 {
+                        random ^= random << 13;
+                        random ^= random >> 17;
+                        random ^= random << 5;
+                        let id = (random >> 8) as u8 % IDS;
+                        match cache.get(1, &[id, id]) {
+                            Some(bytes) => assert_eq!(bytes, data(id)),
+                            None => cache.put(1, &[id, id], &data(id)),
+                        }
+                        // Each of the others can be removing files.
+                        assert!(cache.used_bytes() <= limit + 8 * encoded_size(323));
+                    }
+                });
+            }
+        });
+        let stats = cache.stats();
+        assert!(stats.evictions > 0 && stats.hits > 0);
+        assert!(stats.used_bytes <= limit);
+        let shards = fs::read_dir(tmp.path().join("1")).unwrap();
+        let files: Vec<u64> = shards
+            .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .collect();
+        assert_eq!(files.len(), stats.entries);
+        assert_eq!(files.iter().sum::<u64>(), stats.used_bytes);
+    }
+
+    /// The directory lets nobody remove a file, but it takes a new one: the
+    /// file is a directory with something in it.
+    #[test]
+    fn a_file_that_cannot_be_removed_goes_on_to_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limit = encoded_size(1) * 2;
+        let cache = NvmeCache::open(tmp.path(), limit, CacheMetrics::default()).unwrap();
+        cache.put(1, b"a", b"a");
+        cache.put(1, b"b", b"b");
+        let stuck = path_for(tmp.path(), 1, b"a");
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir_all(stuck.join("in the way")).unwrap();
+
+        cache.put(1, b"c", b"c");
+        assert!(!path_for(tmp.path(), 1, b"c").exists());
+        let stats = cache.stats();
+        assert_eq!((stats.used_bytes, stats.evictions), (limit, 0));
+        // It does not stop the cache: the next write takes the place of another.
+        cache.put(1, b"c", b"c");
+        assert_eq!(cache.get(1, b"c").unwrap(), b"c");
+        assert!(cache.get(1, b"b").is_none());
+        let stats = cache.stats();
+        assert_eq!((stats.used_bytes, stats.evictions), (limit, 1));
+    }
+
+    #[test]
+    fn a_failed_or_interrupted_write_can_be_repeated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limit = encoded_size(1);
+        let cache = NvmeCache::open(tmp.path(), limit, CacheMetrics::default()).unwrap();
+        let obstacle = tmp.path().join("1");
+        fs::write(&obstacle, []).unwrap();
+        cache.put(1, b"a", b"x");
+        assert_eq!(cache.used_bytes(), 0);
+
+        let key = (1, b"a".to_vec());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_eq!(cache.book().begin_write(&key, limit), Some(vec![]));
+            let _writing = cache.busy(&key);
+            panic!("in the middle of a write");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(cache.used_bytes(), 0);
+
+        fs::remove_file(obstacle).unwrap();
+        cache.put(1, b"a", b"x");
+        assert_eq!(cache.get(1, b"a").unwrap(), b"x");
     }
 
     #[test]
