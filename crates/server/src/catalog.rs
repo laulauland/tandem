@@ -2,13 +2,14 @@
 //! compare-and-swap.
 //!
 //! [`Catalog`] is a value with pure edits. [`CatalogStore`] reads it from the
-//! bucket and writes it back.
+//! bucket and writes it back. Only the active server writes it, so that server
+//! knows the present version without a read.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{bail, Context, Result};
+use jj_tandem_storage::guard::Guard;
 use jj_tandem_storage::{CasError, ObjectStore};
 use serde::{Deserialize, Serialize};
 
@@ -193,73 +194,100 @@ impl Catalog {
 
 pub(crate) struct CatalogStore {
     bucket: Arc<dyn ObjectStore>,
+    /// No other server writes the catalog while this one is open.
+    guard: Guard,
     writing: Mutex<()>,
-    /// False while the bucket can still apply a write that this server does not
-    /// know the result of: one of an earlier server at the start, or one of our
-    /// own that failed. Such a write could, for example, delete a repository
-    /// that got publishes since then. A new version of the object ends that, so
-    /// the store makes one before it trusts what it reads.
-    settled: AtomicBool,
+    /// The version in the bucket. `None` while the bucket can still apply a
+    /// write that this server does not know the result of: one of an earlier
+    /// server at the start, or one of our own that failed. Such a write could,
+    /// for example, delete a repository that got publishes since then. A new
+    /// version of the object ends that, so the store makes one before it trusts
+    /// what it reads.
+    known: RwLock<Option<Version>>,
+}
+
+#[derive(Clone)]
+struct Version {
+    catalog: Arc<Catalog>,
+    etag: String,
 }
 
 impl CatalogStore {
-    pub fn new(bucket: Arc<dyn ObjectStore>) -> Self {
+    /// `guard` is the one of `bucket`.
+    pub fn new(bucket: Arc<dyn ObjectStore>, guard: Guard) -> Self {
         Self {
             bucket,
+            guard,
             writing: Mutex::new(()),
-            settled: AtomicBool::new(false),
+            known: RwLock::new(None),
         }
     }
 
-    pub fn read(&self) -> Result<Catalog> {
-        if self.settled.load(Ordering::Acquire) {
-            return Ok(self.load()?.0);
+    /// This needs the bucket only after a start or a write that failed.
+    pub fn read(&self) -> Result<Arc<Catalog>> {
+        if let Some(version) = self.known() {
+            self.guard.check()?;
+            return Ok(version.catalog);
         }
-        self.update(|catalog| catalog.clone())
+        Ok(self.write(|_| ())?.1)
     }
 
     /// Apply `edit` to the present catalog. It runs again after a conflict.
-    pub fn update<T>(&self, mut edit: impl FnMut(&mut Catalog) -> T) -> Result<T> {
+    pub fn update<T>(&self, edit: impl FnMut(&mut Catalog) -> T) -> Result<T> {
+        Ok(self.write(edit)?.0)
+    }
+
+    fn write<T>(&self, mut edit: impl FnMut(&mut Catalog) -> T) -> Result<(T, Arc<Catalog>)> {
         let _writing = self
             .writing
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         for _ in 0..MAX_ATTEMPTS {
-            let (present, etag) = self.load()?;
-            let mut next = present.clone();
+            let known = self.known();
+            let is_known = known.is_some();
+            let (present, etag) = match known {
+                Some(version) => (version.catalog, Some(version.etag)),
+                None => self.load()?,
+            };
+            let mut next = Catalog::clone(&present);
             if present.revision == 0 {
                 next.retained = self.find_retained(&present)?;
             }
             let answer = edit(&mut next);
-            if next == present && self.settled.load(Ordering::Acquire) {
-                return Ok(answer);
+            if is_known && next == *present {
+                self.guard.check()?;
+                return Ok((answer, present));
             }
             next.revision += 1;
             let bytes = serde_json::to_vec(&next).context("encode forge catalog")?;
-            match self
+            let written = self
                 .bucket
-                .compare_and_put(CATALOG_KEY, &bytes, etag.as_deref())
-            {
-                Ok(_) => {
-                    self.settled.store(true, Ordering::Release);
-                    return Ok(answer);
-                }
+                .compare_and_put(CATALOG_KEY, &bytes, etag.as_deref());
+            let catalog = Arc::new(next);
+            let version = written.as_ref().ok().map(|etag| Version {
+                catalog: Arc::clone(&catalog),
+                etag: etag.clone(),
+            });
+            *self.known.write().unwrap_or_else(|e| e.into_inner()) = version;
+            match written {
+                Ok(_) => return Ok((answer, catalog)),
                 Err(CasError::Conflict) => {}
-                Err(CasError::Other(error)) => {
-                    self.settled.store(false, Ordering::Release);
-                    return Err(error.context("write forge catalog"));
-                }
+                Err(CasError::Other(error)) => return Err(error.context("write forge catalog")),
             }
         }
         bail!("forge catalog update conflicted repeatedly")
     }
 
-    fn load(&self) -> Result<(Catalog, Option<String>)> {
+    fn known(&self) -> Option<Version> {
+        self.known.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn load(&self) -> Result<(Arc<Catalog>, Option<String>)> {
         let Some((bytes, etag)) = self.bucket.get_with_etag(CATALOG_KEY)? else {
-            return Ok((Catalog::default(), None));
+            return Ok((Arc::default(), None));
         };
         let catalog = serde_json::from_slice(&bytes).context("decode forge catalog")?;
-        Ok((catalog, Some(etag)))
+        Ok((Arc::new(catalog), Some(etag)))
     }
 
     /// A catalog of v0.5.0 does not say which deleted repositories kept their
@@ -396,7 +424,11 @@ pub(crate) mod tests {
 
     pub(crate) fn a_slow_catalog() -> (tempfile::TempDir, CatalogStore, Arc<SlowBucket>) {
         let (dir, bucket) = bucket();
-        (dir, CatalogStore::new(bucket.clone()), bucket)
+        (
+            dir,
+            CatalogStore::new(bucket.clone(), Guard::default()),
+            bucket,
+        )
     }
 
     fn new_record(name: &str, id: &str) -> CatalogRepo {
@@ -414,7 +446,7 @@ pub(crate) mod tests {
     #[test]
     fn a_delete_that_failed_for_the_client_does_not_arrive_later() {
         let (_dir, bucket) = bucket();
-        let store = CatalogStore::new(bucket.clone());
+        let store = CatalogStore::new(bucket.clone(), Guard::default());
         assert!(create(&store, "app", "1").unwrap());
 
         bucket.next_reply(Reply::Never);
@@ -430,12 +462,12 @@ pub(crate) mod tests {
     #[test]
     fn the_first_read_of_a_server_ends_the_writes_of_the_one_before() {
         let (_dir, bucket) = bucket();
-        let old = CatalogStore::new(bucket.clone());
+        let old = CatalogStore::new(bucket.clone(), Guard::default());
         assert!(create(&old, "app", "1").unwrap());
         bucket.next_reply(Reply::Never);
         let delete = old.update(|catalog| catalog.start_deleting("app", true, "2"));
         assert!(delete.is_err());
-        let next = CatalogStore::new(bucket.clone());
+        let next = CatalogStore::new(bucket.clone(), Guard::default());
         assert!(next.read().unwrap().ready("app").is_some());
         bucket.arrive();
         assert!(next.load().unwrap().0.ready("app").is_some());
@@ -445,7 +477,7 @@ pub(crate) mod tests {
     fn a_write_of_an_earlier_server_does_not_arrive_later() {
         for has_catalog in [false, true] {
             let (_dir, bucket) = bucket();
-            let old = CatalogStore::new(bucket.clone());
+            let old = CatalogStore::new(bucket.clone(), Guard::default());
             if has_catalog {
                 create(&old, "app", "1").unwrap();
             }
@@ -460,7 +492,7 @@ pub(crate) mod tests {
             };
             assert!(old.update(insert).is_err());
 
-            let new = CatalogStore::new(bucket.clone());
+            let new = CatalogStore::new(bucket.clone(), Guard::default());
             let seen = new.read().unwrap();
             bucket.arrive();
             assert_eq!(new.read().unwrap().repos, seen.repos, "{has_catalog}");
@@ -470,7 +502,7 @@ pub(crate) mod tests {
     #[test]
     fn an_edit_accepts_its_own_earlier_result() {
         let (_dir, bucket) = bucket();
-        let store = CatalogStore::new(bucket.clone());
+        let store = CatalogStore::new(bucket.clone(), Guard::default());
         let new = new_record("app", "1");
         store.read().unwrap();
 
@@ -487,6 +519,27 @@ pub(crate) mod tests {
             panic!("the delete did not start");
         };
         assert!(record.delete_purge && record.provisioning_id.as_deref() == Some("2"));
+    }
+
+    #[test]
+    fn only_the_lease_makes_a_known_catalog_valid() {
+        let (_dir, bucket) = bucket();
+        let guard = Guard::closed();
+        guard.set(Some(std::time::Duration::MAX));
+        let store = CatalogStore::new(bucket.clone(), guard.clone());
+        assert!(create(&store, "app", "1").unwrap());
+
+        // The bucket is not needed for this.
+        bucket.inner.delete(CATALOG_KEY).unwrap();
+        assert!(store.read().unwrap().ready("app").is_some());
+        assert!(!store
+            .update(|catalog| catalog.mark_ready("app", "2"))
+            .unwrap());
+        guard.set(None);
+        assert!(store.read().is_err());
+        assert!(store
+            .update(|catalog| catalog.mark_ready("app", "2"))
+            .is_err());
     }
 
     #[test]
@@ -544,7 +597,7 @@ pub(crate) mod tests {
             bucket.inner.put_immutable(&key, b"data").unwrap();
         }
 
-        let store = CatalogStore::new(bucket.clone());
+        let store = CatalogStore::new(bucket.clone(), Guard::default());
         let catalog = store.read().unwrap();
         assert_eq!(catalog.ready("ready").unwrap().storage(), "ready");
         let half = catalog.repos["half"].clone();
@@ -559,7 +612,7 @@ pub(crate) mod tests {
         // Only a v0.5.0 catalog has directories that it does not know.
         let late = "repos/purged@1/late";
         bucket.inner.put_immutable(late, b"late").unwrap();
-        let again = CatalogStore::new(bucket.clone());
+        let again = CatalogStore::new(bucket.clone(), Guard::default());
         assert!(create(&again, "purged", "2").unwrap());
         let record = again.read().unwrap().repos["purged"].clone();
         assert_eq!(record.storage(), "purged@2");

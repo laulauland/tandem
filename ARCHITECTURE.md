@@ -110,7 +110,8 @@ write may do harm when it is late:
 - The catalog (`crates/server/src/catalog.rs`) has a revision that grows with each
   write. At the start, and after a write without a clear answer, the server writes
   a new revision before it trusts what it reads. A catalog write that is still on
-  its way can then not arrive.
+  its way can then not arrive. After that the server knows the present version
+  while it holds the lease, so a request does not read the catalog from the bucket.
 - A forced GitHub push replaces only the value that the server saw just before.
 
 ### One active server

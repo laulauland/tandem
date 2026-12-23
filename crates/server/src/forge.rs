@@ -91,7 +91,7 @@ impl ForgeServer {
         Ok(Self {
             cache_root,
             bucket_spec,
-            catalog: CatalogStore::new(Arc::clone(&bucket)),
+            catalog: CatalogStore::new(Arc::clone(&bucket), resources.guard.clone()),
             bucket,
             repo_gates: Mutex::new(HashMap::new()),
             abandoned: Mutex::default(),
@@ -597,9 +597,9 @@ impl ForgeServer {
     }
 
     fn ready_repositories(&self) -> Result<Vec<CatalogRepo>> {
-        let mut repos = self.catalog.read()?.repos;
-        repos.retain(|_, record| record.state == RepoState::Ready);
-        Ok(repos.into_values().collect())
+        let catalog = self.catalog.read()?;
+        let ready = |record: &&CatalogRepo| record.state == RepoState::Ready;
+        Ok(catalog.repos.values().filter(ready).cloned().collect())
     }
 
     /// Reserve `name`, `build` its repository, and make it ready. A failure
@@ -2496,6 +2496,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_warm_request_does_not_read_the_bucket() {
+        let resources = HostResources {
+            guard: Guard::closed(),
+            ..HostResources::new(Directory::Cache)
+        };
+        resources.guard.set(Some(Duration::MAX));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        resources.guard.pause_before_calls(move |operation, key| {
+            seen.lock().unwrap().push(format!("{operation} {key}"));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, bucket) = (dir.path().join("cache"), dir.path().join("bucket"));
+        std::fs::create_dir(&bucket).unwrap();
+        let start = || {
+            let bucket = bucket.to_str().unwrap();
+            let resources = resources.clone();
+            ForgeServer::new_with_resources(cache.clone(), bucket, AuthMode::None, resources)
+                .map(|forge| router(Arc::new(forge)))
+                .unwrap()
+        };
+        let body = Some(serde_json::json!({"name": "app"}));
+        let created = call_simple(&start(), Method::POST, "/api/repos", body, &[]).await;
+        assert_eq!(created.0, StatusCode::CREATED);
+
+        let router = start();
+        for expected in ["cold", "warm"] {
+            calls.lock().unwrap().clear();
+            for path in ["/repos/app/api/heads", "/repos/app/api/info", "/api/repos"] {
+                let (status, _) = call_simple(&router, Method::GET, path, None, &[]).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+            }
+            let calls = calls.lock().unwrap();
+            assert_eq!(
+                calls.is_empty(),
+                expected == "warm",
+                "{expected}: {calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn repo_catalog_create_list_delete_and_authz_statuses() {
         let harness = harness();
         let router = &harness.router;
@@ -2911,7 +2953,7 @@ mod tests {
         fail();
         assert_eq!(record(&server, "app"), None);
         assert!(server.abandoned().is_empty());
-        let retained = server.catalog.read().unwrap().retained;
+        let retained = server.catalog.read().unwrap().retained.clone();
         assert_eq!(retained["app"], old.storage());
     }
 
