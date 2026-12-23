@@ -1393,12 +1393,10 @@ impl Repository {
                     .with_context(|| format!("delete stale checkpoint {key}"))?;
                 swept_checkpoints = 1;
             }
-            for key in &contents.superseded_entries {
-                self.bucket
-                    .delete(key)
-                    .with_context(|| format!("delete stale WAL entry {key}"))?;
-                swept_wal_entries += 1;
-            }
+            self.bucket
+                .delete_all(&contents.superseded_entries)
+                .context("delete stale WAL entries")?;
+            swept_wal_entries = contents.superseded_entries.len();
         }
 
         Ok(CompactResponse {

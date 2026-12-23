@@ -221,6 +221,18 @@ impl ObjectStore for MeasuredObjectStore {
     fn delete(&self, key: &str) -> Result<()> {
         self.call("delete", key, |store| store.delete(key), Done::new)
     }
+
+    fn delete_all(&self, keys: &[String]) -> Result<()> {
+        let Some(first) = keys.first() else {
+            return Ok(());
+        };
+        self.measure(
+            "delete_all",
+            first,
+            |store| store.delete_all(keys),
+            Done::new,
+        )
+    }
 }
 
 fn found<T>(result: &Result<Option<T>>) -> Option<&T> {
@@ -289,6 +301,11 @@ mod tests {
         count("list_prefix", "ok", 1);
         store.delete("index/head").unwrap();
         count("delete", "ok", 1);
+        store.delete_all(&[]).unwrap();
+        store.put_overwrite("wal/a", b"").unwrap();
+        store.delete_all(&["wal/a".into(), "wal/b".into()]).unwrap();
+        count("delete_all", "ok", 1);
+        assert_eq!(store.list_prefix("").unwrap(), [""; 0]);
         // A key that escapes the bucket is refused before any I/O.
         assert!(store.get("../outside").is_err());
         count("get", "error", 1);

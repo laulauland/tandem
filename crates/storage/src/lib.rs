@@ -16,6 +16,8 @@
 #[cfg(feature = "s3")]
 mod http_trace;
 
+mod directory;
+mod disk;
 mod measured;
 pub mod metrics;
 pub mod nvme_cache;
@@ -26,10 +28,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use object_store::ObjectStoreExt as _;
 use std::fmt;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+pub use directory::FsObjectStore;
 use metrics::Metrics;
 
 // ─── Trait ────────────────────────────────────────────────────────────────────
@@ -116,6 +118,11 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
 
     /// Remove the key. Missing keys are not an error.
     fn delete(&self, key: &str) -> Result<()>;
+
+    /// Remove many keys. After an error, some of them can be gone.
+    fn delete_all(&self, keys: &[String]) -> Result<()> {
+        keys.iter().try_for_each(|key| self.delete(key))
+    }
 }
 
 // ─── Backend selection ────────────────────────────────────────────────────────
@@ -239,209 +246,7 @@ pub fn probe_conditional_put(store: &dyn ObjectStore) -> Result<bool> {
     }
 }
 
-// ─── Filesystem backend ───────────────────────────────────────────────────────
-
-/// A directory as a bucket.
-///
-/// Etags are content hashes. That is enough for compare-and-swap here because
-/// every index write carries a strictly increasing version number, so two
-/// distinct index states never hash alike. Writers serialize on an `flock` over
-/// a sentinel file, so the read-compare-write is atomic across processes too.
-#[derive(Debug)]
-pub struct FsObjectStore {
-    root: PathBuf,
-}
-
-impl FsObjectStore {
-    pub fn open(root: &Path) -> Result<Self> {
-        fs::create_dir_all(root)
-            .with_context(|| format!("create bucket directory {}", root.display()))?;
-        let root = dunce::canonicalize(root)
-            .with_context(|| format!("canonicalize bucket directory {}", root.display()))?;
-        Ok(Self { root })
-    }
-
-    fn object_path(&self, key: &str) -> Result<PathBuf> {
-        validate_key(key)?;
-        Ok(self.root.join(key))
-    }
-
-    fn lock_path(&self) -> PathBuf {
-        self.root.join(".tandem-bucket-lock")
-    }
-
-    fn write_atomic(&self, path: &Path, data: &[u8]) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        }
-        // The temp name appends to the full file name instead of replacing the
-        // extension: `with_extension` would map both `heads.json` and
-        // `heads.bak` onto the same `heads.tmp-<pid>`, and two writers of
-        // different keys would then interleave through one temp file. The
-        // counter keeps two threads of one process apart as well.
-        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let file_name = path
-            .file_name()
-            .ok_or_else(|| anyhow!("bucket key has no file name: {}", path.display()))?
-            .to_string_lossy()
-            .into_owned();
-        let serial = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_file_name(format!("{file_name}.tmp-{}-{serial}", std::process::id()));
-        fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
-        fs::rename(&tmp, path).with_context(|| format!("rename into {}", path.display()))?;
-        Ok(())
-    }
-}
-
-impl ObjectStore for FsObjectStore {
-    fn backend_name(&self) -> &'static str {
-        "filesystem"
-    }
-
-    fn describe(&self) -> String {
-        self.root.display().to_string()
-    }
-
-    fn put_immutable(&self, key: &str, data: &[u8]) -> Result<bool> {
-        let path = self.object_path(key)?;
-        // Under the bucket lock, so "does it exist" and "write it" cannot be
-        // split by another writer: two servers sharing a directory bucket must
-        // not both believe they created the same WAL entry.
-        let _lock = FileLock::acquire(&self.lock_path())?;
-        if path.exists() {
-            return Ok(false);
-        }
-        self.write_atomic(&path, data)?;
-        Ok(true)
-    }
-
-    fn exists(&self, key: &str) -> Result<bool> {
-        // No lock: a key that exists never stops existing, and a key being
-        // written is only ever written once, so the answer is stable in the one
-        // direction the caller acts on.
-        Ok(self.object_path(key)?.exists())
-    }
-
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let path = self.object_path(key)?;
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(anyhow!("read {}: {err}", path.display())),
-        }
-    }
-
-    fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
-        Ok(self.get(key)?.map(|bytes| {
-            let etag = content_etag(&bytes);
-            (bytes, etag)
-        }))
-    }
-
-    fn put_overwrite(&self, key: &str, data: &[u8]) -> Result<String> {
-        let path = self.object_path(key)?;
-        let _lock = FileLock::acquire(&self.lock_path())?;
-        self.write_atomic(&path, data)?;
-        Ok(content_etag(data))
-    }
-
-    fn compare_and_put(
-        &self,
-        key: &str,
-        data: &[u8],
-        expected: Option<&str>,
-    ) -> std::result::Result<String, CasError> {
-        let path = self.object_path(key)?;
-        let _lock = FileLock::acquire(&self.lock_path())?;
-
-        let current = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(anyhow!("read {}: {err}", path.display()).into()),
-        };
-
-        match (expected, current.as_deref()) {
-            (None, None) => {}
-            (None, Some(_)) => return Err(CasError::Conflict),
-            (Some(_), None) => return Err(CasError::Conflict),
-            (Some(expected), Some(bytes)) => {
-                if content_etag(bytes) != expected {
-                    return Err(CasError::Conflict);
-                }
-            }
-        }
-
-        self.write_atomic(&path, data)?;
-        Ok(content_etag(data))
-    }
-
-    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        validate_prefix(prefix)?;
-        let mut keys = Vec::new();
-        collect_fs_keys(&self.root, &self.root, &mut keys)?;
-        keys.retain(|key| key.starts_with(prefix));
-        keys.sort();
-        Ok(keys)
-    }
-
-    fn delete(&self, key: &str) -> Result<()> {
-        let path = self.object_path(key)?;
-        let _lock = FileLock::acquire(&self.lock_path())?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(anyhow!("delete {}: {err}", path.display())),
-        }
-    }
-}
-
-fn collect_fs_keys(dir: &Path, root: &Path, keys: &mut Vec<String>) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(anyhow!("read directory {}: {err}", dir.display())),
-    };
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(anyhow!("read directory {}: {err}", dir.display())),
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // Match only the temporary suffix emitted by write_atomic. Workspace
-        // names may contain ".tmp-" anywhere in the stem.
-        let temporary = name
-            .rsplit_once(".tmp-")
-            .and_then(|(_, suffix)| suffix.split_once('-'))
-            .is_some_and(|(pid, serial)| {
-                pid.parse::<u32>().is_ok() && serial.parse::<u64>().is_ok()
-            });
-        let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(anyhow!("inspect {}: {err}", path.display())),
-        };
-        if name == ".tandem-bucket-lock" || (!file_type.is_dir() && temporary) {
-            continue;
-        }
-        if file_type.is_dir() {
-            collect_fs_keys(&path, root, keys)?;
-        } else {
-            let relative = path
-                .strip_prefix(root)
-                .with_context(|| format!("relative path for {}", path.display()))?;
-            let key = relative
-                .iter()
-                .map(|component| component.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            keys.push(key);
-        }
-    }
-    Ok(())
-}
+// ─── Keys and etags ───────────────────────────────────────────────────────────
 
 fn content_etag(data: &[u8]) -> String {
     use blake2::Digest as _;
@@ -473,42 +278,6 @@ fn validate_prefix(prefix: &str) -> Result<()> {
             .with_context(|| format!("unsafe bucket prefix: {prefix}"))?;
     }
     Ok(())
-}
-
-/// Advisory `flock` held for the lifetime of the value. Released by the kernel
-/// if the process dies, so a crash mid-CAS cannot wedge the bucket.
-struct FileLock {
-    file: fs::File,
-}
-
-impl FileLock {
-    fn acquire(path: &Path) -> Result<Self> {
-        use std::os::unix::io::AsRawFd as _;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("open bucket lock {}", path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            bail!(
-                "lock bucket {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd as _;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
 }
 
 // ─── S3 backend ───────────────────────────────────────────────────────────────
@@ -1145,7 +914,7 @@ mod tests {
             store.put_overwrite(key, key.as_bytes()).unwrap();
         }
         let leftover_tmp = tmp.path().join("wal/aa.tmp-123-0");
-        fs::write(&leftover_tmp, b"stale temp file").unwrap();
+        std::fs::write(&leftover_tmp, b"stale temp file").unwrap();
         assert!(tmp.path().join(".tandem-bucket-lock").exists());
         assert!(leftover_tmp.exists());
 

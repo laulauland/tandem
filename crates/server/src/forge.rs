@@ -504,11 +504,9 @@ impl ForgeServer {
             self.remove_caches(&name)?;
             if expected_state == RepoState::Deleting && purge {
                 let prefix = format!("repos/{name}/");
-                for key in self.bucket.list_prefix(&prefix)? {
-                    self.bucket
-                        .delete(&key)
-                        .with_context(|| format!("purge interrupted delete object {key}"))?;
-                }
+                self.bucket
+                    .delete_all(&self.bucket.list_prefix(&prefix)?)
+                    .with_context(|| format!("purge interrupted delete of {prefix}"))?;
             }
 
             let removed = {
@@ -1333,9 +1331,9 @@ async fn cleanup_failed_provisioning(
         server.remove_caches(&cleanup_name)?;
         if purge_bucket {
             let prefix = format!("repos/{cleanup_name}/");
-            for key in server.bucket.list_prefix(&prefix)? {
-                server.bucket.delete(&key)?;
-            }
+            server
+                .bucket
+                .delete_all(&server.bucket.list_prefix(&prefix)?)?;
         }
         server.remove_provisioning_record(&cleanup_name, &provisioning_id)
     })
@@ -1989,12 +1987,10 @@ async fn delete_repo(
         server.remove_caches(&cleanup_name)?;
         if effective_purge {
             let prefix = format!("repos/{cleanup_name}/");
-            for key in server.bucket.list_prefix(&prefix)? {
-                server
-                    .bucket
-                    .delete(&key)
-                    .with_context(|| format!("purge bucket object {key}"))?;
-            }
+            server
+                .bucket
+                .delete_all(&server.bucket.list_prefix(&prefix)?)
+                .with_context(|| format!("purge bucket objects of {prefix}"))?;
         }
         server.finish_deleting(&cleanup_name, &delete_id)?;
         Ok(DeleteOutcome::Deleted)

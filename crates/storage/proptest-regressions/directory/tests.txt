@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3dd7f9436e14c9d2b527f5e57bc2f5cfe79077f4935f9b58880572f175201091 # shrinks to calls = [(Overwrite(4), Some((7, Kill))), (Conflict(1), None)], lost = Index(10752027266727622049), seed = 11195384805585507247
+cc 15e04e28a7a03ee8d7ce698542187a92ad0f9b96732b1e8b84adba58c40fc85a # shrinks to calls = [(Create(1), Some((1, FailOnce)))], lost = Index(9622837937954996548), seed = 5254010014676771530
+cc 4913bdd8754292354f86faff16b3b9afae82d78514284ddb881c75806b355b47 # shrinks to calls = [(Conflict(1), None), (Overwrite(0), Some((1, FailOnce)))], lost = Index(897354097864746141), seed = 275210982272548067
+cc 03830ad730070b78efa748ec2214e267e901c5e2afddc60258d925ba32f50aaa # shrinks to calls = [(Create(0), None)], lost = Index(0), seed = 0
+cc f4e3b79cacb0d8d2df4b5307037364be4c688bd41077101e97772f3af088765d # shrinks to calls = [(Swap(1), None), (Delete([1]), Some((1, Kill)))], lost = Index(1484191641769615616), seed = 2125564054887532487
+cc e84a59750f8e62f57024534c4cd31118d7df4f01bc3109f4f3fdb097a67b7304 # shrinks to calls = [(Conflict(1), Some((1, FailOnce))), (Create(1), None)], lost = Index(7219672833167302441), seed = 2344310834702058023
