@@ -4,4 +4,5 @@ pub mod forge;
 pub mod hex;
 pub mod http;
 pub mod names;
+pub mod object_stream;
 pub mod wire;

@@ -1,21 +1,20 @@
 //! Ephemeral, read-only checkouts materialized straight from a Tandem server.
 //!
 //! This is for CI and one-shot inspection: no `.jj` repository is created, and
-//! files are written from the server's tree query plus a batched prefetch.
+//! files are written from the server's tree query plus a batch transfer of their content.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use jj_lib::repo_path::RepoPathBuf;
 use jj_tandem_client::TandemClient;
-use jj_tandem_jj::protos::simple_store;
-use jj_tandem_protocol::forge::{TreeEntryKind, TreeListResponse};
-use jj_tandem_protocol::hex::{from_hex, to_hex};
-use jj_tandem_protocol::wire;
-use prost::Message as _;
+use jj_tandem_protocol::forge::{TreeEntry, TreeEntryKind};
+use jj_tandem_protocol::hex::from_hex;
+use jj_tandem_protocol::object_stream::{ObjectKey, ObjectKind};
 
+use crate::prefetch::log_transfer;
 use crate::workspace_init::parse_sparse_paths;
 
 /// What an ephemeral checkout wrote.
@@ -70,19 +69,6 @@ pub(crate) fn checkout_ephemeral_with_client(
         );
     }
 
-    let have_ids = collect_have_ids(client, &tree);
-    let mut fetched: HashMap<(u16, Vec<u8>), Vec<u8>> = HashMap::new();
-    let mut objects_fetched = 0usize;
-    if !tree.entries.is_empty() {
-        let prefetched = client.prefetch_tree(&tree.commit_id, sparse_paths, &have_ids)?;
-        for item in prefetched.items {
-            if let Some(data) = item.data {
-                fetched.insert((item.kind, item.id), data);
-                objects_fetched += 1;
-            }
-        }
-    }
-
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("cannot create checkout directory {}", dest_dir.display()))?;
 
@@ -91,156 +77,128 @@ pub(crate) fn checkout_ephemeral_with_client(
         commit_id: tree.commit_id.clone(),
         files_written: 0,
         symlinks_written: 0,
-        objects_fetched,
+        objects_fetched: 0,
     };
 
-    for entry in &tree.entries {
-        let full_path = entry_destination(dest_dir, &entry.path)?;
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create directory {}", parent.display()))?;
-        }
-        match entry.kind {
-            TreeEntryKind::File => {
-                let id_hex = entry
-                    .id
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("tree entry `{}` has no object id", entry.path))?;
-                let bytes = object_bytes(
-                    client,
-                    &fetched,
-                    wire::KIND_FILE,
-                    id_hex,
-                    &mut summary.objects_fetched,
-                )?;
-                write_file(&full_path, &bytes, entry.executable)?;
-                summary.files_written += 1;
+    // Symlinks come last, so that none of them is ever part of the path of a
+    // file that is still to be written.
+    let (files, others): (Vec<_>, Vec<_>) = tree
+        .entries
+        .iter()
+        .partition(|entry| matches!(entry.kind, TreeEntryKind::File));
+    let (symlinks, conflicts): (Vec<_>, Vec<_>) = others
+        .into_iter()
+        .partition(|entry| matches!(entry.kind, TreeEntryKind::Symlink));
+
+    summary.objects_fetched +=
+        for_each_content(client, ObjectKind::File, &files, |entry, data| {
+            let path = prepare_destination(dest_dir, &entry.path)?;
+            write_file(&path, data, entry.executable)?;
+            summary.files_written += 1;
+            Ok(())
+        })?;
+    for entry in conflicts {
+        let path = prepare_destination(dest_dir, &entry.path)?;
+        match client.forge_read_file(&tree.commit_id, &entry.path) {
+            Ok((_commit_id, _file_id, executable, bytes)) => {
+                write_file(&path, &bytes, executable)?;
             }
-            TreeEntryKind::Symlink => {
-                let id_hex = entry
-                    .id
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("symlink entry `{}` has no object id", entry.path))?;
-                let target_bytes = object_bytes(
-                    client,
-                    &fetched,
-                    wire::KIND_SYMLINK,
-                    id_hex,
-                    &mut summary.objects_fetched,
-                )?;
-                let target = String::from_utf8(target_bytes).with_context(|| {
-                    format!("symlink entry `{}` target is not valid UTF-8", entry.path)
-                })?;
-                write_symlink(&target, &full_path)
-                    .with_context(|| format!("cannot create symlink {}", full_path.display()))?;
-                summary.symlinks_written += 1;
-            }
-            TreeEntryKind::Conflict => {
-                if !allow_conflicts {
-                    bail!(
-                        "cannot check out {}: conflicted path: {}",
-                        tree.commit_id,
-                        entry.path
-                    );
-                }
-                match client.forge_read_file(&tree.commit_id, &entry.path) {
-                    Ok((_commit_id, _file_id, executable, bytes)) => {
-                        write_file(&full_path, &bytes, executable)?;
-                    }
-                    Err(_) => {
-                        let marker =
-                            format!("<<<<<<< conflict\n{}\n>>>>>>> conflict\n", entry.path);
-                        write_file(&full_path, marker.as_bytes(), false)?;
-                    }
-                }
-                summary.files_written += 1;
+            Err(_) => {
+                let marker = format!("<<<<<<< conflict\n{}\n>>>>>>> conflict\n", entry.path);
+                write_file(&path, marker.as_bytes(), false)?;
             }
         }
+        summary.files_written += 1;
     }
+    summary.objects_fetched +=
+        for_each_content(client, ObjectKind::Symlink, &symlinks, |entry, data| {
+            let target = std::str::from_utf8(data).with_context(|| {
+                format!("symlink entry `{}` target is not valid UTF-8", entry.path)
+            })?;
+            let path = prepare_destination(dest_dir, &entry.path)?;
+            write_symlink(target, &path)
+                .with_context(|| format!("cannot create symlink {}", path.display()))?;
+            summary.symlinks_written += 1;
+            Ok(())
+        })?;
 
     Ok(summary)
 }
 
-fn collect_have_ids(client: &TandemClient, tree: &TreeListResponse) -> Vec<String> {
-    let mut have_ids = Vec::new();
-    let mut seen_ids = HashSet::new();
-    let mut tree_queue: Vec<Vec<u8>> = Vec::new();
-
-    let mut record_have = |hex: String| {
-        if seen_ids.insert(hex.clone()) {
-            have_ids.push(hex);
-        }
+/// Pass the content of each entry to `write`, and return how many objects came
+/// from the server. Only one object is in memory at a time.
+///
+/// `write` runs as content arrives, not in the order of `entries`.
+fn for_each_content(
+    client: &TandemClient,
+    kind: ObjectKind,
+    entries: &[&TreeEntry],
+    mut write: impl FnMut(&TreeEntry, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    // One object can be the content of many paths.
+    let mut wanted: BTreeMap<ObjectKey, Vec<&TreeEntry>> = BTreeMap::new();
+    for entry in entries {
+        let id = entry
+            .id
+            .as_deref()
+            .ok_or_else(|| anyhow!("tree entry `{}` has no object id", entry.path))?;
+        let id = from_hex(id)
+            .with_context(|| format!("decode object id `{id}`"))?
+            .try_into()
+            .map_err(|_| anyhow!("object id `{id}` is not a SHA-1 id"))?;
+        wanted
+            .entry(ObjectKey { kind, id })
+            .or_default()
+            .push(entry);
+    }
+    let mut write_all = |entries: Vec<&TreeEntry>, data: &[u8]| -> Result<()> {
+        entries.into_iter().try_for_each(|entry| write(entry, data))
     };
 
-    if let Ok(commit_bytes) = from_hex(&tree.commit_id) {
-        if let Some(raw_commit) = client.get_cached_object(wire::KIND_COMMIT, &commit_bytes) {
-            record_have(tree.commit_id.clone());
-            if let Ok(commit_proto) = simple_store::Commit::decode(raw_commit.as_slice()) {
-                tree_queue.extend(commit_proto.root_tree);
+    let mut missing = BTreeMap::new();
+    for (key, entries) in wanted {
+        match client.get_cached_object(kind.wire_kind(), &key.id) {
+            Some(data) => write_all(entries, &data)?,
+            None => {
+                missing.insert(key, entries);
             }
         }
     }
-    if let Ok(root_tree_bytes) = from_hex(&tree.tree_id) {
-        tree_queue.push(root_tree_bytes);
+    if missing.is_empty() {
+        return Ok(0);
     }
 
-    let mut seen_trees: HashSet<Vec<u8>> = HashSet::new();
-    while let Some(tree_bytes) = tree_queue.pop() {
-        if !seen_trees.insert(tree_bytes.clone()) {
-            continue;
-        }
-        let Some(raw_tree) = client.get_cached_object(wire::KIND_TREE, &tree_bytes) else {
-            continue;
-        };
-        record_have(to_hex(&tree_bytes));
-        if let Ok(tree_proto) = simple_store::Tree::decode(raw_tree.as_slice()) {
-            for entry in tree_proto.entries {
-                if let Some(simple_store::TreeValue {
-                    value: Some(simple_store::tree_value::Value::TreeId(child_id)),
-                }) = entry.value
-                {
-                    tree_queue.push(child_id);
-                }
-            }
-        }
+    let mut fetched = 0;
+    let mut write_error = None;
+    let keys: Vec<ObjectKey> = missing.keys().copied().collect();
+    let transfer = client.fetch_leaves(keys, |key, data| {
+        let entries = missing.remove(&key).unwrap_or_default();
+        fetched += 1;
+        write_all(entries, &data).map_err(|error| {
+            write_error = Some(error);
+            anyhow!("cannot write the checkout")
+        })
+    });
+    if let Some(error) = write_error {
+        return Err(error);
     }
-
-    for entry in &tree.entries {
-        let Some(id_hex) = entry.id.as_deref() else {
-            continue;
-        };
-        let Ok(id_bytes) = from_hex(id_hex) else {
-            continue;
-        };
-        let kind = match entry.kind {
-            TreeEntryKind::File => wire::KIND_FILE,
-            TreeEntryKind::Symlink => wire::KIND_SYMLINK,
-            TreeEntryKind::Conflict => continue,
-        };
-        if client.has_cached_object(kind, &id_bytes) {
-            record_have(id_hex.to_string());
-        }
+    log_transfer(transfer);
+    for (key, entries) in missing {
+        let data = client.get_object(kind.wire_kind(), &key.id)?;
+        fetched += 1;
+        write_all(entries, &data)?;
     }
-    have_ids
+    Ok(fetched)
 }
 
-fn object_bytes(
-    client: &TandemClient,
-    fetched: &HashMap<(u16, Vec<u8>), Vec<u8>>,
-    kind: u16,
-    id_hex: &str,
-    objects_fetched: &mut usize,
-) -> Result<Vec<u8>> {
-    let id_bytes = from_hex(id_hex).with_context(|| format!("decode object id `{id_hex}`"))?;
-    if let Some(data) = fetched.get(&(kind, id_bytes.clone())) {
-        return Ok(data.clone());
+/// Where an entry goes, with its directory in place.
+fn prepare_destination(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
+    let path = entry_destination(dest_dir, entry_path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create directory {}", parent.display()))?;
     }
-    if let Some(data) = client.get_cached_object(kind, &id_bytes) {
-        return Ok(data);
-    }
-    let data = client.get_object(kind, &id_bytes)?;
-    *objects_fetched += 1;
-    Ok(data)
+    Ok(path)
 }
 
 fn entry_destination(dest_dir: &Path, entry_path: &str) -> Result<PathBuf> {
@@ -313,18 +271,15 @@ fn write_symlink(_target: &str, _path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
+    use jj_lib::object_id::ObjectId as _;
     use jj_tandem_client::cache::DiskCache;
-    use jj_tandem_protocol::forge::{
-        PrefetchTreeRequest, TreeEntry, TreeEntryKind, TreeListResponse,
-    };
+    use jj_tandem_protocol::forge::{TreeEntry, TreeEntryKind, TreeListResponse};
     use jj_tandem_protocol::hex::to_hex;
-    use jj_tandem_protocol::wire::{self, FetchObjectItem};
+    use jj_tandem_protocol::object_stream::{self, Answer};
+
+    use crate::mock_server::{repo_info, MockServer, Reply};
 
     #[test]
     #[cfg(unix)]
@@ -351,302 +306,146 @@ mod tests {
         );
     }
 
-    struct RecordedRequest {
-        path: String,
-        body: Vec<u8>,
+    const HELLO: &[u8] = b"hello\n";
+    const LINK_TARGET: &[u8] = b"src/hello.txt";
+
+    fn blob_key(kind: ObjectKind, data: &[u8]) -> ObjectKey {
+        let id = jj_tandem_jj::ids::git_file(data).unwrap();
+        ObjectKey {
+            kind,
+            id: id.as_bytes().try_into().unwrap(),
+        }
     }
 
-    type Handler = dyn Fn(&str, &str, &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync;
-
-    struct MockServer {
-        addr: String,
-        requests: Arc<Mutex<Vec<RecordedRequest>>>,
-        stop: Arc<AtomicBool>,
-        acceptor: Option<std::thread::JoinHandle<()>>,
-        connections: Arc<Mutex<Vec<TcpStream>>>,
+    fn entry(path: &str, key: ObjectKey, executable: bool) -> TreeEntry {
+        TreeEntry {
+            path: path.to_string(),
+            kind: match key.kind {
+                ObjectKind::Symlink => TreeEntryKind::Symlink,
+                _ => TreeEntryKind::File,
+            },
+            id: Some(to_hex(&key.id)),
+            executable,
+            conflict: false,
+        }
     }
 
-    impl MockServer {
-        fn start(
-            handler: impl Fn(&str, &str, &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>)
-                + Send
-                + Sync
-                + 'static,
-        ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
-            let addr = listener.local_addr().expect("local addr").to_string();
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let stop = Arc::new(AtomicBool::new(false));
-            let connections = Arc::new(Mutex::new(Vec::new()));
-            let handler: Arc<Handler> = Arc::new(handler);
-            let acceptor = {
-                let requests = Arc::clone(&requests);
-                let stop = Arc::clone(&stop);
-                let connections = Arc::clone(&connections);
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((stream, _)) => {
-                                stream.set_nonblocking(false).expect("blocking connection");
-                                connections
-                                    .lock()
-                                    .unwrap()
-                                    .push(stream.try_clone().unwrap());
-                                let requests = Arc::clone(&requests);
-                                let handler = Arc::clone(&handler);
-                                std::thread::spawn(move || serve_mock(stream, requests, handler));
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                })
+    /// Two paths with one content, and a symlink.
+    fn small_tree() -> TreeListResponse {
+        let hello = blob_key(ObjectKind::File, HELLO);
+        TreeListResponse {
+            commit_id: "11".repeat(20),
+            change_id: "22".repeat(16),
+            tree_id: "33".repeat(20),
+            entries: vec![
+                entry("src/hello.txt", hello, false),
+                entry("link", blob_key(ObjectKind::Symlink, LINK_TARGET), false),
+                entry("bin/run.sh", hello, true),
+            ],
+        }
+    }
+
+    struct TreeServer {
+        http: MockServer,
+        paths: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// Serves `tree`. `transfer` answers a batch request.
+    fn serve(
+        tree: TreeListResponse,
+        transfer: impl Fn(&[ObjectKey]) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    ) -> TreeServer {
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        let http = MockServer::start(move |request| {
+            seen.lock().unwrap().push(request.path.clone());
+            let blob =
+                |key: ObjectKey| format!("/api/objects/{}/{}", key.kind.name(), to_hex(&key.id));
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/info") => Reply::json(&repo_info(&["objectStream"])),
+                ("GET", path) if path.starts_with("/api/tree?") => Reply::json(&tree),
+                ("POST", "/api/objects:stream") => {
+                    let keys =
+                        object_stream::decode_request(&request.body).expect("decode the request");
+                    let (status, body) = transfer(&keys);
+                    Reply::new(status, body)
+                }
+                ("GET", path) if path == blob(blob_key(ObjectKind::File, HELLO)) => {
+                    Reply::new(200, HELLO.to_vec())
+                }
+                ("GET", path) if path == blob(blob_key(ObjectKind::Symlink, LINK_TARGET)) => {
+                    Reply::new(200, LINK_TARGET.to_vec())
+                }
+                _ => Reply::new(404, br#"{"error":"not found"}"#.to_vec()),
+            }
+        });
+        TreeServer { http, paths }
+    }
+
+    fn answer_all(keys: &[ObjectKey]) -> (u16, Vec<u8>) {
+        let mut out = Vec::new();
+        object_stream::push_header(&mut out);
+        for key in keys {
+            let data = match key.kind {
+                ObjectKind::File => HELLO,
+                _ => LINK_TARGET,
             };
-            Self {
-                addr,
-                requests,
-                stop,
-                acceptor: Some(acceptor),
-                connections,
-            }
+            assert_eq!(*key, blob_key(key.kind, data));
+            object_stream::push_answer(&mut out, &Answer::Found(data.to_vec()));
         }
+        object_stream::push_end(&mut out, keys.len());
+        (200, out)
     }
 
-    impl Drop for MockServer {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(handle) = self.acceptor.take() {
-                let _ = handle.join();
-            }
-            for connection in self.connections.lock().unwrap().drain(..) {
-                let _ = connection.shutdown(std::net::Shutdown::Both);
-            }
-        }
+    fn count(server: &TreeServer, prefix: &str) -> usize {
+        let paths = server.paths.lock().unwrap();
+        paths.iter().filter(|path| path.starts_with(prefix)).count()
     }
 
-    fn serve_mock(
-        stream: TcpStream,
-        requests: Arc<Mutex<Vec<RecordedRequest>>>,
-        handler: Arc<Handler>,
-    ) {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        let mut writer = stream.try_clone().expect("clone stream");
-        let mut reader = BufReader::new(stream);
-        loop {
-            let mut request_line = String::new();
-            match reader.read_line(&mut request_line) {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(_) => return,
-            }
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or_default().to_string();
-            let path = parts.next().unwrap_or_default().to_string();
-            if method.is_empty() {
-                return;
-            }
-            let mut content_length = 0usize;
-            loop {
-                let mut header = String::new();
-                match reader.read_line(&mut header) {
-                    Ok(0) => return,
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-                let header = header.trim_end();
-                if header.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            if content_length > 0 && reader.read_exact(&mut body).is_err() {
-                return;
-            }
-            let (status, headers, response_body) = handler(&method, &path, &body);
-            requests
-                .lock()
-                .unwrap()
-                .push(RecordedRequest { path, body });
-            let mut response = format!("HTTP/1.1 {status} OK\r\n").into_bytes();
-            for (name, value) in headers {
-                response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
-            }
-            response.extend_from_slice(
-                format!("Content-Length: {}\r\n\r\n", response_body.len()).as_bytes(),
+    fn assert_small_tree(dest: &Path) {
+        assert_eq!(fs::read(dest.join("src/hello.txt")).unwrap(), HELLO);
+        assert_eq!(fs::read(dest.join("bin/run.sh")).unwrap(), HELLO);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable =
+                |path: &str| dest.join(path).metadata().unwrap().permissions().mode() & 0o111 != 0;
+            assert!(executable("bin/run.sh"));
+            assert!(!executable("src/hello.txt"));
+            assert_eq!(
+                fs::read_link(dest.join("link")).unwrap(),
+                PathBuf::from("src/hello.txt")
             );
-            response.extend_from_slice(&response_body);
-            if writer.write_all(&response).is_err() || writer.flush().is_err() {
-                return;
-            }
         }
-    }
-
-    fn repo_info_body() -> wire::RepoInfoBody {
-        wire::RepoInfoBody {
-            protocol_major: wire::PROTOCOL_MAJOR,
-            protocol_minor: wire::PROTOCOL_MINOR,
-            tandem_version: "test".to_string(),
-            backend_name: wire::BACKEND_NAME.to_string(),
-            op_store_name: wire::OP_STORE_NAME.to_string(),
-            commit_id_length: 20,
-            change_id_length: 16,
-            root_commit_id: to_hex(&[0u8; 20]),
-            root_change_id: to_hex(&[0u8; 16]),
-            empty_tree_id: to_hex(&[1u8; 20]),
-            root_operation_id: to_hex(&[0u8; 64]),
-            capabilities: Vec::new(),
-        }
+        assert!(
+            !dest.join(".jj").exists(),
+            "ephemeral checkout must not create .jj"
+        );
     }
 
     #[test]
     fn checkout_ephemeral_writes_files_symlinks_and_reuses_the_cache() {
-        let commit_hex = "11".repeat(20);
-        let change_hex = "22".repeat(16);
-        let tree_hex = "33".repeat(20);
-        let file_bytes = vec![0x11; 20];
-        let symlink_bytes = vec![0x22; 20];
-        let file_hex = to_hex(&file_bytes);
-        let symlink_hex = to_hex(&symlink_bytes);
-
-        let tree = TreeListResponse {
-            commit_id: commit_hex.clone(),
-            change_id: change_hex.clone(),
-            tree_id: tree_hex.clone(),
-            entries: vec![
-                TreeEntry {
-                    path: "src/hello.txt".to_string(),
-                    kind: TreeEntryKind::File,
-                    id: Some(file_hex.clone()),
-                    executable: false,
-                    conflict: false,
-                },
-                TreeEntry {
-                    path: "bin/run.sh".to_string(),
-                    kind: TreeEntryKind::File,
-                    id: Some(file_hex.clone()),
-                    executable: true,
-                    conflict: false,
-                },
-                TreeEntry {
-                    path: "link".to_string(),
-                    kind: TreeEntryKind::Symlink,
-                    id: Some(symlink_hex.clone()),
-                    executable: false,
-                    conflict: false,
-                },
-            ],
-        };
-
-        let handler_commit = commit_hex.clone();
-        let handler_tree = tree_hex.clone();
-        let handler_file_hex = file_hex.clone();
-        let handler_symlink_hex = symlink_hex.clone();
-        let handler_file_bytes = file_bytes.clone();
-        let handler_symlink_bytes = symlink_bytes.clone();
-        let server = MockServer::start(move |method, path, body| {
-            if method == "GET" && path == "/api/info" {
-                return (
-                    200,
-                    vec![("Content-Type".to_string(), "application/json".to_string())],
-                    serde_json::to_vec(&repo_info_body()).unwrap(),
-                );
-            }
-            if method == "GET" && path.starts_with("/api/tree?") {
-                return (
-                    200,
-                    vec![("Content-Type".to_string(), "application/json".to_string())],
-                    serde_json::to_vec(&tree).unwrap(),
-                );
-            }
-            if method == "POST" && path == "/api/trees:prefetch" {
-                let request: PrefetchTreeRequest =
-                    serde_json::from_slice(body).expect("decode prefetch request");
-                let already_have_all = request.have_ids.iter().any(|id| id == &handler_file_hex)
-                    && request.have_ids.iter().any(|id| id == &handler_symlink_hex);
-                let items = if already_have_all {
-                    Vec::new()
-                } else {
-                    vec![
-                        FetchObjectItem {
-                            kind: wire::KIND_FILE,
-                            id: handler_file_bytes.clone(),
-                            data: Some(b"hello\n".to_vec()),
-                        },
-                        FetchObjectItem {
-                            kind: wire::KIND_SYMLINK,
-                            id: handler_symlink_bytes.clone(),
-                            data: Some(b"src/hello.txt".to_vec()),
-                        },
-                    ]
-                };
-                return (
-                    200,
-                    vec![
-                        (wire::HEADER_COMMIT_ID.to_string(), handler_commit.clone()),
-                        (wire::HEADER_TREE_ID.to_string(), handler_tree.clone()),
-                    ],
-                    wire::encode_fetch_response(&items),
-                );
-            }
-            (
-                404,
-                vec![("Content-Type".to_string(), "application/json".to_string())],
-                br#"{"error":"not found"}"#.to_vec(),
-            )
-        });
-
+        let server = serve(small_tree(), answer_all);
         let tmp = tempfile::tempdir().expect("temp dir");
         let cache = Arc::new(DiskCache::open(tmp.path().join("cache")));
-        let client = TandemClient::connect_with_cache(&server.addr, &[], Some(cache), None)
+        let client = TandemClient::connect_with_cache(&server.http.addr, &[], Some(cache), None)
             .expect("connect");
 
         let first_dest = tmp.path().join("first");
         let first = checkout_ephemeral_with_client(&client, &first_dest, "main", &[], false)
             .expect("first checkout");
-        assert_eq!(first.change_id, change_hex);
-        assert_eq!(first.commit_id, commit_hex);
-        assert_eq!(first.files_written, 2);
-        assert_eq!(first.symlinks_written, 1);
-        assert_eq!(first.objects_fetched, 2);
         assert_eq!(
-            fs::read(first_dest.join("src/hello.txt")).unwrap(),
-            b"hello\n"
+            first,
+            CheckoutSummary {
+                change_id: "22".repeat(16),
+                commit_id: "11".repeat(20),
+                files_written: 2,
+                symlinks_written: 1,
+                objects_fetched: 2,
+            }
         );
-        assert_eq!(fs::read(first_dest.join("bin/run.sh")).unwrap(), b"hello\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert!(
-                first_dest
-                    .join("bin/run.sh")
-                    .metadata()
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o111
-                    != 0
-            );
-            assert_eq!(
-                fs::read_link(first_dest.join("link")).unwrap(),
-                PathBuf::from("src/hello.txt")
-            );
-        }
-        assert!(
-            !first_dest.join(".jj").exists(),
-            "ephemeral checkout must not create .jj"
-        );
+        assert_small_tree(&first_dest);
+        assert_eq!(count(&server, "/api/objects:stream"), 2);
 
         let second_dest = tmp.path().join("second");
         #[cfg(unix)]
@@ -661,24 +460,56 @@ mod tests {
             .expect("second checkout");
         #[cfg(unix)]
         assert_eq!(fs::read(outside).unwrap(), b"preserve me");
-        assert_eq!(second.files_written, 2);
-        assert_eq!(second.symlinks_written, 1);
-        assert_eq!(second.objects_fetched, 0);
         assert_eq!(
-            fs::read(second_dest.join("src/hello.txt")).unwrap(),
-            b"hello\n"
+            second,
+            CheckoutSummary {
+                objects_fetched: 0,
+                ..first
+            }
         );
+        assert_small_tree(&second_dest);
+        assert_eq!(
+            count(&server, "/api/objects"),
+            2,
+            "the second checkout must ask for no object"
+        );
+    }
 
-        let requests = server.requests.lock().unwrap();
-        let prefetches: Vec<&RecordedRequest> = requests
-            .iter()
-            .filter(|request| request.path == "/api/trees:prefetch")
-            .collect();
-        assert_eq!(prefetches.len(), 2);
-        let second_request: PrefetchTreeRequest =
-            serde_json::from_slice(&prefetches[1].body).unwrap();
-        assert!(second_request.have_ids.contains(&file_hex));
-        assert!(second_request.have_ids.contains(&symlink_hex));
+    #[test]
+    fn checkout_ephemeral_works_without_a_cache() {
+        let server = serve(small_tree(), answer_all);
+        let tmp = tempfile::tempdir().unwrap();
+        let client = TandemClient::connect_with_cache(&server.http.addr, &[], None, None).unwrap();
+        let dest = tmp.path().join("dest");
+        let summary = checkout_ephemeral_with_client(&client, &dest, "main", &[], false).unwrap();
+        assert_eq!(summary.objects_fetched, 2);
+        assert_small_tree(&dest);
+        assert_eq!(count(&server, "/api/objects/"), 0);
+    }
+
+    #[test]
+    fn checkout_ephemeral_reads_single_objects_when_the_transfer_fails() {
+        let server = serve(small_tree(), |_| (400, Vec::new()));
+        let tmp = tempfile::tempdir().unwrap();
+        let client = TandemClient::connect_with_cache(&server.http.addr, &[], None, None).unwrap();
+        let dest = tmp.path().join("dest");
+        let summary = checkout_ephemeral_with_client(&client, &dest, "main", &[], false).unwrap();
+        assert_eq!(summary.objects_fetched, 2);
+        assert_small_tree(&dest);
+        assert_eq!(count(&server, "/api/objects/"), 2);
+    }
+
+    #[test]
+    fn a_checkout_that_cannot_write_fails_and_asks_for_nothing_more() {
+        let server = serve(small_tree(), answer_all);
+        let tmp = tempfile::tempdir().unwrap();
+        let client = TandemClient::connect_with_cache(&server.http.addr, &[], None, None).unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("src"), b"a file where a directory must go").unwrap();
+        let error = checkout_ephemeral_with_client(&client, &dest, "main", &[], false).unwrap_err();
+        assert!(format!("{error:#}").contains("src"), "{error:#}");
+        assert_eq!(count(&server, "/api/objects"), 1);
     }
 
     #[test]
@@ -707,31 +538,11 @@ mod tests {
                 kind: TreeEntryKind::Conflict,
                 id: None,
                 executable: false,
-                conflict: true,
+                conflict: false,
             }],
         };
-        let server = MockServer::start(move |method, path, _body| {
-            if method == "GET" && path == "/api/info" {
-                return (
-                    200,
-                    vec![("Content-Type".to_string(), "application/json".to_string())],
-                    serde_json::to_vec(&repo_info_body()).unwrap(),
-                );
-            }
-            if method == "GET" && path.starts_with("/api/tree?") {
-                return (
-                    200,
-                    vec![("Content-Type".to_string(), "application/json".to_string())],
-                    serde_json::to_vec(&tree).unwrap(),
-                );
-            }
-            (
-                404,
-                vec![("Content-Type".to_string(), "application/json".to_string())],
-                br#"{"error":"not found"}"#.to_vec(),
-            )
-        });
-        let client = TandemClient::connect_with_cache(&server.addr, &[], None, None).unwrap();
+        let server = serve(tree, answer_all);
+        let client = TandemClient::connect_with_cache(&server.http.addr, &[], None, None).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("dest");
         let error = checkout_ephemeral_with_client(&client, &dest, "main", &[], false)
@@ -740,5 +551,12 @@ mod tests {
         assert!(message.contains("conflicted"), "{message}");
         assert!(message.contains("src/conflicted.rs"), "{message}");
         assert!(!dest.exists(), "refused checkout must not create files");
+
+        let summary = checkout_ephemeral_with_client(&client, &dest, "main", &[], true).unwrap();
+        assert_eq!(summary.files_written, 1);
+        assert_eq!(
+            fs::read(dest.join("src/conflicted.rs")).unwrap(),
+            b"<<<<<<< conflict\nsrc/conflicted.rs\n>>>>>>> conflict\n"
+        );
     }
 }

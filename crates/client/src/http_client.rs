@@ -14,8 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use reqwest::header::HeaderMap;
 
-use crate::cache::{DiskCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
+use crate::cache::{DiskCache, RepositoryCache, NAMESPACE_OPERATION, NAMESPACE_VIEW};
+use crate::retry::{Failure, Retry, FIRST_WAIT};
+use crate::verify;
+use jj_tandem_jj::ids;
 use jj_tandem_protocol::{
     forge::{
         CheckRun, CompactRequest, CompactResponse, CreateRepoRequest, DescribeRequest,
@@ -23,14 +27,14 @@ use jj_tandem_protocol::{
         ImportGitHubResponse, ImportLocalGitRequest, ImportLocalGitResponse, LandConflictBody,
         LandRequest, LandResponse, ListBookmarksResponse, ListChecksResponse, ListReposResponse,
         ListWorkspacesResponse, LogResponse, MirrorSyncRequest, MirrorSyncResponse,
-        NewCommitRequest, PrefetchTreeRequest, RebaseRequest, RepoSummary, ReportCheckRequest,
-        SearchResponse, SetBookmarkRequest, SetGitHubMirrorRequest, SnapshotRequest,
-        SnapshotResponse, SquashRequest, StorageStatsResponse, TreeListResponse, WhoAmIResponse,
-        WorkspaceSummary,
+        NewCommitRequest, RebaseRequest, RepoSummary, ReportCheckRequest, SearchResponse,
+        SetBookmarkRequest, SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse,
+        SquashRequest, StorageStatsResponse, TreeListResponse, WhoAmIResponse, WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
     http::etag_for_version,
     names::RepositoryName,
+    object_stream::{self, ObjectKey, ObjectKind},
     wire,
 };
 
@@ -120,13 +124,6 @@ pub struct RepoInfoResponse {
     pub capabilities: BTreeSet<RepoCapability>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrefetchResult {
-    pub commit_id: String,
-    pub tree_id: String,
-    pub items: Vec<wire::FetchObjectItem>,
-}
-
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct UpdateHeadsResult {
@@ -181,13 +178,15 @@ pub struct TandemClient {
     as_identity: Option<String>,
     repo_info: RepoInfoResponse,
     injected_rtt: Duration,
+    /// See `retry`. Tests make it short.
+    pub(crate) first_wait: Duration,
     /// Where an id that has already been fetched on this machine comes from
     /// the second time. `None` when the cache is switched off or the machine
     /// has nowhere to put one.
     ///
     /// Repository factories share this client across the three jj stores.
     /// The directory also shares immutable data across processes and workspaces.
-    cache: Option<Arc<DiskCache>>,
+    cache: Option<RepositoryCache>,
     /// How many requests have left this client. Tests assert on it: "served
     /// from cache" has to mean no request happened, not that one was fast.
     requests_sent: AtomicU64,
@@ -212,6 +211,7 @@ impl TandemClient {
             as_identity: self.as_identity.clone(),
             repo_info: self.repo_info.clone(),
             injected_rtt: self.injected_rtt,
+            first_wait: self.first_wait,
             cache: self.cache.clone(),
             requests_sent: AtomicU64::new(0),
             preparation: Default::default(),
@@ -262,6 +262,7 @@ impl TandemClient {
             as_identity: None,
             repo_info: RepoInfoResponse::default(),
             injected_rtt: Duration::ZERO,
+            first_wait: FIRST_WAIT,
             cache: None,
             requests_sent: AtomicU64::new(0),
             preparation: Default::default(),
@@ -314,6 +315,7 @@ impl TandemClient {
     ) -> Result<Arc<Self>> {
         let target = ConnectorTarget::parse(addr)?;
         let http = build_http_client(Some(REQUEST_TIMEOUT))?;
+        let cache = cache.map(|cache| cache.repository(target.base_url()));
 
         let client = TandemClient {
             http,
@@ -322,6 +324,7 @@ impl TandemClient {
             // Filled in by the handshake immediately below.
             repo_info: RepoInfoResponse::default(),
             injected_rtt: bench_injected_rtt_delay(),
+            first_wait: FIRST_WAIT,
             cache,
             requests_sent: AtomicU64::new(0),
             preparation: Default::default(),
@@ -347,11 +350,7 @@ impl TandemClient {
         &self.repo_info
     }
 
-    /// Probe one capability without failing the connection over it. Nothing
-    /// in the tree needs this yet — `connect_with_requirements` covers the
-    /// hard requirements — but it is the counterpart callers reach for when a
-    /// feature is optional, so it stays with the rest of the handshake.
-    #[allow(dead_code)]
+    /// Probe one capability without failing the connection over it.
     pub fn supports_capability(&self, capability: RepoCapability) -> bool {
         self.repo_info.capabilities.contains(&capability)
     }
@@ -416,7 +415,7 @@ impl TandemClient {
     }
 
     /// Turn a non-success response into the error the server described.
-    fn check(
+    pub(crate) fn check(
         response: reqwest::blocking::Response,
         what: &str,
     ) -> Result<reqwest::blocking::Response> {
@@ -431,11 +430,29 @@ impl TandemClient {
         bail!("{what} failed: HTTP {} — {detail}", status.as_u16())
     }
 
-    /// Read a content-addressed resource: the whole body, or the server's
-    /// error. Every `get_*` below is this call and a URL.
-    fn get_bytes(&self, path: &str, what: &str) -> Result<Vec<u8>> {
-        let response = Self::check(self.send(self.http.get(self.url(path)))?, what)?;
-        Ok(response.bytes()?.to_vec())
+    /// Read a content-addressed resource, with its headers: the whole body, or
+    /// the server's error. It can be repeated, so a server that is full or
+    /// away for some seconds is asked again.
+    fn get_immutable(&self, path: &str, what: &str) -> Result<(HeaderMap, Vec<u8>)> {
+        let mut retry = Retry::new(self.first_wait);
+        loop {
+            match self.try_get(path, what) {
+                Ok(answer) => return Ok(answer),
+                Err(failure) => retry.wait(failure)?,
+            }
+        }
+    }
+
+    fn try_get(&self, path: &str, what: &str) -> Result<(HeaderMap, Vec<u8>), Failure> {
+        let response = self
+            .send(self.http.get(self.url(path)))
+            .map_err(Failure::of_transport)?;
+        let mut response = Failure::check(response, what)?;
+        let headers = std::mem::take(response.headers_mut());
+        let data = response
+            .bytes()
+            .map_err(|error| Failure::of_transport(error.into()))?;
+        Ok((headers, data.to_vec()))
     }
 
     /// The same read, but the disk answers first.
@@ -444,7 +461,12 @@ impl TandemClient {
     /// read are both left uncached on purpose: the server takes care to keep
     /// "this object does not exist" and "this disk would not answer" apart,
     /// and a client that wrote either to disk would turn a fault into a fact.
-    fn cached_get(&self, namespace: &str, id: &[u8], path: &str, what: &str) -> Result<Vec<u8>> {
+    fn cached_get(
+        &self,
+        namespace: &str,
+        id: &[u8],
+        fetch: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         if let Some(data) = self
             .preparation
             .lock()
@@ -462,7 +484,7 @@ impl TandemClient {
             }
         }
 
-        let data = self.get_bytes(path, what)?;
+        let data = fetch()?;
         self.store_in_cache(namespace, id, &data);
         Ok(data)
     }
@@ -470,10 +492,27 @@ impl TandemClient {
     /// Put bytes in the cache if this client has one. Both the read that had
     /// to go to the server and the write that already knows the id fill the
     /// cache through here.
-    fn store_in_cache(&self, namespace: &str, id: &[u8], data: &[u8]) {
+    pub(crate) fn store_in_cache(&self, namespace: &str, id: &[u8], data: &[u8]) {
         if let Some(cache) = &self.cache {
-            cache.put(namespace, id, data);
+            // `put` logs the reason. The next reader asks the server.
+            let _ = cache.put(namespace, id, data);
         }
+    }
+
+    pub(crate) fn cache(&self) -> Option<&RepositoryCache> {
+        self.cache.as_ref()
+    }
+
+    pub(crate) fn request_objects(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<reqwest::blocking::Response> {
+        self.send(
+            self.http
+                .post(self.url("/api/objects:stream"))
+                .header(reqwest::header::CONTENT_TYPE, wire::CONTENT_TYPE_FETCH)
+                .body(object_stream::encode_request(keys)),
+        )
     }
 
     /// How many requests this client has sent, cache hits excluded by
@@ -581,20 +620,30 @@ impl TandemClient {
         // The kind is part of the cache key, not decoration: a file and a
         // symlink holding the same bytes are the same git blob and so share an
         // id. The URL separates them for the same reason.
-        self.cached_get(
-            kind_name,
-            id,
-            &format!("/api/objects/{kind_name}/{}", to_hex(id)),
-            "get object",
-        )
+        if let Some(data) = self.get_cached_object(kind, id) {
+            return Ok(data);
+        }
+        let path = format!("/api/objects/{kind_name}/{}", to_hex(id));
+        let (headers, data) = self.get_immutable(&path, "get object")?;
+        let tree_id = match headers.contains_key(wire::HEADER_NORMALIZED_TREE) {
+            true => verify::TreeId::Normalized,
+            false => verify::TreeId::Exact,
+        };
+        match verify_object(kind, id, &data, tree_id) {
+            Ok(()) => self.store_in_cache(kind_name, id, &data),
+            // Nobody checked it, so it must not reach other workspaces.
+            Err(_) if self.takes_unverified_tree(kind, id, &data) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(data)
     }
 
-    pub fn has_cached_object(&self, kind: u16, id: &[u8]) -> bool {
-        wire::kind_name(kind).is_some_and(|namespace| {
-            self.cache
-                .as_ref()
-                .is_some_and(|c| c.contains(namespace, id))
-        })
+    /// Delete with v0.5.0. A server of that time cannot say that a tree with
+    /// old file modes is right, so its client has to believe it.
+    fn takes_unverified_tree(&self, kind: u16, id: &[u8], data: &[u8]) -> bool {
+        kind == wire::KIND_TREE
+            && !self.supports_capability(RepoCapability::ObjectStream)
+            && verify_object(kind, id, data, verify::TreeId::Normalized).is_ok()
     }
 
     pub fn get_cached_object(&self, kind: u16, id: &[u8]) -> Option<Vec<u8>> {
@@ -610,68 +659,6 @@ impl TandemClient {
         self.cache
             .as_ref()
             .and_then(|cache| cache.get(namespace, id))
-    }
-
-    fn cache_fetch_items(&self, items: &[wire::FetchObjectItem]) {
-        for item in items {
-            let Some(data) = &item.data else {
-                continue;
-            };
-            let Some(namespace) = wire::kind_name(item.kind) else {
-                continue;
-            };
-            self.store_in_cache(namespace, &item.id, data);
-        }
-    }
-
-    pub fn fetch_objects_batch(
-        &self,
-        keys: &[wire::FetchObjectKey],
-    ) -> Result<Vec<wire::FetchObjectItem>> {
-        let response = Self::check(
-            self.send(
-                self.http
-                    .post(self.url("/api/objects:fetch"))
-                    .header(reqwest::header::CONTENT_TYPE, wire::CONTENT_TYPE_FETCH)
-                    .body(wire::encode_fetch_request(keys)),
-            )?,
-            "fetch objects batch",
-        )?;
-        let items = wire::decode_fetch_response(&response.bytes()?)
-            .map_err(|e| anyhow!("decode fetch response: {e}"))?;
-        self.cache_fetch_items(&items);
-        Ok(items)
-    }
-
-    pub fn prefetch_tree(
-        &self,
-        rev: &str,
-        sparse_paths: &[String],
-        have_ids: &[String],
-    ) -> Result<PrefetchResult> {
-        let request = PrefetchTreeRequest {
-            rev: rev.to_string(),
-            sparse_paths: sparse_paths.to_vec(),
-            have_ids: have_ids.to_vec(),
-        };
-        let response = Self::check(
-            self.send(
-                self.http
-                    .post(self.url("/api/trees:prefetch"))
-                    .json(&request),
-            )?,
-            "prefetch tree",
-        )?;
-        let commit_id = header_text(&response, wire::HEADER_COMMIT_ID)?;
-        let tree_id = header_text(&response, wire::HEADER_TREE_ID)?;
-        let items = wire::decode_fetch_response(&response.bytes()?)
-            .map_err(|e| anyhow!("decode prefetch response: {e}"))?;
-        self.cache_fetch_items(&items);
-        Ok(PrefetchResult {
-            commit_id,
-            tree_id,
-            items,
-        })
     }
 
     /// Write an object and hand back its id and the bytes the server settled
@@ -697,6 +684,7 @@ impl TandemClient {
             self.post_octets(&format!("/api/objects/{kind_name}"), data, "put object")?;
         let id = header_id(&response, wire::HEADER_OBJECT_ID)?;
         let normalized = response.bytes()?.to_vec();
+        verify_object(kind, &id, &normalized, verify::TreeId::Exact)?;
         self.store_in_cache(kind_name, &id, &normalized);
         Ok((id, normalized))
     }
@@ -775,12 +763,12 @@ impl TandemClient {
     // answers with the id alone.
 
     pub fn get_operation(&self, id: &[u8]) -> Result<Vec<u8>> {
-        self.cached_get(
-            NAMESPACE_OPERATION,
-            id,
-            &format!("/api/ops/{}", to_hex(id)),
-            "get operation",
-        )
+        self.cached_get(NAMESPACE_OPERATION, id, || {
+            let path = format!("/api/ops/{}", to_hex(id));
+            let (_, data) = self.get_immutable(&path, "get operation")?;
+            verify::same_id("operation", id, &ids::operation_with_id(&data)?.0)?;
+            Ok(data)
+        })
     }
 
     pub fn put_operation(&self, data: &[u8], expected_id: &[u8]) -> Result<()> {
@@ -841,12 +829,12 @@ impl TandemClient {
     }
 
     pub fn get_view(&self, id: &[u8]) -> Result<Vec<u8>> {
-        self.cached_get(
-            NAMESPACE_VIEW,
-            id,
-            &format!("/api/views/{}", to_hex(id)),
-            "get view",
-        )
+        self.cached_get(NAMESPACE_VIEW, id, || {
+            let path = format!("/api/views/{}", to_hex(id));
+            let (_, data) = self.get_immutable(&path, "get view")?;
+            verify::same_id("view", id, &ids::view_with_id(&data)?.0)?;
+            Ok(data)
+        })
     }
 
     pub fn put_view(&self, data: &[u8], expected_id: &[u8]) -> Result<()> {
@@ -1585,6 +1573,19 @@ fn header_id(response: &reqwest::blocking::Response, header: &str) -> Result<Vec
     from_hex(value).with_context(|| format!("{header} header is not hex"))
 }
 
+/// Check an object that was read or written on its own. A commit passes: its id
+/// covers the raw Git commit, which the wire form does not carry.
+fn verify_object(kind: u16, id: &[u8], data: &[u8], tree_id: verify::TreeId) -> Result<()> {
+    let Some(kind) = ObjectKind::from_wire_kind(kind) else {
+        return Ok(());
+    };
+    let id = id
+        .try_into()
+        .with_context(|| format!("{} is not a SHA-1 id", to_hex(id)))?;
+    verify::object(&ObjectKey { kind, id }, data, tree_id)?;
+    Ok(())
+}
+
 fn header_text(response: &reqwest::blocking::Response, header: &str) -> Result<String> {
     let value = response
         .headers()
@@ -1768,6 +1769,7 @@ mod tests {
                 CountingServer::start(HashMap::from([("/api/objects:batch".into(), response)]));
             let cache_dir = tempfile::tempdir().unwrap();
             let cache = Arc::new(DiskCache::open(cache_dir.path()));
+            let scoped = cache.repository(&format!("http://{}", server.addr));
             let client =
                 TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None)
                     .unwrap();
@@ -1780,7 +1782,7 @@ mod tests {
                 .is_err());
             for (id, data) in &files {
                 assert_eq!(pending.get(id), Some(data));
-                assert!(cache.get("file", id).is_none());
+                assert!(scoped.get("file", id).is_none());
             }
             // Even successes from a partial response are sent again. The
             // server's content-addressed writes make this retry harmless.
@@ -1804,10 +1806,11 @@ mod tests {
             CountingServer::start(HashMap::from([("/api/objects:batch".into(), response)]));
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(cache_dir.path()));
+        let scoped = cache.repository(&format!("http://{}", server.addr));
         let client =
             TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None).unwrap();
         client.put_files_batch(&files).unwrap();
-        assert_eq!(cache.get("file", &[1; 20]), Some(vec![0, 255]));
+        assert_eq!(scoped.get("file", &[1; 20]), Some(vec![0, 255]));
     }
 
     #[test]
@@ -1816,6 +1819,7 @@ mod tests {
         let server = CountingServer::start(HashMap::new());
         let cache_dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(cache_dir.path()));
+        let scoped = cache.repository(&format!("http://{}", server.addr));
         let client =
             TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None).unwrap();
         drop(server);
@@ -1830,7 +1834,7 @@ mod tests {
             "actual transport error: {error:#}"
         );
         assert_eq!(pending.get(&[1; 20]), Some(&vec![0, 255]));
-        assert!(cache.get("file", &[1; 20]).is_none());
+        assert!(scoped.get("file", &[1; 20]).is_none());
     }
 
     #[test]
@@ -2078,6 +2082,11 @@ mod tests {
         found
     }
 
+    fn blob_id(data: &[u8]) -> Vec<u8> {
+        use jj_lib::object_id::ObjectId as _;
+        jj_tandem_jj::ids::git_file(data).unwrap().to_bytes()
+    }
+
     fn cache_at(dir: &std::path::Path) -> Option<Arc<DiskCache>> {
         Some(Arc::new(DiskCache::open(dir)))
     }
@@ -2101,6 +2110,7 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(temp.path()));
+        let scoped = cache.repository(&format!("http://{}", server.addr));
         let client =
             TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None).unwrap();
         let view = View::make_root(CommitId::from_bytes(&[37; 20]));
@@ -2120,11 +2130,11 @@ mod tests {
             (NAMESPACE_OPERATION, &operation_id),
         ] {
             assert!(
-                cache.get(namespace, &wrong).is_none(),
+                scoped.get(namespace, &wrong).is_none(),
                 "wrong ID poisoned cache"
             );
             assert!(
-                cache.get(namespace, correct).is_none(),
+                scoped.get(namespace, correct).is_none(),
                 "unverified upload populated correct ID"
             );
         }
@@ -2180,8 +2190,8 @@ mod tests {
 
     #[test]
     fn a_cached_object_is_served_with_no_request_at_all() {
-        let id = vec![0xab, 0xcd, 0xef];
         let payload = b"the bytes of one file object".to_vec();
+        let id = blob_id(&payload);
         let server = CountingServer::start(HashMap::from([(
             format!("/api/objects/file/{}", to_hex(&id)),
             payload.clone(),
@@ -2212,8 +2222,8 @@ mod tests {
         // Two clients over one directory is what two `tandem` commands are,
         // and what the three jj store traits are within one command: nothing
         // is shared in memory, only the cache directory.
-        let id = vec![0x11, 0x22];
         let payload = b"shared between commands".to_vec();
+        let id = blob_id(&payload);
         let server = CountingServer::start(HashMap::from([(
             format!("/api/objects/file/{}", to_hex(&id)),
             payload.clone(),
@@ -2249,8 +2259,8 @@ mod tests {
 
     #[test]
     fn a_corrupt_cache_entry_is_refetched_rather_than_believed() {
-        let id = vec![0x5a];
         let payload = b"the true bytes".to_vec();
+        let id = blob_id(&payload);
         let server = CountingServer::start(HashMap::from([(
             format!("/api/objects/file/{}", to_hex(&id)),
             payload.clone(),
@@ -2296,6 +2306,138 @@ mod tests {
     }
 
     #[test]
+    fn an_operation_or_view_with_another_id_is_refused_and_not_cached() {
+        use jj_lib::backend::CommitId;
+        use jj_lib::op_store::{Operation, View, ViewId};
+        use jj_tandem_jj::proto_convert;
+        use prost::Message as _;
+
+        let view = View::make_root(CommitId::from_bytes(&[37; 20]));
+        let view = proto_convert::view_to_proto(&view).encode_to_vec();
+        let view_id = ids::view_with_id(&view).unwrap().0;
+        let operation = Operation::make_root(ViewId::new(view_id.clone()));
+        let operation = proto_convert::operation_to_proto(&operation).encode_to_vec();
+        let operation_id = ids::operation_with_id(&operation).unwrap().0;
+        let wrong = vec![9; 64];
+        let route = |kind: &str, id: &[u8]| format!("/api/{kind}/{}", to_hex(id));
+        let server = CountingServer::start(HashMap::from([
+            (route("views", &view_id), view.clone()),
+            (route("views", &wrong), view.clone()),
+            (route("ops", &operation_id), operation.clone()),
+            (route("ops", &wrong), operation.clone()),
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
+                .unwrap();
+
+        for error in [
+            client.get_view(&wrong).unwrap_err(),
+            client.get_operation(&wrong).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(&to_hex(&wrong)), "{error:#}");
+        }
+        assert!(files_under(tmp.path()).is_empty());
+        assert_eq!(client.get_view(&view_id).unwrap(), view);
+        assert_eq!(client.get_operation(&operation_id).unwrap(), operation);
+        assert_eq!(files_under(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_tree_with_another_id_needs_the_mark_of_a_server_that_can_give_it() {
+        use crate::mock_server::{repo_info, MockServer, Reply};
+        use prost::Message as _;
+
+        let tree = jj_tandem_jj::protos::simple_store::Tree::default().encode_to_vec();
+        let id = [9; 20];
+        for (capabilities, marked, accepted, cached) in [
+            (&["objectStream"][..], false, false, false),
+            (&["objectStream"], true, true, true),
+            // Nobody checked this one.
+            (&[], false, true, false),
+        ] {
+            let body = tree.clone();
+            let server = MockServer::start(move |request| {
+                if request.path == "/api/info" {
+                    return Reply::json(&repo_info(capabilities));
+                }
+                let mut reply = Reply::new(200, body.clone());
+                if marked {
+                    let mark = (wire::HEADER_NORMALIZED_TREE, "true".to_string());
+                    reply.headers.push(mark);
+                }
+                reply
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let client =
+                TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
+                    .unwrap();
+            let got = client.get_object(wire::KIND_TREE, &id);
+            assert_eq!(got.ok(), accepted.then(|| tree.clone()), "{capabilities:?}");
+            let held = client.get_cached_object(wire::KIND_TREE, &id);
+            assert_eq!(held, cached.then(|| tree.clone()), "{capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_read_outlasts_a_server_that_is_away() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::mock_server::{repo_info, MockServer, Reply};
+
+        let id = blob_id(b"back");
+        for (status, failures, requests, succeeds) in [
+            (502, 3, 4, true),
+            (502, 9, 6, false),
+            // The server answered. It will not answer otherwise next time.
+            (500, 1, 1, false),
+            (404, 1, 1, false),
+        ] {
+            let turn = AtomicUsize::new(0);
+            let server = MockServer::start(move |request| {
+                if request.path == "/api/info" {
+                    return Reply::json(&repo_info(&[]));
+                }
+                if turn.fetch_add(1, Ordering::SeqCst) < failures {
+                    return Reply::new(status, Vec::new());
+                }
+                Reply::new(200, b"back".to_vec())
+            });
+            let mut client =
+                TandemClient::connect_with_cache(&server.addr, &[], None, None).unwrap();
+            Arc::get_mut(&mut client).unwrap().first_wait = Duration::from_millis(1);
+            let got = client.get_object(KIND_FILE, &id);
+            assert_eq!(got.ok(), succeeds.then(|| b"back".to_vec()), "{status}");
+            // The handshake is the other one.
+            assert_eq!(client.requests_sent(), 1 + requests, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_write_returns_and_caches_what_the_server_settled_on() {
+        use crate::mock_server::{repo_info, MockServer, Reply};
+
+        let settled = b"settled".to_vec();
+        let id = blob_id(&settled);
+        let (body, header) = (settled.clone(), to_hex(&id));
+        let server = MockServer::start(move |request| {
+            if request.path == "/api/info" {
+                return Reply::json(&repo_info(&[]));
+            }
+            let mut reply = Reply::new(200, body.clone());
+            reply.headers.push((wire::HEADER_OBJECT_ID, header.clone()));
+            reply
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
+                .unwrap();
+        let written = client.put_object(KIND_FILE, b"sent").unwrap();
+        assert_eq!(written, (id.clone(), settled.clone()));
+        assert_eq!(client.get_cached_object(KIND_FILE, &id), Some(settled));
+    }
+
+    #[test]
     fn a_missing_object_is_not_remembered_as_missing() {
         // The server keeps "there is no such object" and "this disk would not
         // answer" apart on purpose. A client that wrote either to disk would
@@ -2324,8 +2466,8 @@ mod tests {
 
     #[test]
     fn a_client_without_a_cache_still_reads() {
-        let id = vec![0x01];
         let payload = b"no cache here".to_vec();
+        let id = blob_id(&payload);
         let server = CountingServer::start(HashMap::from([(
             format!("/api/objects/file/{}", to_hex(&id)),
             payload.clone(),
@@ -2391,7 +2533,7 @@ mod tests {
 
     #[test]
     fn every_request_carries_the_dev_identity_when_one_was_given() {
-        let id = vec![0x01, 0x02];
+        let id = blob_id(b"payload");
         let server = CountingServer::start(HashMap::from([(
             format!("/api/objects/file/{}", to_hex(&id)),
             b"payload".to_vec(),
@@ -2720,107 +2862,6 @@ mod tests {
     }
 
     #[test]
-    fn fetch_objects_batch_decodes_and_caches_found_items() {
-        let file_id = vec![0x11; 20];
-        let missing_id = vec![0x22; 20];
-        let items = vec![
-            wire::FetchObjectItem {
-                kind: KIND_FILE,
-                id: file_id.clone(),
-                data: Some(b"hello".to_vec()),
-            },
-            wire::FetchObjectItem {
-                kind: wire::KIND_TREE,
-                id: missing_id.clone(),
-                data: None,
-            },
-        ];
-        let body = wire::encode_fetch_response(&items);
-        let server = CountingServer::start(HashMap::from([("/api/objects:fetch".into(), body)]));
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let cache = Arc::new(DiskCache::open(tmp.path()));
-        let client = TandemClient::connect_with_cache(
-            &server.addr,
-            &[],
-            Some(cache.clone()),
-            Some("readonly"),
-        )
-        .expect("connect");
-        let keys = vec![
-            wire::FetchObjectKey {
-                kind: KIND_FILE,
-                id: file_id.clone(),
-            },
-            wire::FetchObjectKey {
-                kind: wire::KIND_TREE,
-                id: missing_id.clone(),
-            },
-        ];
-        let fetched = client.fetch_objects_batch(&keys).expect("fetch batch");
-        assert_eq!(fetched, items);
-        assert_eq!(cache.get("file", &file_id), Some(b"hello".to_vec()));
-        assert!(cache.get("tree", &missing_id).is_none());
-        assert!(client.has_cached_object(KIND_FILE, &file_id));
-        assert_eq!(
-            client.get_cached_object(KIND_FILE, &file_id),
-            Some(b"hello".to_vec())
-        );
-        assert_eq!(client.requests_sent(), 2, "handshake plus one fetch");
-        assert_eq!(server.requests(), 2);
-        assert_eq!(server.identities(), vec!["readonly", "readonly"]);
-    }
-
-    #[test]
-    fn prefetch_tree_populates_cache_and_returns_items() {
-        let commit_id = to_hex(&[0xaa; 20]);
-        let tree_id = to_hex(&[0xbb; 20]);
-        let file_id = vec![0x12; 20];
-        let symlink_id = vec![0x34; 20];
-        let items = vec![
-            wire::FetchObjectItem {
-                kind: KIND_FILE,
-                id: file_id.clone(),
-                data: Some(b"file bytes".to_vec()),
-            },
-            wire::FetchObjectItem {
-                kind: wire::KIND_SYMLINK,
-                id: symlink_id.clone(),
-                data: Some(b"target/path".to_vec()),
-            },
-        ];
-        let server = CountingServer::start_with_headers(
-            HashMap::from([(
-                "/api/trees:prefetch".into(),
-                wire::encode_fetch_response(&items),
-            )]),
-            format!(
-                "{}: {}\r\n{}: {}\r\n",
-                wire::HEADER_COMMIT_ID,
-                commit_id,
-                wire::HEADER_TREE_ID,
-                tree_id
-            ),
-        );
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let cache = Arc::new(DiskCache::open(tmp.path()));
-        let client = TandemClient::connect_with_cache(&server.addr, &[], Some(cache.clone()), None)
-            .expect("connect");
-        let result = client
-            .prefetch_tree("main", &["src".to_string()], &["deadbeef".to_string()])
-            .expect("prefetch");
-        assert_eq!(result.commit_id, commit_id);
-        assert_eq!(result.tree_id, tree_id);
-        assert_eq!(result.items, items);
-        assert_eq!(cache.get("file", &file_id), Some(b"file bytes".to_vec()));
-        assert_eq!(
-            cache.get("symlink", &symlink_id),
-            Some(b"target/path".to_vec())
-        );
-        assert_eq!(client.requests_sent(), 2, "handshake plus prefetch");
-        assert_eq!(server.requests(), 2);
-    }
-
-    #[test]
     fn forge_urls_reject_segments_that_would_change_the_request_path() {
         let client = forge_base_client("https://forge.example/repos/project");
         for segment in [".", "..", ""] {
@@ -2838,6 +2879,7 @@ mod tests {
             as_identity: None,
             repo_info: RepoInfoResponse::default(),
             injected_rtt: Duration::ZERO,
+            first_wait: FIRST_WAIT,
             cache: None,
             requests_sent: AtomicU64::new(0),
             preparation: Default::default(),
@@ -3107,6 +3149,7 @@ mod tests {
             as_identity: None,
             repo_info: RepoInfoResponse::default(),
             injected_rtt: Duration::ZERO,
+            first_wait: FIRST_WAIT,
             cache: None,
             requests_sent: AtomicU64::new(0),
             preparation: Default::default(),

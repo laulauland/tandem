@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use jj_tandem_protocol::wire::{self, PreparedPublish};
 use prost::Message as _;
 
-use super::{decode_operation_with_id, decode_view_with_id, Repository};
+use super::Repository;
+use jj_tandem_jj::ids;
 
 #[derive(Debug)]
 pub enum PreparedPublishError {
@@ -50,8 +51,8 @@ fn validate(request: &PreparedPublish) -> Result<()> {
     {
         bail!("prepared graph exceeds bounds");
     }
-    let (view_id, _) = decode_view_with_id(&request.view)?;
-    let (operation_id, operation) = decode_operation_with_id(&request.operation)?;
+    let (view_id, _) = ids::view_with_id(&request.view)?;
+    let (operation_id, operation) = ids::operation_with_id(&request.operation)?;
     super::validate_operation_publish_size(&request.operation, &operation)?;
     if operation.view_id.as_bytes() != view_id
         || jj_tandem_protocol::hex::from_hex(&request.heads.new_id)? != operation_id

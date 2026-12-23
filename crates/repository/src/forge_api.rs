@@ -31,11 +31,10 @@ use jj_lib::transaction::Transaction;
 use jj_tandem_protocol::forge::{
     validate_workspace_name, CommitSummary, DescribeRequest, DiffFileEntry, DiffFileStatus,
     DiffResponse, FileChange, FileChangeAction, ForgeEvent, LandRequest, LandResponse,
-    ListBookmarksResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest,
-    PrefetchTreeRequest, RebaseRequest, SearchMatch, SearchResponse, SnapshotRequest,
-    SnapshotResponse, SquashRequest, TreeEntry, TreeEntryKind, TreeListResponse, WorkspaceSummary,
+    ListBookmarksResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest, RebaseRequest,
+    SearchMatch, SearchResponse, SnapshotRequest, SnapshotResponse, SquashRequest, TreeEntry,
+    TreeEntryKind, TreeListResponse, WorkspaceSummary,
 };
-use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
 use jj_tandem_wal as wal;
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +68,7 @@ pub struct WorkspaceShard {
 impl Repository {
     // ─── Helpers ──────────────────────────────────────────────────────────────
 
-    fn invalid_request(message: impl Into<String>) -> anyhow::Error {
+    pub(crate) fn invalid_request(message: impl Into<String>) -> anyhow::Error {
         anyhow::Error::new(InvalidRequest(message.into()))
     }
 
@@ -173,7 +172,7 @@ impl Repository {
         Ok(())
     }
 
-    fn parse_sparse_paths(paths: &[String]) -> Result<Vec<RepoPathBuf>> {
+    pub(crate) fn parse_sparse_paths(paths: &[String]) -> Result<Vec<RepoPathBuf>> {
         let mut parsed = Vec::with_capacity(paths.len());
         for path in paths {
             let repo_path = RepoPathBuf::from_relative_path(Path::new(path))
@@ -895,139 +894,7 @@ impl Repository {
 
     // ─── Server-evaluated queries ─────────────────────────────────────────────
 
-    pub fn fetch_objects_sync(&self, keys: &[FetchObjectKey]) -> Result<Vec<FetchObjectItem>> {
-        let mut items = Vec::with_capacity(keys.len());
-        for key in keys {
-            let kind = wire::kind_name(key.kind).ok_or_else(|| {
-                Self::invalid_request(format!("unknown object kind {}", key.kind))
-            })?;
-            let data = match self.get_object_sync(kind, &key.id) {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.downcast_ref::<NotFound>().is_some() => None,
-                Err(err) => return Err(err),
-            };
-            items.push(FetchObjectItem {
-                kind: key.kind,
-                id: key.id.clone(),
-                data,
-            });
-        }
-        Ok(items)
-    }
-
-    pub fn prefetch_tree_sync(
-        &self,
-        req: &PrefetchTreeRequest,
-    ) -> Result<(String, String, Vec<FetchObjectItem>)> {
-        let commit = self.resolve_rev_to_commit(&req.rev)?;
-        let have: HashSet<String> = req
-            .have_ids
-            .iter()
-            .map(|id| id.trim().to_ascii_lowercase())
-            .collect();
-        let sparse_paths = Self::parse_sparse_paths(&req.sparse_paths)?;
-        let prefix_matcher = if sparse_paths.is_empty() {
-            None
-        } else {
-            Some(PrefixMatcher::new(&sparse_paths))
-        };
-        let everything = EverythingMatcher;
-        let matcher: &dyn Matcher = match &prefix_matcher {
-            Some(matcher) => matcher,
-            None => &everything,
-        };
-
-        let mut items = Vec::new();
-        let mut seen: HashSet<(u16, Vec<u8>)> = HashSet::new();
-        if !have.contains(&commit.id().hex()) {
-            let id = commit.id().as_bytes().to_vec();
-            if seen.insert((wire::KIND_COMMIT, id.clone())) {
-                let data = self
-                    .get_object_sync("commit", &id)
-                    .with_context(|| format!("read commit {}", commit.id().hex()))?;
-                items.push(FetchObjectItem {
-                    kind: wire::KIND_COMMIT,
-                    id,
-                    data: Some(data),
-                });
-            }
-        }
-
-        let backend = self.store.backend();
-        let mut stack: Vec<(RepoPathBuf, TreeId)> = commit
-            .tree_ids()
-            .iter()
-            .rev()
-            .map(|tree_id| (RepoPathBuf::root(), tree_id.clone()))
-            .collect();
-        while let Some((dir, tree_id)) = stack.pop() {
-            if matcher.visit(&dir).is_nothing() {
-                continue;
-            }
-            let tree_id_bytes = tree_id.as_bytes().to_vec();
-            if !have.contains(&tree_id.hex())
-                && seen.insert((wire::KIND_TREE, tree_id_bytes.clone()))
-            {
-                let data = self
-                    .get_object_sync("tree", &tree_id_bytes)
-                    .with_context(|| format!("read tree {}", tree_id.hex()))?;
-                items.push(FetchObjectItem {
-                    kind: wire::KIND_TREE,
-                    id: tree_id_bytes,
-                    data: Some(data),
-                });
-            }
-            let tree = pollster::block_on(backend.read_tree(RepoPath::root(), &tree_id))
-                .map_err(|e| anyhow!("read tree {}: {e}", tree_id.hex()))?;
-            let mut children = Vec::new();
-            for entry in tree.entries() {
-                let path = dir.join(entry.name());
-                match entry.value() {
-                    TreeValue::Tree(child) => {
-                        if !matcher.visit(&path).is_nothing() {
-                            children.push((path, child.clone()));
-                        }
-                    }
-                    TreeValue::File { id, .. } => {
-                        if matcher.matches(&path) && !have.contains(&id.hex()) {
-                            let id_bytes = id.as_bytes().to_vec();
-                            if seen.insert((wire::KIND_FILE, id_bytes.clone())) {
-                                let data = self
-                                    .get_object_sync("file", &id_bytes)
-                                    .with_context(|| format!("read file {}", id.hex()))?;
-                                items.push(FetchObjectItem {
-                                    kind: wire::KIND_FILE,
-                                    id: id_bytes,
-                                    data: Some(data),
-                                });
-                            }
-                        }
-                    }
-                    TreeValue::Symlink(id) => {
-                        if matcher.matches(&path) && !have.contains(&id.hex()) {
-                            let id_bytes = id.as_bytes().to_vec();
-                            if seen.insert((wire::KIND_SYMLINK, id_bytes.clone())) {
-                                let data = self
-                                    .get_object_sync("symlink", &id_bytes)
-                                    .with_context(|| format!("read symlink {}", id.hex()))?;
-                                items.push(FetchObjectItem {
-                                    kind: wire::KIND_SYMLINK,
-                                    id: id_bytes,
-                                    data: Some(data),
-                                });
-                            }
-                        }
-                    }
-                    TreeValue::GitSubmodule(_) => {}
-                }
-            }
-            stack.extend(children.into_iter().rev());
-        }
-
-        Ok((commit.id().hex(), Self::tree_id_hex(&commit), items))
-    }
-
-    fn tree_id_hex(commit: &Commit) -> String {
+    pub(crate) fn tree_id_hex(commit: &Commit) -> String {
         commit
             .tree_ids()
             .as_resolved()
@@ -2794,7 +2661,7 @@ mod tests {
     }
 
     #[test]
-    fn server_queries_cover_tree_file_log_diff_search_and_prefetch() {
+    fn server_queries_cover_tree_file_log_diff_and_search() {
         let settings = test_settings();
         let root = TestTempDir::new("queries");
         let spec = bucket_spec(root.path());
@@ -2879,13 +2746,13 @@ mod tests {
         assert_eq!(prefixed_paths, vec!["docs/ignored.txt", "docs/readme.txt"]);
 
         // read_file_sync.
-        let (commit_id, file_id, executable, bytes) = repo
+        let (commit_id, _file_id, executable, bytes) = repo
             .read_file_sync("workspace:ws", "src/main.rs")
             .expect("read file");
         assert_eq!(commit_id, first.commit_id);
         assert!(!executable);
         assert_eq!(bytes, main_rs);
-        let (_, run_id, run_executable, run_bytes) = repo
+        let (_, _run_id, run_executable, run_bytes) = repo
             .read_file_sync("workspace:ws", "src/run.sh")
             .expect("read executable");
         assert!(run_executable);
@@ -3011,56 +2878,6 @@ mod tests {
             .search_sync("workspace:ws", "", None, false, 10)
             .expect_err("empty query must fail");
         assert!(empty_query.downcast_ref::<InvalidRequest>().is_some());
-
-        // prefetch_tree_sync: sparse paths limit files and have_ids skip items.
-        let (prefetch_commit, prefetch_tree, items) = repo
-            .prefetch_tree_sync(&PrefetchTreeRequest {
-                rev: "workspace:ws".to_string(),
-                sparse_paths: vec!["src".to_string()],
-                have_ids: Vec::new(),
-            })
-            .expect("prefetch sparse");
-        assert_eq!(prefetch_commit, third.commit_id);
-        assert_eq!(
-            prefetch_tree,
-            repo.list_tree_sync("workspace:ws", None, &[])
-                .unwrap()
-                .tree_id
-        );
-        assert!(items.iter().any(|item| {
-            item.kind == wire::KIND_COMMIT && item.id == from_hex(&third.commit_id).unwrap()
-        }));
-        assert!(items.iter().any(|item| {
-            item.kind == wire::KIND_FILE
-                && item.data.as_deref()
-                    == Some(&b"fn main() {\n    println!(\"needle one\");\n    // changed\n}\n"[..])
-        }));
-        assert!(items
-            .iter()
-            .any(|item| { item.kind == wire::KIND_FILE && item.id == from_hex(&run_id).unwrap() }));
-        assert!(items.iter().any(|item| item.kind == wire::KIND_SYMLINK
-            && item.id == from_hex(link.id.as_deref().unwrap()).unwrap()));
-        assert!(!items.iter().any(|item| {
-            item.kind == wire::KIND_FILE && item.data.as_deref() == Some(updated_readme.as_slice())
-        }));
-        assert!(items.iter().any(|item| item.kind == wire::KIND_TREE));
-        assert!(!items.iter().any(|item| {
-            item.kind == wire::KIND_FILE && item.id == from_hex(&file_id).unwrap()
-        }));
-
-        let skipped = repo
-            .prefetch_tree_sync(&PrefetchTreeRequest {
-                rev: "workspace:ws".to_string(),
-                sparse_paths: vec!["src".to_string()],
-                have_ids: vec![third.commit_id.clone(), link.id.clone().unwrap()],
-            })
-            .expect("prefetch with have ids");
-        assert!(!skipped.1.is_empty());
-        assert!(!skipped
-            .2
-            .iter()
-            .any(|item| item.kind == wire::KIND_COMMIT || item.kind == wire::KIND_SYMLINK));
-        assert!(skipped.2.iter().any(|item| item.kind == wire::KIND_FILE));
     }
 
     #[test]

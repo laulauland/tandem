@@ -82,6 +82,9 @@ pub enum RepoCapability {
     WatchHeads,
     HeadsSnapshot,
     CopyTracking,
+    /// The server has the `object_stream` route, and tree reads say whether the
+    /// tree is normalized.
+    ObjectStream,
 }
 
 impl RepoCapability {
@@ -90,6 +93,7 @@ impl RepoCapability {
             RepoCapability::WatchHeads => "watchHeads",
             RepoCapability::HeadsSnapshot => "headsSnapshot",
             RepoCapability::CopyTracking => "copyTracking",
+            RepoCapability::ObjectStream => "objectStream",
         }
     }
 
@@ -98,6 +102,7 @@ impl RepoCapability {
             "watchHeads" => Some(RepoCapability::WatchHeads),
             "headsSnapshot" => Some(RepoCapability::HeadsSnapshot),
             "copyTracking" => Some(RepoCapability::CopyTracking),
+            "objectStream" => Some(RepoCapability::ObjectStream),
             _ => None,
         }
     }
@@ -116,15 +121,15 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 pub const HEADER_OBJECT_ID: &str = "tandem-object-id";
 pub const HEADER_OPERATION_ID: &str = "tandem-operation-id";
 pub const HEADER_VIEW_ID: &str = "tandem-view-id";
+/// Present on a tree read when the body is jj's normalized form of a Git tree
+/// that the server checked against the id. The body hashes to another id.
+pub const HEADER_NORMALIZED_TREE: &str = "tandem-normalized-tree";
 pub const HEADER_COMMIT_ID: &str = "tandem-commit-id";
-pub const HEADER_TREE_ID: &str = "tandem-tree-id";
 pub const HEADER_FILE_ID: &str = "tandem-file-id";
 pub const HEADER_EXECUTABLE: &str = "tandem-executable";
 
-/// The object-fetch frame's media type.
+/// The media type of `object_stream` requests and responses.
 pub const CONTENT_TYPE_FETCH: &str = "application/vnd.tandem.fetch";
-pub const FETCH_REQUEST_MAGIC: &[u8; 4] = b"TBFQ";
-pub const FETCH_RESPONSE_MAGIC: &[u8; 4] = b"TBFS";
 
 // ─── Control-plane structs ────────────────────────────────────────────────────
 
@@ -491,121 +496,6 @@ pub fn decode_batch_response(bytes: &[u8]) -> Result<Vec<BatchOutcome>, WireErro
     }
     reader.finish()?;
     Ok(outcomes)
-}
-
-// ─── The object fetch frame ───────────────────────────────────────────────────
-
-/// One object the client asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchObjectKey {
-    pub kind: u16,
-    pub id: Vec<u8>,
-}
-
-/// One object in a fetch response. `data` is `None` when the object is missing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchObjectItem {
-    pub kind: u16,
-    pub id: Vec<u8>,
-    pub data: Option<Vec<u8>>,
-}
-
-/// `TBFQ | count:u32 | { kind:u16, id_blob }*`
-pub fn encode_fetch_request(keys: &[FetchObjectKey]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + keys.iter().map(|key| key.id.len() + 6).sum::<usize>());
-    out.extend_from_slice(FETCH_REQUEST_MAGIC);
-    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-    for key in keys {
-        out.extend_from_slice(&key.kind.to_le_bytes());
-        push_blob(&mut out, &key.id);
-    }
-    out
-}
-
-pub fn decode_fetch_request(bytes: &[u8]) -> Result<Vec<FetchObjectKey>, WireError> {
-    if bytes.len() > MAX_REQUEST_BODY_BYTES {
-        return Err(err("fetch request exceeds request limit"));
-    }
-    let mut reader = Reader::new(bytes);
-    if reader.take(4)? != FETCH_REQUEST_MAGIC {
-        return Err(err("not a tandem fetch request frame"));
-    }
-    let count = reader.record_count(6)?;
-    let mut keys = Vec::with_capacity(count);
-    for _ in 0..count {
-        keys.push(FetchObjectKey {
-            kind: reader.u16()?,
-            id: reader.blob()?,
-        });
-    }
-    reader.finish()?;
-    Ok(keys)
-}
-
-/// `TBFS | count:u32 | { status:u8, kind:u16, id_blob, data_blob }*`
-///
-/// Status `0` is found and carries the object bytes; status `1` is missing
-/// and carries an empty data blob.
-pub fn encode_fetch_response(items: &[FetchObjectItem]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        8 + items
-            .iter()
-            .map(|item| item.id.len() + item.data.as_ref().map_or(0, Vec::len) + 11)
-            .sum::<usize>(),
-    );
-    out.extend_from_slice(FETCH_RESPONSE_MAGIC);
-    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    for item in items {
-        match &item.data {
-            Some(data) => {
-                out.push(0);
-                out.extend_from_slice(&item.kind.to_le_bytes());
-                push_blob(&mut out, &item.id);
-                push_blob(&mut out, data);
-            }
-            None => {
-                out.push(1);
-                out.extend_from_slice(&item.kind.to_le_bytes());
-                push_blob(&mut out, &item.id);
-                push_blob(&mut out, &[]);
-            }
-        }
-    }
-    out
-}
-
-pub fn decode_fetch_response(bytes: &[u8]) -> Result<Vec<FetchObjectItem>, WireError> {
-    if bytes.len() > MAX_REQUEST_BODY_BYTES {
-        return Err(err("fetch response exceeds request limit"));
-    }
-    let mut reader = Reader::new(bytes);
-    if reader.take(4)? != FETCH_RESPONSE_MAGIC {
-        return Err(err("not a tandem fetch response frame"));
-    }
-    let count = reader.record_count(11)?;
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        let status = reader.u8()?;
-        let kind = reader.u16()?;
-        let id = reader.blob()?;
-        let data = reader.blob()?;
-        match status {
-            0 => items.push(FetchObjectItem {
-                kind,
-                id,
-                data: Some(data),
-            }),
-            1 if !data.is_empty() => return Err(err("missing fetch record carries data")),
-            1 => items.push(FetchObjectItem {
-                kind,
-                id,
-                data: None,
-            }),
-            other => return Err(err(format!("unknown fetch record status {other}"))),
-        }
-    }
-    reader.finish()?;
-    Ok(items)
 }
 
 #[cfg(test)]

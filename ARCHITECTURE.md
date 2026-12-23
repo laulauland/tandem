@@ -23,6 +23,7 @@ disposable; a replacement fences the previous host and rebuilds from the bucket.
 | --- | --- | --- |
 | Repositories & history | S3-compatible bucket | Catalog, commits, workspace saves, checkpoints, and CI checks |
 | Local working files | Workspace disk | Owned by one active agent writer; saved snapshots are recoverable |
+| Client object cache | Disposable client disk | Shared by all workspaces of one OS user; see [client object cache](docs/operations.md#client-object-cache) |
 | Host cache | Disposable local disk | Per-repository cache plus bounded NVMe LRU object cache |
 | Host secrets & GitHub App key | `/etc/tandem` and `/var/lib/tandem` | Mode `0600` on host; never stored in the bucket |
 | Optional GitHub mirror | Tandem server | One-way push using host-side credentials |
@@ -39,6 +40,26 @@ forge, keeping private work isolated without overwriting concurrent edits. A
 writer lease prevents cooperating daemons from snapshotting the same workspace
 at once; if the checked-out commit moves elsewhere, local files stay untouched
 until explicitly updated.
+
+A clone, a CI checkout, and an update of a stale workspace walk from the root
+tree and ask for the objects that the client does not hold, one tree level at a
+time, in bounded batches. The server keeps no state between batches. One host
+sends a fixed number of batches at a time, over all repositories, and turns more
+away before it reads them; the client comes back later. A batch has a deadline
+that grows with the bytes sent, so a slow reader cannot keep its place; the
+client keeps what arrived and asks for the rest. If a batch transfer makes no
+progress several times in a row, single-object reads continue from there.
+
+The client checks files, symlinks, trees, operations, and views against their
+content ids before it uses or caches them. There are two limits:
+
+- It does not check commits. The wire form of a commit has no Git bytes to hash.
+- A tree from an old Git repository can have file modes that jj normalizes, such
+  as 100664, so its wire form cannot hash to its id. The server checks the Git
+  tree and marks its answer. After compaction and a cold start the Git tree is
+  gone, and the server relies on the segment checksum and the checkpoint catalog.
+
+Git submodules are not supported: the server refuses a tree that has one.
 
 ## Forge server
 

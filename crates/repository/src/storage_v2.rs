@@ -31,6 +31,7 @@ use jj_lib::repo_path::RepoPathBuf;
 use jj_tandem_jj::proto_convert;
 use jj_tandem_jj::protos;
 use jj_tandem_protocol::forge::{CompactResponse, StorageStatsResponse};
+use jj_tandem_protocol::object_stream::Answer;
 use jj_tandem_storage::nvme_cache::NvmeCache;
 use jj_tandem_storage::segments::{segment_key, SegmentBuilder, SegmentReader};
 use jj_tandem_storage::{CasError, ObjectStore};
@@ -1162,9 +1163,17 @@ impl Repository {
                 if !seen_trees.insert(tree_id.as_bytes().to_vec()) {
                     continue;
                 }
-                let tree_bytes = self
-                    .get_object_sync("tree", tree_id.as_bytes())
+                // Checks the id while the original Git tree may still be here.
+                let answer = self
+                    .read_object("tree", tree_id.as_bytes())
                     .with_context(|| format!("read tree {} for compaction", tree_id.hex()))?;
+                let tree_bytes = match answer {
+                    Answer::Found(data) | Answer::NormalizedTree(data) => data,
+                    // Never an empty tree: what it names would be collected.
+                    Answer::Missing | Answer::Unavailable => {
+                        bail!("tree {} is missing, cannot compact", tree_id.hex())
+                    }
+                };
                 let tree_proto = protos::simple_store::Tree::decode(tree_bytes.as_slice())
                     .with_context(|| format!("decode tree {} for compaction", tree_id.hex()))?;
                 let tree = proto_convert::tree_from_proto(tree_proto);
@@ -1923,6 +1932,24 @@ mod tests {
         assert_eq!(cold.get_object_sync("symlink", &symlink_id).unwrap(), bytes);
     }
 
+    #[test]
+    fn compaction_refuses_to_lose_a_tree() {
+        let (_root, repo) = test_repo("compact-lost-tree");
+        let (file, _) = repo.put_object_sync("file", b"kept").unwrap();
+        let initial = repo.read_jj_op_heads().unwrap().remove(0);
+        let (_, commit) = publish_file(&repo, &initial, &file);
+        let before = repo.bucket.get(MANIFEST_KEY).unwrap();
+        let commit = CommitId::new(from_hex(&commit).unwrap());
+        let commit = pollster::block_on(repo.store.backend().read_commit(&commit)).unwrap();
+        let tree = commit.root_tree.iter().next().unwrap().hex();
+        let git = repo.git_backend().unwrap().git_repo_path().to_owned();
+        fs::remove_file(git.join("objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+        let error = repo.compact_sync(true).unwrap_err();
+        assert!(format!("{error:#}").contains(&tree), "{error:#}");
+        assert_eq!(repo.bucket.get(MANIFEST_KEY).unwrap(), before);
+    }
+
     fn cold_repo(root: &TestTempDir) -> Repository {
         Repository::new_with_cache_limit(
             &test_settings(),
@@ -2446,6 +2473,55 @@ mod tests {
             .read_file_sync("main", "root.txt")
             .expect("read main root");
         assert_eq!(root_bytes, first_root);
+    }
+
+    #[test]
+    fn an_imported_tree_with_an_old_file_mode_stays_readable() {
+        use std::io::Write as _;
+        let settings = test_settings();
+        let root = TestTempDir::new("import-old-mode");
+        let source = git_source(&root);
+        fs::write(source.join("note"), b"old mode\x00\n").unwrap();
+        let blob = run_git(&source, &["hash-object", "-w", "note"]);
+        let blob = from_hex(blob.trim()).unwrap();
+        // Git itself no longer writes this mode, but old repositories have it.
+        let raw = root.path().join("tree");
+        let mut file = fs::File::create(&raw).unwrap();
+        file.write_all(&[b"100664 note\0", blob.as_slice()].concat())
+            .unwrap();
+        let raw = raw.to_str().unwrap();
+        let tree = run_git(
+            &source,
+            &["hash-object", "-w", "-t", "tree", "--literally", raw],
+        );
+        let tree = tree.trim();
+        let commit = run_git(&source, &["commit-tree", tree, "-m", "old"]);
+        run_git(&source, &["update-ref", "refs/heads/main", commit.trim()]);
+
+        let spec = bucket_spec(root.path());
+        let (imported, _) = Repository::import_local_git(
+            &settings,
+            root.path().join("imported"),
+            Some(&spec),
+            &source,
+            None,
+        )
+        .unwrap();
+        let id = from_hex(tree).unwrap();
+        let warm = imported.read_object("tree", &id).unwrap();
+        assert!(matches!(warm, Answer::NormalizedTree(_)));
+        imported.compact_sync(true).unwrap();
+        drop(imported);
+
+        // Only the checkpoint is left, which holds what jj reads.
+        let cold = cold_repo(&root);
+        assert!(cold.boot_replay().checkpoint_loaded);
+        let read = cold.read_object("tree", &id).unwrap();
+        assert_eq!(read, warm);
+        assert_eq!(
+            cold.read_file_sync("main", "note").unwrap().3,
+            b"old mode\x00\n"
+        );
     }
 
     #[test]

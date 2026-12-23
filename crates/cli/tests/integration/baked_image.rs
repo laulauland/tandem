@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 /// a commit. All three are the same endpoint, which is what makes one count
 /// answer "how much of the repository did this command pull".
 const OBJECT_READ: &str = "getObject";
+const OBJECT_BATCH: &str = "streamObjects";
 
 /// The two reads that carry the operation log. Counting only [`OBJECT_READ`]
 /// answers "how much of the *repository* did this command pull" and says
@@ -60,7 +61,8 @@ impl Reads {
     /// What the server has been asked for so far.
     fn so_far(fx: &ServerFixture) -> Self {
         Self {
-            objects: fx.rpc_request_count(OBJECT_READ),
+            // One batch is one round trip, however many objects it carries.
+            objects: fx.rpc_request_count(OBJECT_READ) + fx.rpc_request_count(OBJECT_BATCH),
             operations: fx.rpc_request_count(OPERATION_READ),
             views: fx.rpc_request_count(VIEW_READ),
         }
@@ -578,7 +580,7 @@ fn what_a_bake_leaves_behind_is_a_workspace_its_objects_and_an_index() {
         baked.join(".jj").is_dir(),
         "the bake leaves a jj workspace at the path the image will start in"
     );
-    let namespaces = common::bucket_harness::read_dir_names(&baked_cache);
+    let namespaces = common::client_cache::cached_namespaces(&baked_cache);
     assert!(
         namespaces.contains(&"file".to_string())
             && namespaces.contains(&"op".to_string())

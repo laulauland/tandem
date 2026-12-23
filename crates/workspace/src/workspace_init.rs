@@ -22,11 +22,14 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::working_copy::CheckoutStats;
 use jj_lib::workspace::Workspace;
 use prost::Message as _;
 
 use jj_tandem_client::{backend, op_heads_store, op_store, TandemClient};
 use jj_tandem_jj::{placeholder, proto_convert};
+
+use crate::prefetch::prefetch_commit;
 
 /// What `Workspace::init_with_factories` wants for each store it creates: a
 /// closure from settings and a store path to a boxed implementation. Naming the
@@ -243,13 +246,15 @@ fn materialize_workspace_checkout(
     sparse_repo_paths: &[RepoPathBuf],
 ) -> Result<()> {
     if sparse_repo_paths.is_empty() {
-        workspace
+        prefetch_commit(target_commit, &[RepoPathBuf::root()]);
+        let stats = workspace
             .check_out(operation_id, None, target_commit)
             .block_on()
             .context("cannot materialize the working copy")?;
-        return Ok(());
+        return ensure_complete(&stats);
     }
 
+    prefetch_commit(target_commit, sparse_repo_paths);
     let mut locked_ws = workspace
         .start_working_copy_mutation()
         .block_on()
@@ -259,7 +264,7 @@ fn materialize_workspace_checkout(
         .set_sparse_patterns(sparse_repo_paths.to_vec())
         .block_on()
         .context("set sparse patterns before checkout")?;
-    locked_ws
+    let stats = locked_ws
         .locked_wc()
         .check_out(target_commit)
         .block_on()
@@ -268,16 +273,19 @@ fn materialize_workspace_checkout(
         .finish(operation_id)
         .block_on()
         .context("finish sparse working copy checkout")?;
-    Ok(())
+    ensure_complete(&stats)
 }
 
-fn prefetch_for_checkout(server_addr: &str, commit: &CommitId, sparse_paths: &[String]) {
-    if sparse_paths.is_empty() {
-        return;
-    }
-    if let Ok(client) = TandemClient::connect(server_addr) {
-        let _ = client.prefetch_tree(&commit.hex(), sparse_paths, &[]);
-    }
+/// jj does not write over a file that is in the way of a checkout. It leaves
+/// the file, counts it, and reports success.
+fn ensure_complete(stats: &CheckoutStats) -> Result<()> {
+    anyhow::ensure!(
+        stats.skipped_files == 0,
+        "the working copy is not complete: {} files of the checkout were not written, because \
+         the destination already had something at their paths; clone into an empty directory",
+        stats.skipped_files
+    );
+    Ok(())
 }
 
 /// Put the workspace named `workspace_name` on disk at `workspace_path` and
@@ -434,7 +442,6 @@ pub fn clone_tandem_workspace_with_options(
             .block_on()
             .context("workspace attach failed: cannot publish the attach operation")?;
 
-        prefetch_for_checkout(server_addr, existing_commit.id(), &options.sparse_paths);
         materialize_workspace_checkout(
             &mut workspace,
             updated_repo.op_id().clone(),
@@ -517,7 +524,6 @@ pub fn clone_tandem_workspace_with_options(
         .block_on()
         .context("workspace init failed: cannot publish initial operation")?;
 
-    prefetch_for_checkout(server_addr, new_wc_commit.id(), &options.sparse_paths);
     materialize_workspace_checkout(
         &mut workspace,
         updated_repo.op_id().clone(),

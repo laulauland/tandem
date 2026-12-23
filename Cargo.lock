@@ -2947,6 +2947,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2985,6 +2986,7 @@ dependencies = [
  "jj-lib",
  "jj-tandem-jj",
  "jj-tandem-protocol",
+ "proptest",
  "prost",
  "reqwest",
  "serde",

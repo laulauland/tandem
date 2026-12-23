@@ -806,7 +806,7 @@ fn ci_checks_report_list_permissions_and_openapi() {
     for path in [
         "/api/checks",
         "/api/land",
-        "/api/trees:prefetch",
+        "/api/objects:stream",
         "/api/workspaces/{id}/snapshot",
     ] {
         assert!(

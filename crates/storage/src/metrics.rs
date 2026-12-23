@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prometheus_client::encoding::prometheus_text;
 use prometheus_client::metrics::counter::Counter;
@@ -67,6 +67,8 @@ struct Inner {
     http_requests: Counters<3>,
     http_duration: Histograms<2>,
     event_subscribers: Gauge,
+
+    object_streams: ObjectStreamMetrics,
 
     publish_active: Gauges<1>,
     publish_queued: Gauges<1>,
@@ -173,6 +175,36 @@ impl Default for Metrics {
                 "Time to the response headers",
             ),
             event_subscribers: gauge(r, "event_subscribers", "Open event streams"),
+            object_streams: ObjectStreamMetrics {
+                active: gauge(
+                    r,
+                    "object_streams_active",
+                    "Object streams that hold a place on this host",
+                ),
+                limit: gauge(
+                    r,
+                    "object_streams_limit",
+                    "Object streams that can hold a place on this host",
+                ),
+                rejected: register(
+                    r,
+                    "object_streams_rejected",
+                    "Object streams refused with 503 because every place was taken",
+                    Counter::default(),
+                ),
+                hold: register(
+                    r,
+                    "object_stream_hold_seconds",
+                    "Time a stream held its place, until its reader had it all",
+                    seconds(),
+                ),
+                bytes: register(
+                    r,
+                    "object_stream_bytes",
+                    "Object bytes read for streams",
+                    Counter::default(),
+                ),
+            },
             publish_active: register(
                 r,
                 "publish_active",
@@ -345,6 +377,11 @@ impl Metrics {
         GaugeGuard::enter(&self.0.event_subscribers)
     }
 
+    /// Series of the whole host, because its repositories share the places.
+    pub fn object_streams(&self) -> &ObjectStreamMetrics {
+        &self.0.object_streams
+    }
+
     pub(crate) fn bucket_operation(
         &self,
         operation: &'static str,
@@ -472,6 +509,53 @@ impl GaugeGuard {
 impl Drop for GaugeGuard {
     fn drop(&mut self) {
         self.0.dec();
+    }
+}
+
+/// Reports of the batch reads that clones and updates make.
+#[derive(Debug)]
+pub struct ObjectStreamMetrics {
+    active: Gauge,
+    limit: Gauge,
+    rejected: Counter,
+    hold: Histogram,
+    bytes: Counter,
+}
+
+impl ObjectStreamMetrics {
+    pub fn limit(&self, places: usize) {
+        self.limit.set(places as i64);
+    }
+
+    pub fn rejected(&self) {
+        self.rejected.inc();
+    }
+
+    /// Count one stream until the guard drops, and then the time it took.
+    pub fn admitted(&self) -> ObjectStreamGuard {
+        ObjectStreamGuard {
+            _active: GaugeGuard::enter(&self.active),
+            hold: self.hold.clone(),
+            started: Instant::now(),
+        }
+    }
+
+    pub fn read(&self, bytes: usize) {
+        self.bytes.inc_by(bytes as u64);
+    }
+}
+
+/// See [`ObjectStreamMetrics::admitted`].
+#[derive(Debug)]
+pub struct ObjectStreamGuard {
+    _active: GaugeGuard,
+    hold: Histogram,
+    started: Instant,
+}
+
+impl Drop for ObjectStreamGuard {
+    fn drop(&mut self) {
+        self.hold.observe(self.started.elapsed().as_secs_f64());
     }
 }
 
@@ -688,6 +772,30 @@ mod tests {
         assert_line(&page(&metrics), "tandem_event_subscribers 1");
         drop(guard);
         assert_line(&page(&metrics), "tandem_event_subscribers 0");
+    }
+
+    #[test]
+    fn an_object_stream_counts_while_it_holds_its_place() {
+        let metrics = Metrics::default();
+        let streams = metrics.object_streams();
+        streams.limit(3);
+        let guard = streams.admitted();
+        streams.rejected();
+        streams.read(7);
+        let during = page(&metrics);
+        for line in [
+            "tandem_object_streams_active 1",
+            "tandem_object_streams_limit 3",
+            "tandem_object_streams_rejected_total 1",
+            "tandem_object_stream_hold_seconds_count 0",
+            "tandem_object_stream_bytes_total 7",
+        ] {
+            assert_line(&during, line);
+        }
+        drop(guard);
+        let after = page(&metrics);
+        assert_line(&after, "tandem_object_streams_active 0");
+        assert_line(&after, "tandem_object_stream_hold_seconds_count 1");
     }
 
     #[test]

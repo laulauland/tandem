@@ -115,6 +115,7 @@ pub struct ForgeServer {
     body_admission: Arc<Semaphore>,
     control_body_admission: Arc<Semaphore>,
     publish_admission: Arc<Semaphore>,
+    stream_admission: Arc<Semaphore>,
     faults: Arc<jj_tandem_repository::FaultPoints>,
     resources: HostResources,
     public_url: String,
@@ -170,6 +171,7 @@ impl ForgeServer {
             body_admission: Arc::new(Semaphore::new(crate::FORGE_BODY_ADMISSION)),
             control_body_admission: Arc::new(Semaphore::new(crate::FORGE_CONTROL_BODY_ADMISSION)),
             publish_admission: Arc::new(Semaphore::new(crate::FORGE_PUBLISH_ADMISSION)),
+            stream_admission: crate::object_stream::admission(&resources.metrics),
             faults: jj_tandem_repository::FaultPoints::from_environment(),
             resources,
             public_url,
@@ -560,6 +562,7 @@ impl ForgeServer {
                 self.control_body_admission.clone(),
                 self.publish_admission.clone(),
             )
+            .with_stream_admission(Arc::clone(&self.stream_admission))
             .with_github_app_slot(Arc::clone(&self.github_app))
             .with_mirror_notify(Arc::clone(&self.mirror_notify)),
         )
@@ -4172,7 +4175,7 @@ mod tests {
             "/api/land",
             "/api/checks",
             "/api/workspaces/{id}/snapshot",
-            "/api/trees:prefetch",
+            "/api/objects:stream",
             "/api/search",
         ] {
             assert!(

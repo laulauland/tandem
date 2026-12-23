@@ -120,16 +120,6 @@ pub fn validate_workspace_name(name: &str) -> Result<(), String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PrefetchTreeRequest {
-    pub rev: String,
-    #[serde(default)]
-    pub sparse_paths: Vec<String>,
-    #[serde(default)]
-    pub have_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CommitSummary {
     pub commit_id: String,
     pub change_id: String,
@@ -906,29 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_and_log_dtos_roundtrip_and_default() {
-        let minimal: PrefetchTreeRequest = serde_json::from_str(r#"{"rev":"main"}"#).unwrap();
-        assert_eq!(
-            minimal,
-            PrefetchTreeRequest {
-                rev: "main".to_string(),
-                sparse_paths: Vec::new(),
-                have_ids: Vec::new(),
-            }
-        );
-        let full = PrefetchTreeRequest {
-            rev: "main".to_string(),
-            sparse_paths: vec!["src".to_string()],
-            have_ids: vec!["ab".to_string()],
-        };
-        let json = serde_json::to_string(&full).unwrap();
-        assert!(json.contains("\"sparsePaths\""));
-        assert!(json.contains("\"haveIds\""));
-        assert_eq!(
-            serde_json::from_str::<PrefetchTreeRequest>(&json).unwrap(),
-            full
-        );
-
+    fn log_dtos_roundtrip_and_default() {
         let summary: CommitSummary = serde_json::from_str(
             r#"{"commitId":"c","changeId":"ch","description":"d","authorName":"n","authorEmail":"e","authorTimestamp":1,"committerTimestamp":2,"hasConflict":false,"isEmpty":true}"#,
         )

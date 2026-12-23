@@ -8,20 +8,28 @@ pub mod backend;
 pub mod cache;
 pub mod env;
 pub mod http_client;
+mod object_fetch;
+mod object_walk;
 pub mod op_heads_store;
 pub mod op_store;
 mod pending_files;
 pub mod prepared;
 pub mod repo_link;
+mod retry;
 mod sessions;
+mod verify;
+
+#[cfg(test)]
+#[path = "../../../testing/mock_server.rs"]
+mod mock_server;
 
 pub use http_client::{
     forge_create_repo, forge_delete_repo, forge_delete_repo_with_purge,
     forge_github_app_disconnect, forge_github_app_status, forge_import_git_bundle,
-    forge_import_github, forge_import_local_git, forge_list_repos, forge_whoami, PrefetchResult,
-    TandemClient,
+    forge_import_github, forge_import_local_git, forge_list_repos, forge_whoami, TandemClient,
 };
 pub use jj_tandem_protocol::forge::*;
+pub use object_fetch::FetchSummary;
 
 /// Register Tandem's three remote stores with jj.
 pub fn tandem_factories() -> StoreFactories {

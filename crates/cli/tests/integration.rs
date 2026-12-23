@@ -48,6 +48,8 @@ mod http_api;
 mod log_streaming;
 #[path = "integration/monitoring.rs"]
 mod monitoring;
+#[path = "integration/object_transfer.rs"]
+mod object_transfer;
 #[path = "integration/operation_upload.rs"]
 mod operation_upload;
 #[path = "integration/rest_probe.rs"]

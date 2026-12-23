@@ -48,6 +48,28 @@ publish endpoint enforces peer capability scope directly. `--auth none` disables
 peer auth for isolated local dev/testing (`td up`); never expose it on a shared
 or untrusted network.
 
+## Client object cache
+
+All workspaces of one OS user share one object cache on the client machine, so
+the second agent on a machine does not download what the first one has. Set its
+location with `TANDEM_CACHE_DIR` and its size limit with
+`TANDEM_CACHE_MAX_BYTES`; `tandem --help` gives the defaults. The least recently
+used objects go first. It is safe to delete the directory at any time.
+
+- Objects are kept apart by server URL, which includes the repository name.
+  One repository never answers for another, even when both hold the same bytes.
+- Content is checked when it arrives; see
+  [architecture](../ARCHITECTURE.md) for what the client can check. Every entry
+  is checked against its own checksum on each read; a damaged entry is removed
+  and downloaded again.
+- The cache is private to the OS user. Do not point it at a directory that a
+  different user can read or write, and do not share it between OS users with
+  different repository grants.
+- If you revoke a grant, the server refuses new reads immediately, but objects
+  that were already downloaded stay on the client, as do its workspaces.
+- Releases up to v0.5.0 wrote entries outside `objects-v2`. Tandem does not read
+  or remove them. Delete them when no older client uses the directory.
+
 ## Monitoring
 
 | Endpoint | Meaning | Who can read it |
@@ -93,6 +115,7 @@ Metrics that matter, and when to alert:
 | `tandem_http_requests_total{route,method,status}` | The share of `5xx` is more than 1% for 10 minutes. |
 | `tandem_publish_rejected_total{repository}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503` because the queue is full. |
 | `tandem_publish_wait_seconds`, `tandem_publish_hold_seconds` | p95 wait is more than 5 seconds. A high hold time is the cause; a high wait alone is contention. |
+| `tandem_object_streams_rejected_total` | `rate(...[5m]) > 0` for 10 minutes: clones and updates come back later, because `tandem_object_streams_active` is at `tandem_object_streams_limit`. A high `tandem_object_stream_hold_seconds` means slow readers or slow reads. |
 | `tandem_bucket_operation_duration_seconds{operation,outcome}` | `outcome="error"` increases, or p99 leaves its normal range. `conflict` is a lost compare-and-swap: some are normal. |
 | `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
 | `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
@@ -101,6 +124,7 @@ Metrics that matter, and when to alert:
 | `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
 
 Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
+`tandem_object_stream_bytes_total`,
 `tandem_cache_{hits,misses,evictions}_total`, `tandem_cache_used_bytes`, and
 `tandem_event_subscribers` to find a cause or to plan capacity.
 
@@ -110,6 +134,9 @@ Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
 - Only the publish metrics have a `repository` label. The first 100
   repositories that a process opens have their own series until it stops; later
   ones share `_other`. `--single-repo` uses `single`.
+- The cache metrics are about the cache of the host. The
+  [client object cache](#client-object-cache) is in another process, on another
+  machine, and reports only to the debug log of the client.
 - Counters are per process. Use `rate()` or `increase()`.
 
 Other sources:

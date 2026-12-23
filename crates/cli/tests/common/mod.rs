@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod bucket_harness;
+pub mod client_cache;
 pub mod lines;
 pub use jj_tandem_test_support::readiness;
 pub mod server_fixture;

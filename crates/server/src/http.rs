@@ -34,19 +34,19 @@ use futures::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument as _;
 
-use super::Server;
+use super::{compat_v0_5, Server};
 use jj_tandem_protocol::forge::{
     CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, ForgeRole,
     GitHubMirrorResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
     ListChecksResponse, ListWorkspacesResponse, LogResponse, MirrorSyncRequest, MirrorSyncResponse,
-    NewCommitRequest, PrefetchTreeRequest, RebaseRequest, ReportCheckRequest, SearchResponse,
-    SetBookmarkRequest, SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest,
-    StorageStatsResponse, TreeListResponse, WorkspaceSummary,
+    NewCommitRequest, RebaseRequest, ReportCheckRequest, SearchResponse, SetBookmarkRequest,
+    SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse, SquashRequest, StorageStatsResponse,
+    TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
     http::{etag_for_version, version_from_etag},
-    wire,
+    object_stream, wire,
 };
 
 // ─── Contention observability ─────────────────────────────────────────────────
@@ -87,8 +87,13 @@ pub fn router(server: Arc<Server>) -> Router {
         .route("/api/heads", get(get_heads).post(update_heads))
         .route("/api/publish", post(publish_prepared))
         .route("/api/events", get(events))
-        .route("/api/objects:fetch", post(fetch_objects_batch))
-        .route("/api/trees:prefetch", post(prefetch_tree))
+        .route(
+            crate::object_stream::PATH,
+            post(crate::object_stream::stream_objects)
+                .layer(DefaultBodyLimit::max(object_stream::MAX_REQUEST_BYTES)),
+        )
+        .route(compat_v0_5::FETCH_PATH, post(compat_v0_5::fetch))
+        .route(compat_v0_5::PREFETCH_PATH, post(compat_v0_5::prefetch))
         .route("/api/log", get(get_log))
         .route("/api/diff", get(get_diff))
         .route("/api/tree", get(get_tree))
@@ -175,13 +180,15 @@ async fn require_authority(
             "this identity cannot report CI checks",
         ));
     }
-    let readonly_post_allowed = method == axum::http::Method::POST
-        && matches!(path, "/api/objects:fetch" | "/api/trees:prefetch");
+    let is_object_stream = method == axum::http::Method::POST && path == crate::object_stream::PATH;
+    let is_compat_read = method == axum::http::Method::POST
+        && matches!(path, compat_v0_5::FETCH_PATH | compat_v0_5::PREFETCH_PATH);
     let readonly_check_allowed =
         method == axum::http::Method::POST && path == "/api/checks" && context.can_write_checks();
     if method != axum::http::Method::GET
         && method != axum::http::Method::HEAD
-        && !readonly_post_allowed
+        && !is_object_stream
+        && !is_compat_read
         && !readonly_check_allowed
         && authority.is_readonly()
     {
@@ -218,7 +225,10 @@ async fn require_authority(
     // consumes a decoded-body permit.
     let is_writer_control =
         request.method() == axum::http::Method::POST && request.uri().path().ends_with("/writer");
-    let body_permit = if requires_body_permit(request.method()) {
+    //
+    // An object stream has a small body and an admission of its own. With one
+    // of the few body permits, a slow reader would hold up every write.
+    let body_permit = if requires_body_permit(request.method()) && !is_object_stream {
         Some(
             server
                 .acquire_body(is_writer_control)
@@ -269,7 +279,10 @@ async fn require_authority(
 /// handlers keep the repository fenced from deletion even if the client
 /// disconnects or an extractor consumes `Request`.
 #[derive(Clone)]
-pub(crate) struct RepoLeaseGuard(pub(crate) Arc<dyn std::any::Any + Send + Sync>);
+pub(crate) struct RepoLeaseGuard(
+    #[expect(dead_code, reason = "held for its drop")]
+    pub(crate)  Arc<dyn std::any::Any + Send + Sync>,
+);
 
 fn requires_body_permit(method: &axum::http::Method) -> bool {
     matches!(
@@ -296,14 +309,14 @@ fn authority_of(extensions: &axum::http::Extensions) -> ApiResult<&crate::auth::
 
 /// A failure, rendered the way every endpoint renders one: a status plus a
 /// JSON body the client turns straight back into an error message.
-struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     message: String,
     conflicted_paths: Option<Vec<String>>,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
@@ -315,7 +328,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
-    fn from_forge(error: anyhow::Error) -> Self {
+    pub(crate) fn from_forge(error: anyhow::Error) -> Self {
         if let Some(conflict) = error.downcast_ref::<jj_tandem_repository::LandConflict>() {
             return Self {
                 status: StatusCode::CONFLICT,
@@ -392,7 +405,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"))
     }
 
-    fn internal(error: anyhow::Error) -> Self {
+    pub(crate) fn internal(error: anyhow::Error) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
     }
 }
@@ -419,13 +432,13 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = std::result::Result<T, ApiError>;
+pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
 /// Run a blocking `Server` method off the reactor.
 ///
 /// The failure comes back as it was raised, so that each handler can decide
 /// what its own failure means in HTTP terms.
-async fn blocking<T, F>(server: &Arc<Server>, work: F) -> Result<T>
+pub(crate) async fn blocking<T, F>(server: &Arc<Server>, work: F) -> Result<T>
 where
     F: FnOnce(&Server) -> Result<T> + Send + 'static,
     T: Send + 'static,
@@ -477,14 +490,31 @@ async fn get_object(
 
     tracing::debug!(rpc_method = "getObject", kind = %kind, object_id = %id_hex, "rpc request");
 
-    let data = blocking(&server, move |server| {
-        server.repository.get_object_sync(kind, &id)
+    let object = blocking(&server, move |server| {
+        server.repository.read_object(kind, &id)
     })
     .await
     .map_err(ApiError::from_read)?;
 
-    tracing::debug!(rpc_method = "getObject", kind = %kind, object_id = %id_hex, bytes = data.len(), "rpc response");
-    Ok(immutable_bytes(data, &id_hex))
+    tracing::debug!(rpc_method = "getObject", kind = %kind, object_id = %id_hex, bytes = object.data().len(), "rpc response");
+    let normalized = matches!(object, object_stream::Answer::NormalizedTree(_));
+    let mut response = match object {
+        object_stream::Answer::Found(data) | object_stream::Answer::NormalizedTree(data) => {
+            immutable_bytes(data, &id_hex)
+        }
+        object_stream::Answer::Missing | object_stream::Answer::Unavailable => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("{kind} not found: {id_hex}"),
+            ))
+        }
+    };
+    if normalized {
+        response
+            .headers_mut()
+            .insert(wire::HEADER_NORMALIZED_TREE, HeaderValue::from_static("1"));
+    }
+    Ok(response)
 }
 
 async fn put_object(
@@ -993,46 +1023,6 @@ fn publish_authority_for_workspace(
     authority
         .to_publish_authority()
         .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "read-only authority cannot publish"))
-}
-
-async fn fetch_objects_batch(
-    State(server): State<Arc<Server>>,
-    body: Bytes,
-) -> ApiResult<Response> {
-    let keys = wire::decode_fetch_request(&body)
-        .map_err(|error| ApiError::bad_request(format!("bad fetch frame: {error}")))?;
-    drop(body);
-    let items = blocking(&server, move |server| server.fetch_objects_sync(&keys))
-        .await
-        .map_err(ApiError::from_forge)?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(wire::CONTENT_TYPE_FETCH),
-    );
-    Ok((headers, wire::encode_fetch_response(&items)).into_response())
-}
-
-async fn prefetch_tree(
-    State(server): State<Arc<Server>>,
-    Json(request): Json<PrefetchTreeRequest>,
-) -> ApiResult<Response> {
-    let (commit_id, tree_id, items) =
-        blocking(&server, move |server| server.prefetch_tree_sync(&request))
-            .await
-            .map_err(ApiError::from_forge)?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(wire::CONTENT_TYPE_FETCH),
-    );
-    if let Ok(value) = HeaderValue::from_str(&commit_id) {
-        headers.insert(wire::HEADER_COMMIT_ID, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&tree_id) {
-        headers.insert(wire::HEADER_TREE_ID, value);
-    }
-    Ok((headers, wire::encode_fetch_response(&items)).into_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -2325,6 +2315,15 @@ mod forge_v2_tests {
     use tower::ServiceExt as _;
 
     fn test_app() -> (tempfile::TempDir, Router) {
+        test_app_with(crate::auth::AuthMode::None)
+    }
+
+    fn test_app_with(auth_mode: crate::auth::AuthMode) -> (tempfile::TempDir, Router) {
+        let (directory, server) = test_server(auth_mode);
+        (directory, router(server))
+    }
+
+    fn test_server(auth_mode: crate::auth::AuthMode) -> (tempfile::TempDir, Arc<Server>) {
         let directory = tempfile::tempdir().unwrap();
         let bucket = directory.path().join("bucket");
         let repo = directory.path().join("repo");
@@ -2332,7 +2331,7 @@ mod forge_v2_tests {
         let server = super::super::Server::new_with_faults_and_budget(
             repo,
             Some(bucket.to_string_lossy().as_ref()),
-            crate::auth::AuthMode::None,
+            auth_mode,
             jj_tandem_repository::FaultPoints::inert(),
             Arc::new(jj_tandem_repository::StagingBudget::default()),
             Arc::new(tokio::sync::Semaphore::new(4)),
@@ -2341,7 +2340,7 @@ mod forge_v2_tests {
         )
         .unwrap();
         server.durably_initialize().unwrap();
-        (directory, router(Arc::new(server)))
+        (directory, Arc::new(server))
     }
 
     fn json_body(value: serde_json::Value) -> Body {
@@ -2511,6 +2510,8 @@ mod forge_v2_tests {
             "/api/mirror/github",
             "/api/mirror/github/sync",
             "/api/workspaces/{id}/snapshot",
+            "/api/objects:stream",
+            "/api/objects:fetch",
             "/api/trees:prefetch",
             "/api/search",
         ] {
@@ -2771,40 +2772,366 @@ mod forge_v2_tests {
         assert!(after.indexed_objects > before.indexed_objects);
     }
 
+    /// `git hash-object` of "hello\n", which `seed_default_workspace` stores.
+    const HELLO_BLOB: object_stream::ObjectKey = object_stream::ObjectKey {
+        kind: object_stream::ObjectKind::File,
+        id: [
+            0xce, 0x01, 0x36, 0x25, 0x03, 0x0b, 0xa8, 0xdb, 0xa9, 0x06, 0xf7, 0x56, 0x96, 0x7f,
+            0x9e, 0x9c, 0xa3, 0x94, 0x46, 0x4a,
+        ],
+    };
+
+    fn read_answers(body: &[u8], requested: usize) -> Vec<object_stream::Answer> {
+        let mut reader = object_stream::AnswerReader::new(body, requested).unwrap();
+        std::iter::from_fn(|| reader.next_answer().unwrap()).collect()
+    }
+
+    async fn fetch_objects(
+        app: &Router,
+        body: Vec<u8>,
+        actor: Option<&str>,
+    ) -> (StatusCode, Bytes) {
+        let (status, _, bytes) = call(
+            app,
+            Method::POST,
+            crate::object_stream::PATH,
+            Body::from(body),
+            actor,
+        )
+        .await;
+        (status, bytes)
+    }
+
     #[tokio::test]
-    async fn readonly_authority_can_read_forge_queries_and_batch_prefetch() {
+    async fn an_object_fetch_answers_each_id_in_request_order() {
+        use object_stream::{Answer, ObjectKey, ObjectKind};
+        let (_directory, app) = test_app();
+        seed_default_workspace(&app).await;
+        let unknown = |kind| ObjectKey { kind, id: [7; 20] };
+        let keys = [
+            unknown(ObjectKind::Tree),
+            HELLO_BLOB,
+            unknown(ObjectKind::Symlink),
+        ];
+        let (status, body) = fetch_objects(&app, object_stream::encode_request(&keys), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            read_answers(&body, 3),
+            [
+                Answer::Missing,
+                Answer::Found(b"hello\n".to_vec()),
+                Answer::Missing
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn hostile_object_fetches_are_refused_before_any_read() {
+        use object_stream::{encode_request, ObjectKey, ObjectKind, MAX_REQUEST_OBJECTS};
+        let (_directory, app) = test_app();
+        let keys = |count: usize| -> Vec<ObjectKey> {
+            (0..count)
+                .map(|index| {
+                    let mut id = [0; 20];
+                    id[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
+                    ObjectKey {
+                        kind: ObjectKind::File,
+                        id,
+                    }
+                })
+                .collect()
+        };
+        let mut huge_count = encode_request(&keys(1));
+        huge_count[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut commit_kind = encode_request(&keys(1));
+        commit_kind[8] = wire::KIND_COMMIT as u8;
+        let mut truncated = encode_request(&keys(2));
+        truncated.pop();
+        for (name, body, expected) in [
+            ("empty", Vec::new(), StatusCode::BAD_REQUEST),
+            ("json", b"{\"ids\":[]}".to_vec(), StatusCode::BAD_REQUEST),
+            ("truncated", truncated, StatusCode::BAD_REQUEST),
+            ("huge count", huge_count, StatusCode::BAD_REQUEST),
+            ("commit", commit_kind, StatusCode::BAD_REQUEST),
+            (
+                "duplicate",
+                encode_request(&[HELLO_BLOB, HELLO_BLOB]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "one id too many",
+                encode_request(&keys(MAX_REQUEST_OBJECTS + 1)),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let (status, bytes) = fetch_objects(&app, body, None).await;
+            assert_eq!(
+                status,
+                expected,
+                "{name}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let most = encode_request(&keys(MAX_REQUEST_OBJECTS));
+        let (status, body) = fetch_objects(&app, most, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            read_answers(&body, MAX_REQUEST_OBJECTS).len(),
+            MAX_REQUEST_OBJECTS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_host_refuses_a_stream_before_it_reads_the_request() {
+        let (_directory, server) = test_server(crate::auth::AuthMode::None);
+        let app = router(Arc::clone(&server));
+        let reported = |line: &str| {
+            let page = server.repository.metrics().render(server.sample(true));
+            assert!(page.lines().any(|actual| actual == line), "{line}\n{page}");
+        };
+        // A body that never ends: a handler that reads it first would hang.
+        let endless = || Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>());
+        let ask = |body: Body| {
+            app.clone().oneshot(request(
+                Method::POST,
+                crate::object_stream::PATH,
+                body,
+                None,
+            ))
+        };
+        let mut waiting = Vec::new();
+        for _ in 0..crate::object_stream::MAX_ACTIVE_STREAMS {
+            let mut stream = Box::pin(ask(endless()));
+            assert!(futures::poll!(stream.as_mut()).is_pending());
+            waiting.push(stream);
+        }
+        let refused = ask(endless()).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
+        reported("tandem_object_streams_active 16");
+        reported("tandem_object_streams_limit 16");
+        reported("tandem_object_streams_rejected_total 1");
+
+        // Nothing else waits for a stream, and a place that is free is used.
+        let (status, _, _) = call(&app, Method::GET, "/api/info", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        waiting.pop();
+        let keys = object_stream::encode_request(&[HELLO_BLOB]);
+        let served = ask(Body::from(keys)).await.unwrap();
+        assert_eq!(served.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        // This server does not have the object: only the record counts.
+        reported("tandem_object_stream_bytes_total 5");
+    }
+
+    /// The bytes that v0.5.0 sends and expects, written out: no code of today
+    /// may define them.
+    #[tokio::test]
+    async fn a_v0_5_0_client_can_still_fetch_and_prefetch() {
+        fn blob(bytes: &[u8]) -> Vec<u8> {
+            [&(bytes.len() as u32).to_le_bytes(), bytes].concat()
+        }
+        /// The kind, id and data of each frame.
+        fn frames(body: &[u8]) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
+            fn take<'a>(rest: &mut &'a [u8], len: usize) -> &'a [u8] {
+                let (head, tail) = rest.split_at(len);
+                *rest = tail;
+                head
+            }
+            fn take_blob(rest: &mut &[u8]) -> Vec<u8> {
+                let len = u32::from_le_bytes(take(rest, 4).try_into().unwrap());
+                take(rest, len as usize).to_vec()
+            }
+            let mut rest = body;
+            assert_eq!(take(&mut rest, 4), b"TBFS");
+            let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
+            let mut frames = Vec::new();
+            while !rest.is_empty() {
+                assert_eq!(take(&mut rest, 1), [0], "found");
+                let kind = u16::from_le_bytes(take(&mut rest, 2).try_into().unwrap());
+                frames.push((kind, take_blob(&mut rest), take_blob(&mut rest)));
+            }
+            assert_eq!(frames.len(), count as usize);
+            frames
+        }
+
+        let (_directory, app) = test_app();
+        seed_default_workspace(&app).await;
+        let post = |path: &'static str, body: Vec<u8>| {
+            call(&app, Method::POST, path, Body::from(body), Some("readonly"))
+        };
+
+        const FILE: u8 = 2;
+        let asked = [
+            b"TBFQ\x02\0\0\0".to_vec(),
+            vec![FILE, 0],
+            blob(&HELLO_BLOB.id),
+            vec![FILE, 0],
+            blob(&[7; 20]),
+        ]
+        .concat();
+        let (status, headers, body) = post("/api/objects:fetch", asked.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/vnd.tandem.fetch"
+        );
+        let expected = [
+            b"TBFS\x02\0\0\0".to_vec(),
+            vec![0, FILE, 0],
+            blob(&HELLO_BLOB.id),
+            blob(b"hello\n"),
+            vec![1, FILE, 0],
+            blob(&[7; 20]),
+            blob(b""),
+        ]
+        .concat();
+        assert_eq!(body, expected);
+
+        for (name, bad) in [
+            ("a new frame", object_stream::encode_request(&[HELLO_BLOB])),
+            ("cut", asked[..asked.len() - 1].to_vec()),
+            (
+                "one key more than said",
+                [&asked[..], &asked[8..34]].concat(),
+            ),
+            ("unknown kind", b"TBFQ\x01\0\0\0\x63\0\0\0\0\0".to_vec()),
+            ("bad id", b"TBFQ\x01\0\0\0\x02\0\x01\0\0\0x".to_vec()),
+        ] {
+            let (status, _, _) = post("/api/objects:fetch", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        }
+
+        let (status, headers, body) = post("/api/trees:prefetch", br#"{"rev":"@"}"#.to_vec()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/vnd.tandem.fetch"
+        );
+        let all = frames(&body);
+        let kinds: Vec<_> = all.iter().map(|(kind, _, _)| *kind).collect();
+        assert_eq!(kinds, [wire::KIND_COMMIT, wire::KIND_TREE, wire::KIND_FILE]);
+        assert_eq!(headers["tandem-commit-id"], to_hex(&all[0].1));
+        assert_eq!(headers["tandem-tree-id"], to_hex(&all[1].1));
+        assert_eq!(all[2].1, HELLO_BLOB.id);
+        assert_eq!(all[2].2, b"hello\n");
+
+        let request = serde_json::json!({
+            "rev": "@",
+            "sparsePaths": ["elsewhere"],
+            "haveIds": [to_hex(&all[0].1)],
+        });
+        let (_, _, body) = post("/api/trees:prefetch", request.to_string().into_bytes()).await;
+        assert_eq!(frames(&body), all[1..2]);
+        let request = serde_json::json!({"rev": "@", "haveIds": [to_hex(&all[1].1)]});
+        let (_, _, body) = post("/api/trees:prefetch", request.to_string().into_bytes()).await;
+        assert_eq!(frames(&body), [all[0].clone(), all[2].clone()]);
+
+        let snapshot = serde_json::json!({
+            "description": "wide",
+            "changes": [
+                {"path": "dir/file", "action": "upsert", "contentBase64": "aGVsbG8K"},
+                {"path": "dir/link", "action": "symlink", "symlinkTarget": "file"},
+                {"path": "other/link", "action": "symlink", "symlinkTarget": "elsewhere"},
+            ]
+        });
+        let path = "/api/workspaces/wide/snapshot";
+        let (status, _, body) = call(&app, Method::POST, path, json_body(snapshot), None).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let wide: SnapshotResponse = serde_json::from_slice(&body).unwrap();
+        for (sparse, trees, files, links) in [
+            (vec![], 3, 1, vec!["elsewhere", "file"]),
+            (vec!["dir"], 2, 1, vec!["file"]),
+            (vec!["dir/link"], 2, 0, vec!["file"]),
+            (vec!["dir/file"], 2, 1, vec![]),
+        ] {
+            let request = serde_json::json!({"rev": wide.commit_id, "sparsePaths": sparse});
+            let (status, _, body) =
+                post("/api/trees:prefetch", request.to_string().into_bytes()).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let data_of = |wanted| {
+                let found = frames(&body).into_iter();
+                let mut data: Vec<_> = found
+                    .filter(|(kind, _, _)| *kind == wanted)
+                    .map(|(_, _, data)| String::from_utf8_lossy(&data).into_owned())
+                    .collect();
+                data.sort();
+                data
+            };
+            assert_eq!(data_of(wire::KIND_TREE).len(), trees, "{sparse:?}");
+            assert_eq!(
+                data_of(wire::KIND_FILE),
+                vec!["hello\n"; files],
+                "{sparse:?}"
+            );
+            assert_eq!(data_of(wire::KIND_SYMLINK), links, "{sparse:?}");
+        }
+    }
+
+    /// Tailscale knows this peer, but no grant or tag gives it the repository.
+    struct Stranger;
+
+    impl crate::tailscale::PeerResolver for Stranger {
+        fn whois<'a>(
+            &'a self,
+            _peer: std::net::SocketAddr,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = anyhow::Result<crate::tailscale::TailscalePeer>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(crate::tailscale::TailscalePeer {
+                    login_name: None,
+                    node_name: "stranger".to_string(),
+                    tags: vec!["tag:database".to_string()],
+                    grants: Vec::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_fetch_needs_read_authority() {
+        let (_directory, app) = test_app_with(crate::auth::AuthMode::Tailscale {
+            resolver: Arc::new(Stranger),
+            cap_key: crate::tailscale::DEFAULT_CAP_KEY.to_string(),
+        });
+        let body = object_stream::encode_request(&[HELLO_BLOB]);
+
+        let (status, _) = fetch_objects(&app, body.clone(), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "no peer address");
+
+        // A development header is no identity here.
+        let peer = std::net::SocketAddr::from(([100, 64, 0, 9], 4000));
+        let app = app.layer(axum::extract::connect_info::MockConnectInfo(peer));
+        let (status, _) = fetch_objects(&app, body, Some("admin")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "peer without a grant");
+    }
+
+    #[tokio::test]
+    async fn readonly_authority_can_read_forge_queries_and_fetch_objects() {
         let (_directory, app) = test_app();
         seed_default_workspace(&app).await;
 
-        let fetch_body = wire::encode_fetch_request(&[]);
         let (status, headers, body) = call(
             &app,
             Method::POST,
-            "/api/objects:fetch",
-            Body::from(fetch_body),
+            crate::object_stream::PATH,
+            Body::from(object_stream::encode_request(&[HELLO_BLOB])),
             Some("readonly"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_FETCH);
-        assert!(wire::decode_fetch_response(&body).unwrap().is_empty());
-
-        let (status, headers, body) = call(
-            &app,
-            Method::POST,
-            "/api/trees:prefetch",
-            json_body(serde_json::json!({"rev": "@"})),
-            Some("readonly"),
-        )
-        .await;
         assert_eq!(
-            status,
-            StatusCode::OK,
-            "prefetch failed: {}",
-            String::from_utf8_lossy(&body)
+            read_answers(&body, 1),
+            [object_stream::Answer::Found(b"hello\n".to_vec())]
         );
-        assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_FETCH);
-        assert!(!wire::decode_fetch_response(&body).unwrap().is_empty());
 
         for uri in [
             "/api/search?q=hello",

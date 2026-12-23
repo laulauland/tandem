@@ -52,7 +52,9 @@ editor after workspace setup completes. Never run two containers against the
 same workspace concurrently; give each concurrent agent its own node identity
 and distinct workspace name.
 
-Keep `TANDEM_CACHE_DIR` consistent between build and startup (the template sets
-`/var/cache/tandem`). Rebuild periodically to reduce the history a new
-container must fetch. Replacing a container discards unacknowledged edits, so
-stop editing and confirm publication before disposal.
+Keep `TANDEM_CACHE_DIR` and the server URL consistent between build and startup
+(the template sets `/var/cache/tandem`). The cache keeps the objects of each
+server URL apart, so another URL starts with an empty cache. Rebuild
+periodically to reduce the history a new container must fetch. Replacing a
+container discards unacknowledged edits, so stop editing and confirm publication
+before disposal.

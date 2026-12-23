@@ -743,6 +743,12 @@ const OPENAPI_JSON: &str = r##"{
                     "responses": {
                         "200": {
                             "description": "Object bytes",
+                            "headers": {
+                                "tandem-normalized-tree": {
+                                    "description": "Present if the server checked the Git tree against the id, but jj's form of it, which is the body, hashes to another id",
+                                    "schema": {"type": "string"}
+                                }
+                            },
                             "content": {
                                 "application/octet-stream": {
                                     "schema": {"type": "string", "format": "binary"}
@@ -816,52 +822,59 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
-            "/api/objects:fetch": {
+            "/api/objects:stream": {
                 "post": {
-                    "operationId": "fetchObjectsBatch",
-                    "summary": "Fetch a batch of objects",
+                    "operationId": "streamObjects",
+                    "summary": "Stream immutable objects by id",
+                    "description": "Answers up to 4096 ids in request order. The response may end early; its end marker says how many ids were answered. A record can mark a tree as normalized: the server checked the Git tree against the id, but jj's form of it hashes to another id.",
                     "requestBody": {
                         "required": true,
                         "content": {
-                            "application/octet-stream": {
+                            "application/vnd.tandem.fetch": {
                                 "schema": {"type": "string", "format": "binary"}
                             }
                         }
                     },
                     "responses": {
                         "200": {
-                            "description": "Fetched object frames",
+                            "description": "Object stream",
                             "content": {
-                                "application/octet-stream": {
+                                "application/vnd.tandem.fetch": {
                                     "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        },
+                        "503": {
+                            "description": "The host serves as many streams as it can",
+                            "headers": {
+                                "Retry-After": {
+                                    "description": "Seconds to wait before the next attempt",
+                                    "schema": {"type": "integer"}
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
                                 }
                             }
                         }
                     }
                 }
             },
+            "/api/objects:fetch": {
+                "post": {
+                    "operationId": "fetchObjectsV05",
+                    "deprecated": true,
+                    "summary": "Batch read for v0.5.0 clients",
+                    "responses": {"200": {"description": "Object frames"}}
+                }
+            },
             "/api/trees:prefetch": {
                 "post": {
-                    "operationId": "prefetchTree",
-                    "summary": "Prefetch a tree and its missing objects",
-                    "requestBody": {
-                        "required": true,
-                        "content": {
-                            "application/json": {
-                                "schema": {"$ref": "#/components/schemas/PrefetchTreeRequest"}
-                            }
-                        }
-                    },
-                    "responses": {
-                        "200": {
-                            "description": "Prefetched object frames",
-                            "content": {
-                                "application/octet-stream": {
-                                    "schema": {"type": "string", "format": "binary"}
-                                }
-                            }
-                        }
-                    }
+                    "operationId": "prefetchTreeV05",
+                    "deprecated": true,
+                    "summary": "Tree prefetch for v0.5.0 clients",
+                    "responses": {"200": {"description": "Object frames"}}
                 }
             },
             "/api/log": {
@@ -1965,21 +1978,6 @@ const OPENAPI_JSON: &str = r##"{
                             "items": {"type": "string"}
                         },
                         "headCommitId": {"type": ["string", "null"]}
-                    }
-                },
-                "PrefetchTreeRequest": {
-                    "type": "object",
-                    "required": ["rev"],
-                    "properties": {
-                        "rev": {"type": "string"},
-                        "sparsePaths": {
-                            "type": "array",
-                            "items": {"type": "string"}
-                        },
-                        "haveIds": {
-                            "type": "array",
-                            "items": {"type": "string"}
-                        }
                     }
                 },
                 "LogResponse": {

@@ -71,11 +71,15 @@ ENVIRONMENT:
                             work done inside one is work a dying machine takes
                             with it. Defaults to 1000
     TANDEM_CACHE_DIR        Where the client keeps its cache of objects,
-                            operations and views. Everything in it is named by
-                            a hash of its contents, so the directory can be
-                            shared between workspaces and baked into an image.
+                            operations and views. All workspaces and agents of
+                            one OS user share it, and it can be baked into an
+                            image. Entries are kept apart by server URL. Do not
+                            use a directory that another user can write.
                             Defaults to $XDG_CACHE_HOME/tandem, else
                             $HOME/.cache/tandem
+    TANDEM_CACHE_MAX_BYTES  Maximum bytes in that cache, over all servers. The
+                            least recently used entries go first. Defaults to
+                            5368709120 (5 GiB), 0 disables the cache
     TANDEM_DISABLE_CACHE    Set to 1/true to read everything from the server
     TANDEM_NVME_CACHE_MAX_BYTES
                             Maximum bytes the server keeps in its local NVMe
@@ -909,6 +913,7 @@ pub fn main() -> ExitCode {
             create,
             sparse,
         }) => {
+            show_client_warnings();
             let workspace_name = resolve_init_workspace_name(workspace.as_deref());
             run_clone(&server, create, &workspace_name, &dir, &sparse)
         }
@@ -919,7 +924,10 @@ pub fn main() -> ExitCode {
             sparse,
             allow_conflicts,
             json,
-        }) => run_checkout(&server, &dir, &rev, &sparse, allow_conflicts, json),
+        }) => {
+            show_client_warnings();
+            run_checkout(&server, &dir, &rev, &sparse, allow_conflicts, json)
+        }
         Some(Commands::Search {
             query,
             server,
@@ -2548,6 +2556,17 @@ fn resolve_repo_base_url_from(
     ))
 }
 
+/// `clone` and `checkout` do not go through jj's `CliRunner`, which would
+/// install a subscriber. Without one, a degraded transfer looks like a slow
+/// one. stdout stays clean for `--json`.
+fn show_client_warnings() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(std::io::stderr)
+        .without_time()
+        .init();
+}
+
 // ─── Clone ────────────────────────────────────────────────────────────────────
 
 fn run_clone(
@@ -3132,12 +3151,35 @@ fn run_daemon_status(workspace_path_str: &str, json: bool) -> ExitCode {
 
 // ─── jj CLI mode ──────────────────────────────────────────────────────────────
 
+/// `workspace update-stale` is the stock command. This only fills the cache for
+/// it, so that jj does not read a large update one object at a time.
+async fn prefetch_before_update_stale(
+    ui: &mut jj_cli::ui::Ui,
+    command: &jj_cli::cli_util::CommandHelper,
+    dispatch: jj_cli::cli_util::BoxedAsyncCliDispatch<'_>,
+) -> Result<(), jj_cli::command_error::CommandError> {
+    if names_update_stale(command.matches()) {
+        // The command itself reports a workspace that does not load.
+        if let Ok(workspace) = command.load_workspace() {
+            jj_tandem_workspace::prefetch_stale_checkout(&workspace).await;
+        }
+    }
+    dispatch.call(ui, command).await
+}
+
+fn names_update_stale(matches: &clap::ArgMatches) -> bool {
+    matches
+        .subcommand_matches("workspace")
+        .is_some_and(|workspace| workspace.subcommand_name() == Some("update-stale"))
+}
+
 fn run_jj() -> ExitCode {
     use jj_cli::cli_util::CliRunner;
 
     CliRunner::init()
         .version(env!("CARGO_PKG_VERSION"))
         .add_store_factories(jj_tandem_client::tandem_factories())
+        .add_dispatch_hook(prefetch_before_update_stale)
         .run()
         .into()
 }

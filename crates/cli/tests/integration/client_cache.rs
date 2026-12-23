@@ -13,7 +13,7 @@
 //! says what actually arrived.
 
 use crate::common;
-use crate::common::bucket_harness::read_dir_names;
+use crate::common::client_cache::cached_namespaces;
 use crate::common::workspace::first_commit_id;
 use crate::common::ServerFixture;
 
@@ -172,9 +172,10 @@ fn the_cache_lands_where_the_environment_says() {
     let chosen = fx.dir("somewhere-else");
     let (_dir, _commit) = workspace_with_a_commit(&fx, "agent", &chosen);
 
-    // Objects, operations and views all land under the chosen root, each in
-    // the namespace that keeps two ids of different kinds apart.
-    let namespaces = read_dir_names(&chosen);
+    // Objects, operations and views all land under the chosen root, in the
+    // scope of this one repository, each in the namespace that keeps two ids
+    // of different kinds apart.
+    let namespaces = cached_namespaces(&chosen);
     assert!(
         namespaces.contains(&"file".to_string()),
         "no file objects under {}: {namespaces:?}",

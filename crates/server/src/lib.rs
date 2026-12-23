@@ -1,11 +1,13 @@
 //! Network host around the headless Tandem repository authority.
 
 pub mod auth;
+mod compat_v0_5;
 pub mod control;
 pub mod forge;
 pub mod github_mirror;
 mod http;
 mod logging;
+mod object_stream;
 pub mod openapi;
 mod ops;
 mod process;
@@ -28,11 +30,11 @@ use anyhow::{Context, Result};
 use jj_tandem_protocol::forge::{
     CheckRun, DescribeRequest, DiffResponse, GitHubMirrorResponse, LandRequest, LandResponse,
     ListBookmarksResponse, ListChecksResponse, ListWorkspacesResponse, LogResponse,
-    MirrorSyncResponse, MirrorSyncState, MirrorSyncStatus, NewCommitRequest, PrefetchTreeRequest,
-    RebaseRequest, ReportCheckRequest, SearchResponse, SetGitHubMirrorRequest, SnapshotRequest,
-    SnapshotResponse, SquashRequest, TreeListResponse, WorkspaceSummary,
+    MirrorSyncResponse, MirrorSyncState, MirrorSyncStatus, NewCommitRequest, RebaseRequest,
+    ReportCheckRequest, SearchResponse, SetGitHubMirrorRequest, SnapshotRequest, SnapshotResponse,
+    SquashRequest, TreeListResponse, WorkspaceSummary,
 };
-use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
+use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
     MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
 };
@@ -46,6 +48,7 @@ pub struct Server {
     body_admission: Arc<tokio::sync::Semaphore>,
     control_body_admission: Arc<tokio::sync::Semaphore>,
     publish_admission: PublishAdmission,
+    stream_admission: Arc<tokio::sync::Semaphore>,
     pub(crate) github_app: Arc<github_mirror::GitHubAppSlot>,
     pub(crate) mirror_notify: Arc<tokio::sync::Notify>,
     mirror_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -256,6 +259,7 @@ impl Server {
         control_body_admission: Arc<tokio::sync::Semaphore>,
         host_publish: Arc<tokio::sync::Semaphore>,
     ) -> Self {
+        let stream_admission = object_stream::admission(repository.metrics());
         let publish_metrics = repository.metrics().publisher(name);
         Self {
             repository: Arc::new(repository),
@@ -264,6 +268,7 @@ impl Server {
             body_admission,
             control_body_admission,
             publish_admission: PublishAdmission::new(host_publish, publish_metrics),
+            stream_admission,
             github_app: Arc::new(github_mirror::GitHubAppSlot::empty(PathBuf::new())),
             mirror_notify: Arc::new(tokio::sync::Notify::new()),
             mirror_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -280,6 +285,15 @@ impl Server {
             staged_bytes_limit: staging.limit(),
             cache_used_bytes: self.repository.cache_used_bytes(),
         }
+    }
+
+    /// Share one limit between all repositories of a host.
+    pub(crate) fn with_stream_admission(
+        mut self,
+        stream_admission: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        self.stream_admission = stream_admission;
+        self
     }
 
     pub fn with_github_app(
@@ -371,17 +385,6 @@ impl Server {
             workspace_id,
             authority,
         )
-    }
-
-    pub fn fetch_objects_sync(&self, keys: &[FetchObjectKey]) -> Result<Vec<FetchObjectItem>> {
-        self.repository.fetch_objects_sync(keys)
-    }
-
-    pub fn prefetch_tree_sync(
-        &self,
-        req: &PrefetchTreeRequest,
-    ) -> Result<(String, String, Vec<FetchObjectItem>)> {
-        self.repository.prefetch_tree_sync(req)
     }
 
     pub fn list_tree_sync(
@@ -808,7 +811,12 @@ fn test_repo_info_text(var: &str, default: &'static str) -> String {
 
 fn test_repo_info_capabilities() -> Vec<String> {
     let Ok(raw) = std::env::var("TANDEM_TEST_REPO_INFO_CAPABILITIES") else {
-        return vec![wire::RepoCapability::WatchHeads.as_str().to_string()];
+        return [
+            wire::RepoCapability::WatchHeads,
+            wire::RepoCapability::ObjectStream,
+        ]
+        .map(|capability| capability.as_str().to_string())
+        .to_vec();
     };
     let mut caps = Vec::new();
     for token in raw.trim().split(',') {

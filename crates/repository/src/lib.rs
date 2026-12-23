@@ -18,10 +18,12 @@ pub use prepared::PreparedPublishError;
 mod authority;
 mod bucket;
 mod checks;
+pub mod compat_v0_5;
 mod faults;
 mod forge_api;
 mod git_bundle;
 mod mirror;
+pub mod object_transfer;
 mod repair;
 mod scope;
 pub mod storage_v2;
@@ -49,8 +51,8 @@ use tokio::sync::broadcast;
 
 pub use self::bucket::StagingBudget;
 use self::bucket::{record_kind_for_object, DurableOps, PendingBlobs};
-use jj_tandem_jj::proto_convert;
 pub use jj_tandem_jj::protos;
+use jj_tandem_jj::{ids, proto_convert};
 use jj_tandem_protocol::forge::ForgeEvent;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::metrics::Metrics;
@@ -336,26 +338,6 @@ fn head_ids_for_wire(heads: &[String]) -> Vec<Vec<u8>> {
             }
         })
         .collect()
-}
-
-// jj IDs hash semantic values, not protobuf bytes. Upload and replay must use
-// the same decoding and hashing even when protobuf encodings differ.
-fn decode_operation_with_id(data: &[u8]) -> Result<(Vec<u8>, jj_lib::op_store::Operation)> {
-    let proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(data)
-        .context("decode operation proto")?;
-    let operation =
-        proto_convert::operation_from_proto(proto).context("convert operation from proto")?;
-    Ok((
-        jj_lib::content_hash::blake2b_hash(&operation).to_vec(),
-        operation,
-    ))
-}
-
-fn decode_view_with_id(data: &[u8]) -> Result<(Vec<u8>, jj_lib::op_store::View)> {
-    let proto =
-        jj_tandem_jj::protos::simple_op_store::View::decode(data).context("decode view proto")?;
-    let view = proto_convert::view_from_proto(proto).context("convert view from proto")?;
-    Ok((jj_lib::content_hash::blake2b_hash(&view).to_vec(), view))
 }
 
 // Metadata is duplicated into the publish WAL (the operation and view as
@@ -1270,6 +1252,12 @@ impl Repository {
                 let tree_id = TreeId::new(id.to_vec());
                 let tree = pollster::block_on(backend.read_tree(RepoPath::root(), &tree_id))
                     .map_err(|e| backend_read_error(e, "tree", id))?;
+                // jj's encoding has no form for one, and `tree_to_proto` panics.
+                if tree.entries().any(|entry| {
+                    matches!(entry.value(), jj_lib::backend::TreeValue::GitSubmodule(_))
+                }) {
+                    bail!("tree {} contains a Git submodule", to_hex(id));
+                }
                 let proto = proto_convert::tree_to_proto(&tree);
                 Ok(proto.encode_to_vec())
             }
@@ -1461,7 +1449,7 @@ impl Repository {
     }
 
     pub fn put_operation_sync(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let (id, operation) = decode_operation_with_id(data)?;
+        let (id, operation) = ids::operation_with_id(data)?;
         validate_operation_publish_size(data, &operation)?;
         let hex = to_hex(&id);
 
@@ -1482,8 +1470,8 @@ impl Repository {
             "view needs {} bytes (limit {MAX_VIEW_BYTES}); reduce view metadata",
             view.len()
         );
-        let (view_id, _) = decode_view_with_id(view)?;
-        let (_, operation_contents) = decode_operation_with_id(operation)?;
+        let (view_id, _) = ids::view_with_id(view)?;
+        let (_, operation_contents) = ids::operation_with_id(operation)?;
         validate_operation_publish_size(operation, &operation_contents)?;
         anyhow::ensure!(
             operation_contents.view_id.as_bytes() == view_id,
@@ -1516,7 +1504,7 @@ impl Repository {
             "view needs {} bytes (limit {MAX_VIEW_BYTES}); reduce view metadata",
             data.len()
         );
-        let (id, _) = decode_view_with_id(data)?;
+        let (id, _) = ids::view_with_id(data)?;
         let hex = to_hex(&id);
 
         let dir = self.op_store_path.join("views");

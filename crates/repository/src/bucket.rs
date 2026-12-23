@@ -22,10 +22,10 @@ use std::time::Instant;
 
 use super::storage_v2::KIND_OPERATION;
 use super::{
-    decode_operation_with_id, decode_view_with_id, from_hex, head_ids_for_wire, to_hex,
-    write_bytes_if_missing, HeadsMetadata, Repository, UpdateResult, RAW_GIT_COMMIT_MAGIC,
+    from_hex, head_ids_for_wire, to_hex, write_bytes_if_missing, HeadsMetadata, Repository,
+    UpdateResult, RAW_GIT_COMMIT_MAGIC,
 };
-use jj_tandem_jj::ids::is_root_operation_hex;
+use jj_tandem_jj::ids::{self, is_root_operation_hex};
 use jj_tandem_storage::CasError;
 use jj_tandem_wal as wal;
 
@@ -67,7 +67,7 @@ fn validate_wal_entry(op_hex: &str, entry: &wal::WalEntry) -> Result<()> {
                 .all(|record| object_kind_for_record(record.kind).is_some()),
         "WAL records must be blobs followed by exactly one view and one operation"
     );
-    let (operation_id, operation) = decode_operation_with_id(&operation_record.data)?;
+    let (operation_id, operation) = ids::operation_with_id(&operation_record.data)?;
     anyhow::ensure!(
         operation_record.id == entry.op_id && operation_id == entry.op_id,
         "WAL operation content and record ID do not match its header"
@@ -80,7 +80,7 @@ fn validate_wal_entry(op_hex: &str, entry: &wal::WalEntry) -> Result<()> {
             .eq(operation.parents.iter().map(|id| id.as_bytes())),
         "WAL parent IDs do not match its operation parents"
     );
-    let (view_id, _) = decode_view_with_id(&view_record.data)?;
+    let (view_id, _) = ids::view_with_id(&view_record.data)?;
     anyhow::ensure!(
         view_record.id == operation.view_id.as_bytes() && view_id == view_record.id,
         "WAL view content and record ID do not match its operation view"
@@ -1023,12 +1023,12 @@ impl Repository {
             .catalog
             .fetch(KIND_OPERATION, &id)?
             .with_context(|| format!("checkpoint is missing operation {op_hex}"))?;
-        let (actual, operation) = decode_operation_with_id(&bytes)
+        let (actual, operation) = ids::operation_with_id(&bytes)
             .with_context(|| format!("decode checkpoint operation {op_hex}"))?;
         anyhow::ensure!(actual == id, "checkpoint operation does not match {op_hex}");
         let view_id = operation.view_id.as_bytes();
         if view_id.iter().any(|&byte| byte != 0) {
-            let (actual, _) = decode_view_with_id(&self.get_view_sync(view_id)?)
+            let (actual, _) = ids::view_with_id(&self.get_view_sync(view_id)?)
                 .with_context(|| format!("decode view for checkpoint operation {op_hex}"))?;
             anyhow::ensure!(
                 actual == view_id,
@@ -1199,13 +1199,13 @@ impl Repository {
                 continue;
             }
             let expected = from_hex(head)?;
-            let (id, operation) = decode_operation_with_id(&self.get_operation_sync(&expected)?)?;
+            let (id, operation) = ids::operation_with_id(&self.get_operation_sync(&expected)?)?;
             anyhow::ensure!(
                 id == expected,
                 "materialized operation does not match indexed head {head}"
             );
             let (view_id, _) =
-                decode_view_with_id(&self.get_view_sync(operation.view_id.as_bytes())?)?;
+                ids::view_with_id(&self.get_view_sync(operation.view_id.as_bytes())?)?;
             anyhow::ensure!(
                 view_id == operation.view_id.as_bytes(),
                 "materialized view does not match indexed head {head}"
@@ -1724,7 +1724,7 @@ mod tests {
 
     fn valid_wal_entry() -> wal::WalEntry {
         let view = jj_tandem_jj::protos::simple_op_store::View::default().encode_to_vec();
-        let (view_id, _) = decode_view_with_id(&view).unwrap();
+        let (view_id, _) = ids::view_with_id(&view).unwrap();
         let parents = vec![vec![3; 64], vec![5; 64]];
         let operation = jj_tandem_jj::protos::simple_op_store::Operation {
             view_id: view_id.clone(),
@@ -1732,7 +1732,7 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec();
-        let (op_id, _) = decode_operation_with_id(&operation).unwrap();
+        let (op_id, _) = ids::operation_with_id(&operation).unwrap();
         wal::WalEntry {
             op_id: op_id.clone(),
             parents,
@@ -1794,7 +1794,7 @@ mod tests {
                 .unwrap();
                 proto.view_id = vec![9; 64];
                 entry.records[1].data = proto.encode_to_vec();
-                let (id, _) = decode_operation_with_id(&entry.records[1].data).unwrap();
+                let (id, _) = ids::operation_with_id(&entry.records[1].data).unwrap();
                 entry.records[1].id = id.clone();
                 entry.op_id = id;
             }),
