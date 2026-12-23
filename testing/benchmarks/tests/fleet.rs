@@ -37,7 +37,7 @@ fn round_robin_counts_the_backlog_even_when_agents_stall() {
 #[test]
 fn seeded_stream_is_stable() {
     let edit = Edit::new(42, 3, 5);
-    assert_eq!(edit.path(1), "agent-3/5-1");
+    assert_eq!(edit.path(1), "agent-3/5/1");
     assert_eq!(edit.bytes(1), b"seed 42 agent-3-save-5 file 1\n");
     assert_eq!(edit.files().count(), 3);
     assert_eq!(edit.after_save(), Kind::Read);
@@ -66,4 +66,31 @@ fn different_streams_and_file_counts() {
             assert_eq!(edit.files(), 0..count);
         }
     }
+}
+
+#[test]
+fn counters_are_summed_by_one_label() {
+    let page = "# TYPE x counter\n\
+        x_total{route=\"/a\",status=\"200\"} 3\n\
+        x_total{route=\"/b\",status=\"200\"} 4\n\
+        x_total{route=\"/b\",status=\"503\"} 1\n\
+        x_total_other{route=\"/b\",status=\"503\"} 9\n\
+        x_total 5\n";
+    let sums = |label| Vec::from_iter(sum_by(page, "x_total", label));
+    assert_eq!(sums("status"), [("200".into(), 7), ("503".into(), 1)]);
+    assert_eq!(sums("route"), [("/a".into(), 3), ("/b".into(), 5)]);
+    assert_eq!(sums("method"), []);
+}
+
+#[test]
+fn processor_time_is_read_from_proc() {
+    let stat = "7 (a (b) c) S 1 2 3 4 5 6 7 8 9 10 120 34 900 900 20 0 5 0";
+    assert_eq!(process_ticks(stat), Some(154));
+    assert_eq!(process_ticks("7 (gone) Z"), None);
+    let machine = "cpu  10 1 5 1000 50 2 3 4 10 1\ncpu0 1 1 1 1 1 1 1 1 1 1\n";
+    assert_eq!(machine_ticks(machine), Some(25));
+    let status = "Name:\tx\nThreads:\t12\nVmRSS:\t  345 kB\n";
+    assert_eq!(proc_field(status, "Threads"), Some(12));
+    assert_eq!(proc_field(status, "VmRSS"), Some(345));
+    assert_eq!(proc_field(status, "Pss"), None);
 }

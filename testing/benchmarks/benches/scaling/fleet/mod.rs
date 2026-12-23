@@ -1,8 +1,10 @@
 mod daemon;
 mod observe;
 mod recover;
+mod usage;
 
 use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use jj_tandem_benchmarks::{due, offered, Edit, Kind};
@@ -11,13 +13,17 @@ use jj_tandem_protocol::forge::LandResponse;
 use super::*;
 use daemon::Daemon;
 
-const DAEMONS: u64 = 4;
+/// How many agents start at a time. More would measure their start, not load.
+const START_TOGETHER: usize = 8;
 
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     agents: u64,
+    /// The first ones of the agents; the others use HTTP.
+    daemons: u64,
     repos: u64,
     seconds: u64,
+    idle_seconds: u64,
     rate: u64,
     seed: u64,
 }
@@ -30,6 +36,9 @@ struct Agent {
     lands: Vec<(Edit, String)>,
     samples: Vec<(Kind, f64)>,
     unfinished: u64,
+    /// Why it stopped before the end.
+    failure: Option<String>,
+    warnings: Vec<String>,
 }
 
 impl Agent {
@@ -105,6 +114,44 @@ impl Agent {
         Ok(())
     }
 
+    fn start(host: &Host, cfg: Config, proxy: &str, agent: u64) -> Result<Self> {
+        let repo = format!("fleet-{}", agent % cfg.repos);
+        let name = format!("agent-{agent}");
+        // Daemons repeat a refused request on their own. The proxy does it for
+        // the HTTP agents.
+        let daemon = if agent < cfg.daemons {
+            let url = format!("{}/{repo}", host.origin);
+            Some(Daemon::start(&host.root.path().join(&name), &url, &name)?)
+        } else {
+            None
+        };
+        let mut worker = Self {
+            edit: Edit::new(cfg.seed, agent, 0),
+            url: format!("{proxy}/repos/{repo}"),
+            daemon,
+            commit: String::new(),
+            lands: Vec::new(),
+            samples: Vec::new(),
+            unfinished: 0,
+            failure: None,
+            warnings: Vec::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        worker.perform(&host.http, Kind::Save, deadline)?;
+        Ok(worker)
+    }
+
+    /// Work until the end or the first error.
+    fn run(&mut self, cfg: Config, http: &Client, start: Instant) {
+        self.failure = self
+            .drive(cfg, http, start)
+            .err()
+            .map(|error| format!("agent-{}: {error:#}", self.edit.agent));
+        if let Some(daemon) = &self.daemon {
+            self.warnings = daemon.warnings(start + Duration::from_secs(cfg.seconds));
+        }
+    }
+
     fn drive(&mut self, cfg: Config, http: &Client, start: Instant) -> Result<()> {
         let mut kind = Kind::Save;
         let end = start + Duration::from_secs(cfg.seconds);
@@ -151,16 +198,19 @@ impl Agent {
 }
 
 pub(super) fn run(host: &mut Host) -> Result<Value> {
+    let agents = env_number("TANDEM_BENCH_FLEET_AGENTS", 100)?;
     let cfg = Config {
-        agents: env_number("TANDEM_BENCH_FLEET_AGENTS", 100)?,
+        agents,
+        daemons: env_number("TANDEM_BENCH_FLEET_DAEMONS", agents.min(4))?,
         repos: env_number("TANDEM_BENCH_FLEET_REPOS", 1)?,
         seconds: env_number("TANDEM_BENCH_FLEET_SECS", 60)?,
+        idle_seconds: env_number("TANDEM_BENCH_FLEET_IDLE_SECS", 20)?,
         rate: env_number("TANDEM_BENCH_FLEET_RATE", 0)?,
         seed: env_number("TANDEM_BENCH_FLEET_SEED", 42)?,
     };
     ensure!(
-        cfg.agents >= DAEMONS && (1..=cfg.agents).contains(&cfg.repos) && cfg.seconds > 0,
-        "fleet requires >=4 agents, 1..=agents repositories and positive seconds"
+        cfg.daemons <= cfg.agents && (1..=cfg.agents).contains(&cfg.repos) && cfg.seconds > 0,
+        "fleet requires at most as many daemons as agents, 1..=agents repositories and positive seconds"
     );
     run_seed(host, cfg).with_context(|| format!("fleet seed {}", cfg.seed))
 }
@@ -168,65 +218,39 @@ pub(super) fn run(host: &mut Host) -> Result<Value> {
 fn run_seed(host: &mut Host, cfg: Config) -> Result<Value> {
     let proxy = ClientProxy::fleet(&host.origin)?;
     for repo in 0..cfg.repos {
-        host.create_repository(&format!("fleet-{repo}"))?.seed(1)?;
+        // Dropping it would delete it from a real bucket.
+        ManuallyDrop::new(host.create_repository(&format!("fleet-{repo}"))?).seed(1)?;
     }
-    let mut agents = Vec::new();
-    for agent in 0..cfg.agents {
-        let repo = format!("fleet-{}", agent % cfg.repos);
-        let name = format!("agent-{agent}");
-        let daemon = if agent < DAEMONS {
-            Some(Daemon::start(
-                &host.root.path().join(&name),
-                &format!("{}/{repo}", proxy.origin),
-                &name,
-            )?)
-        } else {
-            None
-        };
-        let mut worker = Agent {
-            edit: Edit::new(cfg.seed, agent, 0),
-            daemon,
-            url: format!("{}/repos/{repo}", proxy.origin),
-            commit: String::new(),
-            lands: Vec::new(),
-            samples: Vec::new(),
-            unfinished: 0,
-        };
-        worker
-            .perform(
-                &host.http,
-                Kind::Save,
-                Instant::now() + Duration::from_secs(30),
-            )
-            .with_context(|| format!("warm-up {name}"))?;
-        agents.push(worker);
-    }
+    let mut agents = start_agents(host, cfg, &proxy.origin)?;
+    eprintln!("   {} agents, {} daemons", cfg.agents, cfg.daemons);
 
     host.set_distance(true);
+    let pids = usage::Pids {
+        server: host.child.id(),
+        daemons: agents
+            .iter()
+            .filter_map(|agent| Some(agent.daemon.as_ref()?.pid()))
+            .collect(),
+    };
+    let idle = observe::idle(host, cfg, &pids)?;
     let mut observation = observe::Observation::start(host)?;
     proxy.take_refusals();
     let barrier = Barrier::new(agents.len() + 1);
     let clock = OnceLock::new();
     let client = host.http.clone();
-    let workload = thread::scope(|scope| -> Result<()> {
-        let workers: Vec<_> = agents
-            .iter_mut()
-            .map(|agent| {
-                scope.spawn(|| {
-                    barrier.wait();
-                    agent.drive(cfg, &client, *clock.get_or_init(Instant::now))
-                })
-            })
-            .collect();
+    let measured = thread::scope(|scope| -> Result<()> {
+        for agent in &mut agents {
+            scope.spawn(|| {
+                barrier.wait();
+                agent.run(cfg, &client, *clock.get_or_init(Instant::now));
+            });
+        }
         barrier.wait();
         let start = *clock.get_or_init(Instant::now);
-        let measured = observation.measure(host, cfg, start);
+        let measured = observation.measure(host, cfg, &pids, start);
         observation.refused = proxy.take_refusals();
         host.child.kill()?;
         host.child.wait()?;
-        for worker in workers {
-            worker.join().expect("agent panicked")?;
-        }
         measured
     });
     for agent in &mut agents {
@@ -234,8 +258,42 @@ fn run_seed(host: &mut Host, cfg: Config) -> Result<Value> {
     }
     drop(proxy);
     host.set_distance(false);
-    let report = observation.report(host, cfg, &agents);
-    recover::check(host, cfg, &agents)?;
-    workload?;
-    report
+    let mut used = observation.bucket_used();
+    let mut report = observation.report(host, cfg, &agents)?;
+    report["idle"] = idle;
+    report["recovery"] = recover::check(host, cfg, &agents)?;
+    if matches!(host.bucket, Bucket::S3) {
+        for repo in 0..cfg.repos {
+            host.purge(&format!("fleet-{repo}"))?;
+        }
+    }
+    used.add(&host.metrics_page()?);
+    eprintln!("   bucket in the whole run: {used}");
+    report["bucket_total"] = json!(used);
+    measured?;
+    let failed = agents.iter().filter(|a| a.failure.is_some()).count();
+    ensure!(failed == 0, "{failed} agents stopped with an error");
+    Ok(report)
+}
+
+fn start_agents(host: &Host, cfg: Config, proxy: &str) -> Result<Vec<Agent>> {
+    let ids: Vec<_> = (0..cfg.agents).collect();
+    let mut agents = Vec::new();
+    for ids in ids.chunks(START_TOGETHER) {
+        agents.extend(thread::scope(|scope| {
+            let starts: Vec<_> = ids
+                .iter()
+                .map(|id| scope.spawn(move || Agent::start(host, cfg, proxy, *id)))
+                .collect();
+            starts
+                .into_iter()
+                .zip(ids)
+                .map(|(start, id)| {
+                    let agent = start.join().expect("an agent panicked");
+                    agent.with_context(|| format!("start agent-{id}"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?);
+    }
+    Ok(agents)
 }

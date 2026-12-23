@@ -6,8 +6,12 @@ use super::*;
 pub(super) struct Daemon {
     child: Child,
     root: PathBuf,
-    out: Receiver<String>,
+    staged: PathBuf,
+    out: Receiver<Line>,
+    err: Receiver<Line>,
 }
+
+type Line = (Instant, String);
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -16,11 +20,11 @@ impl Drop for Daemon {
     }
 }
 
-fn lines(pipe: impl Read + Send + 'static) -> Receiver<String> {
+fn lines(pipe: impl Read + Send + 'static) -> Receiver<Line> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
+            let _ = tx.send((Instant::now(), line));
         }
     });
     rx
@@ -48,10 +52,18 @@ impl Daemon {
             .spawn()?;
         let err = lines(child.stderr.take().unwrap());
         let out = lines(child.stdout.take().unwrap());
-        let daemon = Self { child, root, out };
+        let staged = dir.join("staged");
+        let daemon = Self {
+            child,
+            root,
+            staged,
+            out,
+            err,
+        };
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let line = err
+            let (_, line) = daemon
+                .err
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .context("waiting for daemon watcher")?;
             if line.starts_with("watching ") {
@@ -61,13 +73,31 @@ impl Daemon {
         Ok(daemon)
     }
 
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The warnings that it printed before `end`.
+    pub(super) fn warnings(&self, end: Instant) -> Vec<String> {
+        self.err
+            .try_iter()
+            .filter(|(at, line)| *at < end && line.starts_with("warning: "))
+            .map(|(_, line)| line)
+            .collect()
+    }
+
     pub(super) fn save(&self, edit: Edit, deadline: Instant) -> Result<String> {
-        fs::create_dir_all(self.root.join(format!("agent-{}", edit.agent)))?;
+        // All files of the edit appear at once. A daemon that saw a part of
+        // them would report a save that is not the whole edit.
+        fs::create_dir(&self.staged)?;
         for file in edit.files() {
-            fs::write(self.root.join(edit.path(file)), edit.bytes(file))?;
+            fs::write(self.staged.join(file.to_string()), edit.bytes(file))?;
         }
+        let place = self.root.join(edit.dir());
+        fs::create_dir_all(place.parent().unwrap())?;
+        fs::rename(&self.staged, place)?;
         loop {
-            let line = self
+            let (_, line) = self
                 .out
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
             if line.starts_with("published op=") {

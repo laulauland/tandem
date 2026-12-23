@@ -2,12 +2,17 @@ use jj_tandem_protocol::forge::{LogResponse, TreeListResponse};
 
 use super::*;
 
-pub(super) fn check(host: &mut Host, cfg: Config, agents: &[Agent]) -> Result<()> {
+pub(super) fn check(host: &mut Host, cfg: Config, agents: &[Agent]) -> Result<Value> {
     let disk = host.root.path().join("disk");
     fs::remove_dir_all(&disk)?;
     isolated_home(&disk)?;
     host.child = host.command.spawn()?;
-    wait_for_server(host.origin.trim_start_matches("http://"), &mut host.child)?;
+    let ready = host.wait_until_ready()?;
+    eprintln!(
+        "   the new server was ready after {:.1} s",
+        ready.as_secs_f64()
+    );
+    let started = Instant::now();
 
     for repo in 0..cfg.repos {
         let url = format!("{}/repos/fleet-{repo}/api", host.origin);
@@ -37,7 +42,7 @@ pub(super) fn check(host: &mut Host, cfg: Config, agents: &[Agent]) -> Result<()
         }
     }
     eprintln!("   cold recovery passed (seed {})", cfg.seed);
-    Ok(())
+    Ok(json!({ "ready_s": ready.as_secs_f64(), "check_s": started.elapsed().as_secs_f64() }))
 }
 
 fn land_history(http: &Client, url: &str) -> Result<BTreeMap<String, String>> {

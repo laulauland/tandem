@@ -1,5 +1,7 @@
-//! Reproducible edits and arrival times for the scaling fleet.
+//! Reproducible edits and arrival times for the scaling fleet, and the reading
+//! of what it cost.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,9 +49,14 @@ impl Edit {
     }
 
     // Snapshots rewrite the working copy. Give each edit permanent paths so
-    // every acknowledged byte must survive in the recovered workspace tip.
+    // every acknowledged byte must survive in the recovered workspace tip. A
+    // directory for each edit lets a daemon see all of its files at once.
+    pub fn dir(self) -> String {
+        format!("agent-{}/{}", self.agent, self.round)
+    }
+
     pub fn path(self, file: u64) -> String {
-        format!("agent-{}/{}-{file}", self.agent, self.round)
+        format!("{}/{file}", self.dir())
     }
 
     pub fn bytes(self, file: u64) -> Vec<u8> {
@@ -78,4 +85,59 @@ pub fn due(agent: u64, agents: u64, slot: u64, rate: u64) -> Duration {
 
 pub fn offered(agent: u64, agents: u64, seconds: u64, rate: u64) -> u64 {
     (seconds * rate).saturating_sub(agent).div_ceil(agents)
+}
+
+/// The sum of the counters called `name` on a `/metrics` page, by the value of
+/// `label`. A counter without that label is left out.
+pub fn sum_by(page: &str, name: &str, label: &str) -> BTreeMap<String, u64> {
+    let mut sums = BTreeMap::new();
+    for line in page.lines() {
+        let Some((series, value)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let Some(labels) = series
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('{'))
+        else {
+            continue;
+        };
+        let found = labels
+            .split(&format!("{label}=\""))
+            .nth(1)
+            .and_then(|rest| rest.split('"').next());
+        if let (Some(found), Ok(value)) = (found, value.parse::<f64>()) {
+            *sums.entry(found.to_owned()).or_default() += value as u64;
+        }
+    }
+    sums
+}
+
+/// User and system time in clock ticks, from `/proc/<pid>/stat`.
+pub fn process_ticks(stat: &str) -> Option<u64> {
+    // The program name can contain spaces and brackets.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
+    let mut next = || fields.next()?.parse::<u64>().ok();
+    Some(next()? + next()?)
+}
+
+/// Time of all processors that was not idle, in clock ticks, from `/proc/stat`.
+pub fn machine_ticks(stat: &str) -> Option<u64> {
+    let fields: Vec<u64> = stat
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_whitespace()
+        .map_while(|field| field.parse().ok())
+        .collect();
+    // user nice system idle iowait irq softirq steal; the rest is in `user`.
+    let idle = fields.get(3)? + fields.get(4)?;
+    Some(fields.iter().take(8).sum::<u64>() - idle)
+}
+
+/// The number in a `Name:   123 kB` line of a `/proc` file.
+pub fn proc_field(text: &str, name: &str) -> Option<u64> {
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+    line.split_whitespace().next()?.parse().ok()
 }

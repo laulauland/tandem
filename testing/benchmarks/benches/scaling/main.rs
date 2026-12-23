@@ -10,14 +10,16 @@
 //! | `TANDEM_BENCH_BIN` | binary under test (default: a release build) |
 //! | `TANDEM_BENCH_BACKENDS` | list of `directory`, `latency`, `s3` |
 //! | `TANDEM_BENCH_BUCKET_RTT_MS` | delay per bucket request for `latency` (default 20) |
-//! | `TANDEM_BENCH_FLEET_AGENTS` | writers (100, including four daemons, minimum 4) |
+//! | `TANDEM_BENCH_FLEET_AGENTS` | writers (100) |
+//! | `TANDEM_BENCH_FLEET_DAEMONS` | writers that are `tandem daemon` processes (4); the others use HTTP |
+//! | `TANDEM_BENCH_FLEET_IDLE_SECS` | time to measure connected daemons without work (20) |
 //! | `TANDEM_BENCH_FLEET_REPOS` | repositories sharing the host (1) |
 //! | `TANDEM_BENCH_FLEET_SECS` | measurement time (60) after one warm-up save per writer |
 //! | `TANDEM_BENCH_FLEET_RATE` | operations/s across all writers (0 = closed loop) |
 //! | `TANDEM_BENCH_FLEET_SEED` | workload seed (42) |
 //! | `TANDEM_BENCH_PUBLISH_SECS` | time per publisher count (default 10) |
 //! | `TANDEM_BENCH_COMPACTION_LANDS` | history sizes (`100,400,1200`) |
-//! | `TANDEM_TEST_S3_BUCKET` | real bucket for the `s3` backend |
+//! | `TANDEM_TEST_S3_BUCKET` | real bucket for the `s3` backend; a run writes only below a new prefix in it |
 //! | `TANDEM_BENCH_OUTPUT_DIR` | absolute output directory |
 //!
 //! Each scenario and backend writes one JSON file. The fixture is built with no
@@ -59,6 +61,8 @@ const SEED_CHUNK: usize = 1000;
 use doubles::RETRY_PAUSE;
 /// A host that refuses one change for this long is broken, not busy.
 const RETRY_LIMIT: Duration = Duration::from_secs(300);
+/// A new server waits up to about 10 s for the lease of one that was killed.
+const READY_LIMIT: Duration = Duration::from_secs(60);
 
 fn main() -> Result<()> {
     // Cargo passes `--bench`; anything that is not a flag selects a scenario.
@@ -90,10 +94,6 @@ fn main() -> Result<()> {
     for backend in backends.split(',').map(str::trim) {
         for (name, run) in &scenarios {
             if !wanted.is_empty() && !wanted.iter().any(|wanted| wanted == name) {
-                continue;
-            }
-            if *name == "fleet" && backend == "s3" {
-                eprintln!("Skipping fleet, which crash-tests only local buckets");
                 continue;
             }
             eprintln!("── {name} / {backend}");
@@ -177,7 +177,10 @@ impl Host {
             "s3" => {
                 let spec = std::env::var("TANDEM_TEST_S3_BUCKET")
                     .context("the s3 backend needs TANDEM_TEST_S3_BUCKET")?;
-                (Bucket::S3, unique_prefix(&spec))
+                let spec = unique_prefix(&spec);
+                let place = spec.split('?').next().unwrap_or_default();
+                eprintln!("   everything goes below {place}");
+                (Bucket::S3, spec)
             }
             other => bail!("unknown backend {other}"),
         };
@@ -209,8 +212,39 @@ impl Host {
             bucket,
             bucket_spec: spec,
         };
-        wait_for_server(&addr, &mut host.child)?;
+        host.wait_until_ready()?;
         Ok(host)
+    }
+
+    /// Wait until the server can work, and return how long that was. A server
+    /// without `/readyz` is ready when it answers.
+    fn wait_until_ready(&mut self) -> Result<Duration> {
+        let started = Instant::now();
+        wait_for_server(self.origin.trim_start_matches("http://"), &mut self.child)?;
+        loop {
+            let answer = self
+                .http
+                .get(format!("{}/readyz", self.origin))
+                .timeout(Duration::from_secs(5))
+                .send();
+            let state = match answer {
+                Ok(answer)
+                    if answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND =>
+                {
+                    return Ok(started.elapsed());
+                }
+                Ok(answer) => answer.text().unwrap_or_default(),
+                Err(error) => error.to_string(),
+            };
+            if let Some(status) = self.child.try_wait()? {
+                bail!("the server ended before it was ready ({status})");
+            }
+            ensure!(
+                started.elapsed() < READY_LIMIT,
+                "the server was not ready after {READY_LIMIT:?}: {state}"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// How long another server with an empty disk needs, from its start to its
@@ -291,17 +325,34 @@ impl Host {
         }
     }
 
+    /// The page of `/metrics`; empty when the binary under test has none.
+    fn metrics_page(&self) -> Result<String> {
+        let response = self.http.get(format!("{}/metrics", self.origin)).send()?;
+        Ok(if response.status().is_success() {
+            response.text()?
+        } else {
+            String::new()
+        })
+    }
+
+    /// Delete a repository and its objects.
+    fn purge(&self, name: &str) -> Result<()> {
+        self.http
+            .delete(format!("{}/api/repos/{name}?purge=true", self.origin))
+            .send()?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// Sum of the matching samples in `/metrics`, without the periodic bucket
     /// probe; `None` when the binary under test has no such endpoint.
     fn metric_sum(&self, name: &str, label: &str) -> Result<Option<f64>> {
-        let response = self.http.get(format!("{}/metrics", self.origin)).send()?;
-        if !response.status().is_success() {
+        let page = self.metrics_page()?;
+        if page.is_empty() {
             return Ok(None);
         }
         Ok(Some(
-            response
-                .text()?
-                .lines()
+            page.lines()
                 .filter(|line| {
                     line.starts_with(name)
                         && line.contains(label)
@@ -367,14 +418,7 @@ impl Drop for Repo<'_> {
     fn drop(&mut self) {
         // Only a real bucket outlives the run.
         if matches!(self.host.bucket, Bucket::S3) {
-            let _ = self
-                .host
-                .http
-                .delete(format!(
-                    "{}/api/repos/{}?purge=true",
-                    self.host.origin, self.name
-                ))
-                .send();
+            let _ = self.host.purge(&self.name);
         }
     }
 }
