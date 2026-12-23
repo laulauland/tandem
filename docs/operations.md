@@ -148,6 +148,7 @@ Metrics that matter, and when to alert:
 | `tandem_ready` | `== 0` for 2 minutes, or the target is absent. |
 | `tandem_repositories_behind{state}` | `state=~"blocked\|poisoned"` is more than 0 for 2 minutes: these repositories take no writes. The log names them. |
 | `tandem_damaged_caches` | It is more than 0: see [Damaged host caches](#damaged-host-caches). |
+| `tandem_untrusted_caches_total` | It increases while the host did not restart. Each one is a cold start of a repository: see [Caches after a hard stop](#caches-after-a-hard-stop). |
 | `tandem_http_requests_total{route,method,status}` | The share of `5xx` is more than 1% for 10 minutes. |
 | `tandem_publish_rejected_total{repository,reason}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503`, or `500` for `closed`. `queue_full` and `peer_full` are too much load, for the repository or from one identity. `host_full`: too many publishes wait on this host, and this repository has its share. `outage` is the bucket. |
 | `tandem_publish_lane_closed{repository}` | It is more than 0: a publish had a panic, and the server needs a restart. |
@@ -176,9 +177,9 @@ The publishes of one repository wait in one queue and go to the bucket in groups
   to 30 seconds, once for each step.
 - **Slow bucket:** `tandem_publish_phase_seconds` is high for `store`, `write` or
   `read`.
-- **Slow disk:** the same metric is high for `plan` or `apply`: jj syncs each file
-  of the operation that a land makes. If all phases are short and the wait is
-  long, see the lock time of `compact`.
+- **Slow disk:** the same metric is high for `plan` or `apply`. They
+  read the host cache and write to it, but do not sync it. If all phases are short
+  and the wait is long, see the lock time of `compact`.
 - **Closed lane:** `tandem_publish_lane_closed` is 1. The log has the panic. The
   publishes get `500`, because only a restart helps.
 - **Slow uploads:** all request bodies of one repository take two thirds of the
@@ -276,6 +277,43 @@ it, except together with the repository, so it uses disk space until then.
 An error of the bucket does not move a cache. An error of the operating system,
 such as too many open files, a full disk, or a missing permission, does not
 either: correct the cause, and the next request opens the repository again.
+
+To use the old cache again, stop the forge, delete `repos/<name>`, move the old
+cache to that place, delete its file `.tandem-cache`, and start the forge. That
+file says who wrote to the cache last. With it, the forge can refuse the cache
+again. Without it, the forge uses the cache, and never deletes it.
+
+### Caches after a hard stop
+
+The forge does not sync the files of the host cache to the disk, because the
+bucket has all data before a client gets an answer. After a power loss or a
+kernel crash, a cache can thus have empty or old files. The forge does not trust
+such a cache and builds it again from the bucket at the first use. The log gives
+the reason, and `tandem_untrusted_caches_total` counts them.
+
+- A clean stop (`SIGTERM`) on Linux keeps the caches, also for the next boot. A
+  killed process keeps them on the same boot and mount.
+- A killed container loses them, because its volume gets a new mount. On a kernel
+  older than 6.8 and on macOS, each hard stop costs the caches. On macOS, a clean
+  stop does also.
+- The old cache is in `replaced/<name>` until the new one is ready. Then the
+  forge deletes it. There is one exception: a cache that a release up to v0.5.0
+  made goes to `damaged/`, as above.
+- v0.5.0 does not know the file `.tandem-cache` and does not change it. If you go
+  back to v0.5.0, delete this file in each `repos/<name>` before you start this
+  version again. Without that, the forge can delete the only copy of an object
+  that v0.5.0 did not store.
+
+One forge uses a cache directory at a time. It holds a lock on `.tandem-lock`
+there until its process ends. A second forge does not start and names the
+directory.
+
+The cache can be on a `tmpfs` if the memory is sufficient: each boot is then a
+cold start. First make sure that no cache of a release up to v0.5.0 is necessary.
+Do not put a filesystem bucket on a `tmpfs`, because it is the only copy.
+
+With `--single-repo`, the directory is also a jj workspace. The server syncs its
+files as jj does, and does not build it again.
 
 ## Backups
 

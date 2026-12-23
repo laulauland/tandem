@@ -79,7 +79,10 @@ impl Bucket {
             cache.to_path_buf(),
             Some(self.root.path().join("bucket").to_str().unwrap()),
             faults.clone(),
-            budget.clone(),
+            crate::HostResources {
+                staging_budget: budget.clone(),
+                ..crate::HostResources::new(crate::Directory::Cache)
+            },
         )
         .unwrap();
         TestRepo {

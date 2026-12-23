@@ -34,6 +34,7 @@ url.workspace = true
 workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 prost.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

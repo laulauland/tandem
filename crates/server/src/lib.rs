@@ -13,6 +13,7 @@ pub mod openapi;
 mod ops;
 mod process;
 pub mod readiness;
+mod rebuild;
 pub mod site;
 mod streaming;
 pub mod tailscale;
@@ -37,7 +38,8 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
-    Caller, Lag, MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
+    Caller, Directory, HostResources, Lag, MalformedId, NotFound, PublishAuthority, Repository,
+    ScopeDenied, UpdateResult,
 };
 use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
 use tokio::sync::broadcast;
@@ -124,13 +126,8 @@ type BodyPermits = Vec<tokio::sync::OwnedSemaphorePermit>;
 
 impl Server {
     pub fn new(repo: PathBuf, bucket: Option<&str>, auth_mode: AuthMode) -> Result<Self> {
-        let settings = user_settings()?;
-        Ok(Self::from_repository_with_admission(
-            Repository::new(&settings, repo, bucket)?,
-            SINGLE_REPOSITORY,
-            auth_mode,
-            BodyAdmission::default(),
-        ))
+        let faults = jj_tandem_repository::FaultPoints::from_environment();
+        Self::new_with_faults_for_test(repo, bucket, auth_mode, faults)
     }
 
     pub(crate) fn new_with_faults_and_budget(
@@ -142,14 +139,12 @@ impl Server {
         body_admission: BodyAdmission,
     ) -> Result<Self> {
         let settings = user_settings()?;
+        let host = HostResources {
+            staging_budget,
+            ..HostResources::new(Directory::Workspace)
+        };
         Ok(Self::from_repository_with_admission(
-            Repository::new_with_faults_and_budget(
-                &settings,
-                repo,
-                bucket,
-                faults,
-                staging_budget,
-            )?,
+            Repository::new_with_faults_and_budget(&settings, repo, bucket, faults, host)?,
             SINGLE_REPOSITORY,
             auth_mode,
             body_admission,
@@ -812,7 +807,8 @@ pub struct ServeOptions {
     pub state_dir: Option<PathBuf>,
 }
 
-pub async fn run_serve(opts: ServeOptions) -> Result<()> {
+/// Give the server a chance to note a clean stop, with [`StoppedServer`].
+pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
     let (log_tx, _) = broadcast::channel::<control::LogEvent>(1024);
     logging::init_tracing(&opts.log_level, &opts.log_format, log_tx.clone())?;
     tracing::info!(
@@ -830,6 +826,9 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     }
 
     let cache_root = PathBuf::from(&opts.repo_path);
+    if !opts.single_repo {
+        jj_tandem_storage::hold_cache_root(&cache_root)?;
+    }
     let state_dir = opts
         .state_dir
         .clone()
@@ -852,7 +851,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     let auth_mode = opts.auth.into_mode();
     let (host, api, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
         let server = Arc::new(
-            Server::new(cache_root, opts.bucket.as_deref(), auth_mode)?
+            Server::new(cache_root.clone(), opts.bucket.as_deref(), auth_mode)?
                 .with_github_app_slot(Arc::clone(&github_slot))
                 .with_mirror_notify(Arc::clone(&mirror_notify)),
         );
@@ -870,7 +869,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             .clone()
             .unwrap_or_else(|| cache_root.join("bucket").to_string_lossy().into_owned());
         let forge = Arc::new(
-            forge::ForgeServer::new(cache_root, bucket_spec.clone(), auth_mode)?
+            forge::ForgeServer::new(cache_root.clone(), bucket_spec.clone(), auth_mode)?
                 .with_github_app_slot(Arc::clone(&github_slot))
                 .with_mirror_notify(Arc::clone(&mirror_notify)),
         );
@@ -899,6 +898,10 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     };
     let compaction = compaction_actor(host.metrics());
     let ops = ops::Ops::new(host);
+    let stopped = StoppedServer {
+        cache_root,
+        repair: ops.repair(),
+    };
     let router = ops.router(api);
     let single_mirror_server = single_compactor.clone();
     let forge_mirror_server = forge_compactor.clone();
@@ -1123,7 +1126,41 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         }
     }
     tracing::info!("tandem server stopped");
-    Ok(())
+    Ok(stopped)
+}
+
+/// A server that answers no requests any more.
+#[must_use]
+pub struct StoppedServer {
+    cache_root: PathBuf,
+    /// Held by a repair, which has a thread of its own.
+    repair: Arc<tokio::sync::Mutex<PathBuf>>,
+}
+
+impl StoppedServer {
+    /// Let the next server trust the local caches also after a restart of the
+    /// system. Call this only when the runtime of the server is gone: a request
+    /// whose client left can still write to a cache until then.
+    pub fn note_clean_stop(self) {
+        let Ok(_no_repair) = self.repair.try_lock() else {
+            tracing::warn!(
+                "a repair still writes to a local cache; \
+                 the next server builds the caches again after a restart of the system"
+            );
+            return;
+        };
+        let caches: Vec<_> = rebuild::entries(&self.cache_root.join("repos"))
+            .map(|cache| cache.path())
+            .collect();
+        match jj_tandem_storage::mark_clean_stop(&self.cache_root, &caches) {
+            Ok(caches) => tracing::info!(caches, "local caches are complete on the disk"),
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                "local caches are possibly not complete on the disk; \
+                 the next server builds them again after a restart of the system"
+            ),
+        }
+    }
 }
 
 impl From<jj_tandem_repository::BucketStatus> for control::BucketStatus {

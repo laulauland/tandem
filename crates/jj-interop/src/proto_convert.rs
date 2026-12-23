@@ -367,7 +367,9 @@ pub fn view_to_proto(view: &View) -> crate::protos::simple_op_store::View {
             (AsRef::<str>::as_ref(name).to_owned(), id.to_bytes())
         })
         .collect();
-    let head_ids = view.head_ids.iter().map(|id| id.to_bytes()).collect();
+    // Sorted as in jj: the same view then has the same bytes.
+    let mut head_ids: Vec<_> = view.head_ids.iter().map(|id| id.to_bytes()).collect();
+    head_ids.sort();
 
     let bookmarks = bookmark_views_to_proto_legacy(&view.local_bookmarks, &view.remote_views);
 

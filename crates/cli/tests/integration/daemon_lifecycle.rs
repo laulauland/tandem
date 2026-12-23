@@ -144,3 +144,43 @@ fn a_signal_does_not_undo_the_work_before_it() {
     signal(&server, libc::SIGTERM);
     wait_for_exit(&mut server, Duration::from_secs(10), "final SIGTERM");
 }
+
+/// Only after a clean stop can the next server trust the caches on a new boot.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_forge_notes_a_clean_stop_in_its_caches() {
+    let tmp = TempDir::new().unwrap();
+    let home = common::isolated_home(tmp.path());
+    let cache = tmp.path().join("forge-cache");
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let writer = || {
+        let mark = std::fs::read(cache.join("repos/app/.tandem-cache")).unwrap();
+        let mark: serde_json::Value = serde_json::from_slice(&mark).unwrap();
+        mark["writer"].clone()
+    };
+
+    let args = ["--auth", "none", "--bucket", bucket.to_str().unwrap()];
+    for (run, sig, clean) in [(0, libc::SIGTERM, true), (1, libc::SIGKILL, false)] {
+        let addr = common::free_addr();
+        let mut forge = common::spawn_forge_server(&cache, &addr, &args, &[], &home);
+        common::wait_for_forge_server(&addr, &mut forge);
+        let command: &[&str] = match run {
+            0 => &["repo", "create", "app", "--server", &addr],
+            _ => &["clone", &format!("http://{addr}/repos/app"), "clone"],
+        };
+        common::assert_ok(&common::run_tandem_in(tmp.path(), command, &home), "use it");
+        assert!(writer().is_object());
+
+        // A second server does not get the directory of a living one.
+        let second = common::free_addr();
+        let mut second = common::spawn_forge_server(&cache, &second, &args, &[], &home);
+        let status = wait_for_exit(&mut second, Duration::from_secs(10), "a second forge");
+        assert_eq!(status.code(), Some(1));
+        assert!(writer().is_object());
+
+        signal(&forge, sig);
+        wait_for_exit(&mut forge, Duration::from_secs(10), "a forge");
+        assert_eq!(writer().is_null(), clean);
+    }
+}

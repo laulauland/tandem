@@ -16,6 +16,8 @@
 #[cfg(feature = "s3")]
 mod http_trace;
 
+mod cache_mark;
+mod cache_root;
 mod directory;
 mod disk;
 mod measured;
@@ -31,7 +33,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use directory::FsObjectStore;
+pub use cache_mark::{enter_cache, mark_clean_stop, UntrustedCache, CACHE_MARK};
+pub use cache_root::hold_cache_root;
+pub use directory::{sync_dir, FsObjectStore};
 use metrics::Metrics;
 
 // ─── Trait ────────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-//! What a directory bucket did to the disk, and what a power loss leaves of it.
+//! What this thread did to the disk, and what a power loss leaves of it.
 //!
 //! The rules are weaker than those of a real file system: names in a directory
 //! that is not synced are kept or lost one by one, in any combination, and the
@@ -17,6 +17,10 @@ pub(crate) enum Op {
     Rename(PathBuf, PathBuf),
     Remove(PathBuf),
     SyncDir(PathBuf),
+    SyncAll,
+    /// The kernel gives up the writes that failed, and tells it only once: the
+    /// next sync has no error.
+    FailedSyncAll,
     /// The lock of the bucket. It changes nothing on the disk.
     Lock,
     Unlock,
@@ -68,6 +72,14 @@ pub(super) fn attempt() -> io::Result<()> {
             Ok(())
         }
         None => Ok(()),
+    })
+}
+
+pub(super) fn attempt_sync_all() -> io::Result<()> {
+    attempt().inspect_err(|_| {
+        if JOURNAL.with_borrow(|journal| journal.fault.is_none()) {
+            record(Op::FailedSyncAll);
+        }
     })
 }
 
@@ -142,6 +154,17 @@ impl Disk {
                 names.durable = names.now.clone();
                 names.pending.clear();
             }
+            Op::SyncAll => {
+                self.files.iter_mut().for_each(|(_, synced)| *synced = true);
+                for names in self.directories.values_mut() {
+                    names.durable = names.now.clone();
+                    names.pending.clear();
+                }
+            }
+            Op::FailedSyncAll => {
+                let lost = self.files.iter_mut().filter(|(_, synced)| !synced);
+                lost.for_each(|file| *file = (Vec::new(), true));
+            }
             Op::Lock | Op::Unlock => {}
         }
     }
@@ -177,7 +200,7 @@ pub(crate) fn after_power_loss(
                 Entry::Directory => drop(open.insert(path)),
                 Entry::File(file) => {
                     let (data, synced) = &disk.files[file];
-                    let kept = if *synced {
+                    let kept = if *synced || chance(2) == 0 {
                         data.len()
                     } else {
                         chance(data.len() + 1)

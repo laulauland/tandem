@@ -23,13 +23,14 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_protocol::wire;
-use jj_tandem_repository::{HostBusy, HostResources, ImportLocalGitSummary, Repository};
+use jj_tandem_repository::{Directory, HostBusy, HostResources, ImportLocalGitSummary, Repository};
 use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
-use jj_tandem_storage::{AccessFailure, CasError, ObjectStore};
+use jj_tandem_storage::{AccessFailure, CasError, ObjectStore, UntrustedCache};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, AuthMode, PeerContext};
+use crate::rebuild::{self, remove_dir_if_present, Caches};
 use crate::Server;
 
 pub const CATALOG_KEY: &str = "_forge/catalog.json";
@@ -128,7 +129,7 @@ impl ForgeServer {
         auth_mode: AuthMode,
     ) -> Result<Self> {
         let bucket_spec = bucket_spec.into();
-        let resources = HostResources::default();
+        let resources = HostResources::new(Directory::Cache);
         let bucket = jj_tandem_storage::open(&bucket_spec, &resources.metrics)
             .with_context(|| format!("open forge bucket {bucket_spec}"))?;
         let conditional_put = jj_tandem_storage::probe_conditional_put(bucket.as_ref())
@@ -252,19 +253,17 @@ impl ForgeServer {
         self.engines.evict_idle()
     }
 
-    fn repo_cache_dir(&self, name: &str) -> PathBuf {
-        self.cache_root.join("repos").join(name)
+    fn caches(&self, name: &str) -> Caches {
+        Caches::of(name, &self.cache_root)
     }
 
-    /// Where caches of this repository wait that could not be opened.
-    fn damaged_cache_dir(&self, name: &str) -> PathBuf {
-        self.cache_root.join("damaged").join(name)
+    fn repo_cache_dir(&self, name: &str) -> PathBuf {
+        self.caches(name).current
     }
 
     fn damaged_caches(&self) -> usize {
-        let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
-        entries(&self.cache_root.join("damaged"))
-            .map(|repository| entries(&repository.path()).count())
+        rebuild::entries(&self.cache_root.join("damaged"))
+            .map(|repository| rebuild::entries(&repository.path()).count())
             .sum()
     }
 
@@ -575,7 +574,7 @@ impl ForgeServer {
         )
     }
 
-    fn open_engine(&self, name: &str, initialize: bool) -> Result<Arc<Server>> {
+    pub(crate) fn open_engine(&self, name: &str, initialize: bool) -> Result<Arc<Server>> {
         let settings = crate::user_settings()?;
         let cache = self.repo_cache_dir(name);
         let bucket_spec = repository_bucket_spec(&self.bucket_spec, name);
@@ -598,7 +597,7 @@ impl ForgeServer {
         let cache_existed = cache.exists();
         let failures = self.resources.metrics.bucket_failures();
         let error = match open() {
-            Ok(server) => return Ok(server),
+            Ok(server) => return Ok(self.opened(name, server)),
             Err(error) => error,
         };
         // The cache can have the only copy of an object that an old release did
@@ -606,55 +605,28 @@ impl ForgeServer {
         // and it is never deleted. A failed call to the bucket, also one for
         // another repository, says nothing about the cache.
         let bucket_failed = self.resources.metrics.bucket_failures() != failures;
-        if initialize
-            || !cache_existed
-            || bucket_failed
-            || error.is::<HostBusy>()
-            || !proves_damage(&error)
-        {
+        let is_damaged = !initialize
+            && cache_existed
+            && !bucket_failed
+            && !error.is::<HostBusy>()
+            && proves_damage(&error);
+        if !is_damaged && !error.is::<UntrustedCache>() {
             return Err(error);
         }
-        self.rebuild_cache(name, error, open)
+        let server = self.caches(name).rebuild(name, error, open)?;
+        Ok(self.opened(name, server))
     }
 
-    /// Move the cache aside and `open` the repository from the bucket. If that
-    /// is impossible, bring the cache back and give the first error.
-    fn rebuild_cache(
-        &self,
-        name: &str,
-        error: anyhow::Error,
-        open: impl FnOnce() -> Result<Arc<Server>>,
-    ) -> Result<Arc<Server>> {
-        let cache = self.repo_cache_dir(name);
-        let dir = self.damaged_cache_dir(name);
-        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        let aside = (1..)
-            .map(|number: u32| dir.join(number.to_string()))
-            .find(|path| !path.exists())
-            .context("no free name for a damaged cache")?;
-        // First, because the forge can stop at any later point.
-        tracing::error!(
-            error = format!("{error:#}"),
-            repository = name,
-            aside = %aside.display(),
-            "moving a damaged repository cache aside to build it again from the bucket; \
-             delete it when nothing is missing"
-        );
-        std::fs::rename(&cache, &aside)
-            .with_context(|| format!("move a damaged cache to {}", aside.display()))?;
-        let rebuild_error = match open() {
-            Ok(server) => return Ok(server),
-            Err(error) => error,
-        };
-        tracing::warn!(
-            error = format!("{rebuild_error:#}"),
-            repository = name,
-            "cannot build the repository cache again from the bucket; bringing the old one back"
-        );
-        self.remove_cache_dir(name)?;
-        std::fs::rename(&aside, &cache)
-            .with_context(|| format!("bring back the cache {}", aside.display()))?;
-        Err(error)
+    /// With a good cache, the one before it is of no use.
+    fn opened(&self, name: &str, server: Arc<Server>) -> Arc<Server> {
+        if let Err(error) = self.caches(name).delete_replaced() {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                repository = name,
+                "cannot delete an old cache"
+            );
+        }
+        server
     }
 
     fn import_engine(
@@ -876,22 +848,13 @@ impl ForgeServer {
     }
 
     fn remove_cache_dir(&self, name: &str) -> Result<()> {
-        remove_dir_if_present(&self.repo_cache_dir(name))
+        self.caches(name).delete_current()
     }
 
     /// Remove all that this host has of a deleted repository.
     fn remove_caches(&self, name: &str) -> Result<()> {
         self.remove_cache_dir(name)?;
-        remove_dir_if_present(&self.damaged_cache_dir(name))
-    }
-}
-
-fn remove_dir_if_present(dir: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("remove repository cache {}", dir.display()))
-        }
-        _ => Ok(()),
+        remove_dir_if_present(&self.caches(name).damaged)
     }
 }
 
@@ -4719,7 +4682,7 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         set_mode(0o644);
         // It did not move for a moment either.
-        assert!(!harness.forge.damaged_cache_dir("gap").exists());
+        assert!(!harness.forge.caches("gap").damaged.exists());
 
         let answer = read_the_gap(&harness, &path).await;
         assert_eq!(answer, (StatusCode::OK, ONLY_HERE.to_vec()));
@@ -4732,7 +4695,7 @@ mod tests {
         std::fs::create_dir(&index).unwrap();
         let (status, _) = read_the_gap(&harness, &path).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!harness.forge.damaged_cache_dir("gap").exists());
+        assert!(!harness.forge.caches("gap").damaged.exists());
         std::fs::remove_dir(&index).unwrap();
         std::fs::write(&index, bytes).unwrap();
         let answer = read_the_gap(&harness, &path).await;
@@ -4744,7 +4707,7 @@ mod tests {
         std::fs::write(&index, b"damaged").unwrap();
         let (status, _) = read_the_gap(&harness, &path).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!harness.forge.damaged_cache_dir("gap").exists());
+        assert!(!harness.forge.caches("gap").damaged.exists());
     }
 
     fn damage_cache(harness: &Harness) -> (PathBuf, Vec<u8>) {
@@ -4775,7 +4738,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(forge.sample(true).damaged_caches, count);
             assert_eq!(forge.evict_idle(), 1);
-            let aside = forge.damaged_cache_dir("gap").join(count.to_string());
+            let aside = forge.caches("gap").damaged.join(count.to_string());
             assert_eq!(std::fs::read(aside.join(&file)).unwrap(), b"damaged");
             std::fs::write(aside.join(&file), good).unwrap();
         }
@@ -4785,13 +4748,59 @@ mod tests {
         // The operator can bring the lost file back from the first one.
         let cache = forge.repo_cache_dir("gap");
         std::fs::remove_dir_all(&cache).unwrap();
-        std::fs::rename(forge.damaged_cache_dir("gap").join("1"), &cache).unwrap();
+        std::fs::rename(forge.caches("gap").damaged.join("1"), &cache).unwrap();
         let answer = read_the_gap(&harness, &path).await;
         assert_eq!(answer, (StatusCode::OK, ONLY_HERE.to_vec()));
 
         let (status, _) =
             call_simple(&harness.router, Method::DELETE, "/api/repos/gap", None, &[]).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(forge.sample(true).damaged_caches, 0);
+    }
+
+    /// The disk of a v0.5.0 host has no mark, and it can have the only copy of
+    /// an object. No start of this release, also after a power loss, can lose it.
+    #[tokio::test]
+    async fn a_v0_5_0_cache_is_opened_and_never_deleted() {
+        let harness = harness();
+        let path = repository_with_a_gap(&harness).await;
+        let forge = &harness.forge;
+        let cache = forge.repo_cache_dir("gap");
+        let mark = cache.join(jj_tandem_storage::CACHE_MARK);
+        let aside = forge.caches("gap").damaged.join("1");
+        std::fs::remove_file(&mark).unwrap();
+
+        // The first start, and one after a clean stop.
+        for clean_stop in [false, true] {
+            if clean_stop {
+                let written = std::fs::read_to_string(&mark).unwrap();
+                let mut written: serde_json::Value = serde_json::from_str(&written).unwrap();
+                assert_eq!(written["inherited"], true);
+                written["writer"] = serde_json::Value::Null;
+                std::fs::write(&mark, written.to_string()).unwrap();
+            }
+            let answer = read_the_gap(&harness, &path).await;
+            assert_eq!(answer, (StatusCode::OK, ONLY_HERE.to_vec()));
+            assert_eq!(forge.evict_idle(), 1);
+            assert!(!aside.exists());
+        }
+
+        // After a power loss. The bucket never had the object.
+        let written = std::fs::read_to_string(&mark).unwrap();
+        let mut written: serde_json::Value = serde_json::from_str(&written).unwrap();
+        written["writer"]["boot"] = "earlier".into();
+        written["writer"]["session"] = "earlier".into();
+        std::fs::write(&mark, written.to_string()).unwrap();
+        assert_ne!(read_the_gap(&harness, &path).await.0, StatusCode::OK);
+        assert_eq!(forge.sample(true).damaged_caches, 1);
+        assert_eq!(forge.evict_idle(), 1);
+
+        // The operator brings the old cache back.
+        std::fs::remove_dir_all(&cache).unwrap();
+        std::fs::rename(&aside, &cache).unwrap();
+        std::fs::remove_file(&mark).unwrap();
+        let answer = read_the_gap(&harness, &path).await;
+        assert_eq!(answer, (StatusCode::OK, ONLY_HERE.to_vec()));
         assert_eq!(forge.sample(true).damaged_caches, 0);
     }
 
@@ -4832,7 +4841,7 @@ mod tests {
         let (status, _) = read_the_gap(&harness, &path).await;
         set_mode(0o755);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!harness.forge.damaged_cache_dir("gap").exists());
+        assert!(!harness.forge.caches("gap").damaged.exists());
 
         let answer = read_the_gap(&harness, &path).await;
         assert_eq!(answer, (StatusCode::OK, ONLY_HERE.to_vec()));

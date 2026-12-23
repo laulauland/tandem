@@ -43,7 +43,7 @@ impl Repository {
             bundle_bytes,
             branch,
             FaultPoints::from_environment(),
-            HostResources::default(),
+            HostResources::new(crate::Directory::Cache),
         )
     }
 
@@ -55,7 +55,7 @@ impl Repository {
         bundle_bytes: &[u8],
         branch: Option<&str>,
         faults: Arc<FaultPoints>,
-        host: impl Into<HostResources>,
+        host: HostResources,
     ) -> Result<(Self, ImportLocalGitSummary)> {
         if bundle_bytes.is_empty() {
             return Err(anyhow::Error::new(InvalidRequest(

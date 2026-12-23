@@ -108,7 +108,8 @@ fn settle(path: &Path, directory: &Path, file: &fs::File) -> Result<()> {
     Ok(())
 }
 
-fn sync_dir(directory: &Path) -> Result<()> {
+/// Make the names in a directory last, as they are now.
+pub fn sync_dir(directory: &Path) -> Result<()> {
     disk::sync_dir(directory).with_context(|| format!("sync {}", directory.display()))
 }
 

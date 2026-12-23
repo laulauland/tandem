@@ -22,6 +22,7 @@ mod authority;
 mod bucket;
 mod checks;
 mod closure;
+mod commit_metadata;
 pub mod compat_v0_5;
 #[cfg(test)]
 mod durability_tests;
@@ -31,6 +32,8 @@ mod git_bundle;
 mod group;
 mod heads;
 pub mod history_transfer;
+mod index_segment;
+mod index_store;
 mod intent;
 #[cfg(test)]
 mod intent_tests;
@@ -92,20 +95,35 @@ use jj_tandem_wal::RecordKind;
 const HEADS_EVENT_BUFFER: usize = 64;
 
 /// What the repositories of one host share.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct HostResources {
     /// The memory that all publishes on this host may use for object data.
     pub staging_budget: Arc<StagingBudget>,
     pub publish_places: Arc<PublishPlaces>,
     pub metrics: Metrics,
+    pub directory: Directory,
 }
 
-/// A budget alone, with metrics that nobody reads.
-impl From<Arc<StagingBudget>> for HostResources {
-    fn from(staging_budget: Arc<StagingBudget>) -> Self {
+/// What the directory of a repository on the host is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Directory {
+    /// Only the server uses it, and the bucket has everything in it. The server
+    /// does not sync its files, and refuses it with [`UntrustedCache`](object_store::UntrustedCache) if some
+    /// of them can be lost.
+    Cache,
+    /// It is also a jj workspace. Its user can have work in it that the bucket
+    /// does not have. So jj writes to it, with a sync of each file.
+    Workspace,
+}
+
+impl HostResources {
+    /// A host with the default limits, and with metrics that nobody reads yet.
+    pub fn new(directory: Directory) -> Self {
         Self {
-            staging_budget,
-            ..Self::default()
+            staging_budget: Arc::default(),
+            publish_places: Arc::default(),
+            metrics: Metrics::default(),
+            directory,
         }
     }
 }
@@ -668,7 +686,7 @@ impl Repository {
             repo,
             bucket_spec,
             faults,
-            HostResources::default(),
+            HostResources::new(Directory::Cache),
             cache_max_bytes,
         )
     }
@@ -678,7 +696,7 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        host: impl Into<HostResources>,
+        host: HostResources,
     ) -> Result<Self> {
         Self::new_with_faults_and_budget_and_cache_limit(
             settings,
@@ -695,7 +713,7 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        host: impl Into<HostResources>,
+        host: HostResources,
         cache_max_bytes: u64,
     ) -> Result<Self> {
         let server = Self::open_with_faults_and_budget_and_cache_limit(
@@ -718,7 +736,7 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        host: impl Into<HostResources>,
+        host: HostResources,
     ) -> Result<Self> {
         Self::open_with_faults_and_budget_and_cache_limit(
             settings,
@@ -735,11 +753,17 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        host: impl Into<HostResources>,
+        host: HostResources,
         nvme_cache_max_bytes: u64,
     ) -> Result<Self> {
-        let host = host.into();
         fs::create_dir_all(&repo)?;
+        if host.directory == Directory::Cache {
+            object_store::enter_cache(&repo).inspect_err(|error| {
+                if error.is::<object_store::UntrustedCache>() {
+                    host.metrics.cache_not_trusted();
+                }
+            })?;
+        }
 
         // This cache is disposable until its initializer head has been
         // identified durably. A process killed inside jj initialization (or
@@ -828,7 +852,7 @@ impl Repository {
             bucket.clone(),
             nvme.clone(),
         ));
-        let factories = storage_v2::store_factories(catalog.clone());
+        let factories = storage_v2::store_factories(catalog.clone(), host.directory);
         let loader = factories
             .load_repo(settings, &repo_dir)
             .context("load jj repo state")?;
@@ -881,8 +905,16 @@ impl Repository {
                 .bootstrap_op_heads
                 .lock()
                 .expect("bootstrap heads lock") = bootstrap_op_heads;
+            // The bucket can be in here, and it is only as durable as the
+            // directories above it. Nor may the intent come back after a power
+            // loss, because all this would be deleted then.
+            let above = [Path::new(".jj/repo"), Path::new(".jj"), Path::new("")];
+            for directory in above {
+                object_store::sync_dir(&repo.join(directory))?;
+            }
             fs::remove_file(&initialization_intent)
                 .context("finish local repository initialization")?;
+            object_store::sync_dir(&repo)?;
         } else if bootstrap_heads_path.exists() {
             *server
                 .bootstrap_op_heads
@@ -911,7 +943,7 @@ impl Repository {
             source_git_path,
             branch,
             FaultPoints::from_environment(),
-            HostResources::default(),
+            HostResources::new(Directory::Cache),
         )
     }
 
@@ -923,7 +955,7 @@ impl Repository {
         source_git_path: &Path,
         branch: Option<&str>,
         faults: Arc<FaultPoints>,
-        host: impl Into<HostResources>,
+        host: HostResources,
     ) -> Result<(Self, ImportLocalGitSummary)> {
         anyhow::ensure!(
             source_git_path.exists(),

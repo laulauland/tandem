@@ -2336,10 +2336,15 @@ fn run_serve(
         state_dir,
     };
 
-    if let Err(err) = rt.block_on(server::run_serve(opts)) {
-        eprintln!("error: {err:#}");
-        return ExitCode::FAILURE;
-    }
+    let stopped = match rt.block_on(server::run_serve(opts)) {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    drop(rt);
+    stopped.note_clean_stop();
 
     ExitCode::SUCCESS
 }

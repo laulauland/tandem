@@ -90,6 +90,7 @@ struct Inner {
     land_duration: Histograms<1>,
     compaction_duration: Histograms<1>,
     compaction_packed: Counter,
+    untrusted_caches: Counter,
     lock_wait: Histograms<1>,
     lock_hold: Histograms<1>,
 
@@ -328,6 +329,12 @@ impl Default for Metrics {
                 "Objects that compaction moved into segments",
                 Counter::default(),
             ),
+            untrusted_caches: register(
+                r,
+                "untrusted_caches",
+                "Local caches not used because the system can have lost writes to them",
+                Counter::default(),
+            ),
             lock_wait: timings(
                 r,
                 "repository_lock_wait_seconds",
@@ -504,6 +511,10 @@ impl Metrics {
         if outcome == "error" {
             self.0.bucket_failures.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    pub fn cache_not_trusted(&self) {
+        self.0.untrusted_caches.inc();
     }
 
     /// How many bucket calls of this host have failed. jj turns the error of a

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,10 +22,13 @@ use jj_lib::backend::{
     Backend, BackendError, BackendResult, ChangeId, Commit, CommitId, CopyHistory, CopyId, FileId,
     RelatedCopy, SigningFn, SymlinkId, Tree, TreeId,
 };
+use jj_lib::content_hash::blake2b_hash;
+use jj_lib::default_index::DefaultIndexStore;
 use jj_lib::index::MutableIndex;
+use jj_lib::index_store::IndexStore as _;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::{
-    OpStore, OpStoreError, OpStoreResult, Operation, OperationId, View, ViewId,
+    OpStore, OpStoreError, OpStoreResult, Operation, OperationId, RootOperationData, View, ViewId,
 };
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
@@ -42,8 +45,10 @@ use prost::Message as _;
 use serde::{Deserialize, Serialize};
 
 use super::closure::{ObjectKey, Walk};
+use super::commit_metadata::CommitMetadata;
+use super::index_store::CacheIndexStore;
 use super::record::{is_loss, missing};
-use super::{from_hex, to_hex, write_bytes_if_missing, HeadsMetadata, Repository};
+use super::{from_hex, to_hex, write_bytes_if_missing, Directory, HeadsMetadata, Repository};
 
 // ─── Record kinds (match wal::RecordKind) ─────────────────────────────────────
 
@@ -117,7 +122,7 @@ pub struct CheckpointPayload {
     pub head_ops_and_views: Vec<(u8, String, Vec<u8>)>,
 }
 
-struct RawHashBytes<'a>(&'a [u8]);
+pub(super) struct RawHashBytes<'a>(pub(super) &'a [u8]);
 
 impl jj_lib::content_hash::ContentHash for RawHashBytes<'_> {
     fn hash(&self, state: &mut impl jj_lib::content_hash::DigestUpdate) {
@@ -127,7 +132,7 @@ impl jj_lib::content_hash::ContentHash for RawHashBytes<'_> {
 
 pub(super) fn blake2b_256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
-    let digest = jj_lib::content_hash::blake2b_hash(&RawHashBytes(data));
+    let digest = blake2b_hash(&RawHashBytes(data));
     let mut out = String::with_capacity(64);
     for byte in &digest[..32] {
         write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
@@ -444,6 +449,8 @@ fn id_hex_starts_with(id: &[u8], hex_prefix: &str) -> bool {
 
 pub struct DemandPagedBackend {
     inner: jj_lib::git_backend::GitBackend,
+    /// How to write a commit without a sync, if that is permitted.
+    metadata: Option<CommitMetadata>,
     catalog: Arc<SegmentCatalog>,
 }
 
@@ -456,8 +463,19 @@ impl fmt::Debug for DemandPagedBackend {
 }
 
 impl DemandPagedBackend {
-    pub fn new(inner: jj_lib::git_backend::GitBackend, catalog: Arc<SegmentCatalog>) -> Self {
-        Self { inner, catalog }
+    fn load(
+        settings: &jj_lib::settings::UserSettings,
+        store_path: &Path,
+        catalog: Arc<SegmentCatalog>,
+        directory: Directory,
+    ) -> Result<Self, jj_lib::backend::BackendLoadError> {
+        let settings = jj_lib::default_backend_factories::git_backend_settings(settings)
+            .map_err(jj_lib::backend::BackendLoadError::new)?;
+        Ok(Self {
+            inner: jj_lib::git_backend::GitBackend::load(&settings, store_path)?,
+            metadata: (directory == Directory::Cache).then(|| CommitMetadata::load(store_path)),
+            catalog,
+        })
     }
 
     pub(crate) fn git_backend(&self) -> &jj_lib::git_backend::GitBackend {
@@ -570,9 +588,14 @@ impl DemandPagedBackend {
     }
 
     /// The id that jj gives `commit` when it writes it, or `None` if it cannot.
+    pub(super) async fn id_when_written(&self, commit: &Commit) -> BackendResult<Option<CommitId>> {
+        Ok(self.git_form(commit).await?.map(|(id, _)| id))
+    }
+
+    /// The Git object that jj makes from `commit`, or `None` if it cannot.
     /// This asks jj itself, and leaves no commit behind: jj shows the bytes to
     /// the signer before it stores anything, and this signer refuses.
-    pub(super) async fn id_when_written(&self, commit: &Commit) -> BackendResult<Option<CommitId>> {
+    async fn git_form(&self, commit: &Commit) -> BackendResult<Option<(CommitId, Vec<u8>)>> {
         if !has_git_form(commit) {
             return Ok(None);
         }
@@ -585,11 +608,11 @@ impl DemandPagedBackend {
         let result = self.inner.write_commit(commit.clone(), Some(&mut signer));
         let result = result.await;
         let Some(bytes) = bytes else {
-            return result.map(|(id, _)| Some(id));
+            let unsigned = || BackendError::Other("jj wrote a commit without its signature".into());
+            return Err(result.err().unwrap_or_else(unsigned));
         };
-        let id =
-            git_object::id(Kind::Commit, &bytes).map_err(|err| BackendError::Other(err.into()))?;
-        Ok(Some(CommitId::from_bytes(id.as_bytes())))
+        let id = git_object::id(Kind::Commit, &bytes).map_err(other_error)?;
+        Ok(Some((CommitId::from_bytes(id.as_bytes()), bytes)))
     }
 
     /// Git stores a conflicted commit under a tree that copies the entries of
@@ -655,6 +678,42 @@ impl DemandPagedBackend {
         Ok(())
     }
 
+    /// Write a commit as jj does, but without a sync of its metadata.
+    async fn write_unsigned_commit(
+        &self,
+        metadata: &CommitMetadata,
+        mut commit: Commit,
+    ) -> BackendResult<(CommitId, Commit)> {
+        loop {
+            let form = self.git_form(&commit).await?;
+            let (id, bytes) = form.expect("the caller checked the signatures");
+            // A Git commit has no root commit as a parent, and full seconds.
+            // The result says what jj reads later.
+            let root = self.root_commit_id();
+            commit.parents.retain(|parent| parent != root);
+            if commit.parents.is_empty() {
+                commit.parents.push(root.clone());
+            }
+            let time = &mut commit.committer.timestamp.timestamp.0;
+            *time = time.div_euclid(1000) * 1000;
+
+            self.write_raw(Kind::Commit, id.as_bytes(), &bytes)
+                .map_err(other_error)?;
+            // Git must not collect the commit. An operation can name it, and
+            // Git does not know that.
+            let git_dir = self.inner.git_repo_path();
+            let keep = git_dir.join("refs/jj/keep").join(id.hex());
+            write_bytes_if_missing(&keep, format!("{}\n", id.hex()).as_bytes())
+                .map_err(other_error)?;
+            if metadata.add(&id, &commit).map_err(other_error)? {
+                return Ok((id, commit));
+            }
+            // The id does not cover the predecessors, and another commit has
+            // it. jj then moves the time of the new commit.
+            commit.committer.timestamp.timestamp.0 -= 1000;
+        }
+    }
+
     /// Make sure that jj can read a commit which a segment has in jj's form. The
     /// result is the local Git object if the commit is not jj's own: an old
     /// segment has the form that jj read, and a WAL entry gave the original.
@@ -671,6 +730,10 @@ impl DemandPagedBackend {
         }
         Ok(None)
     }
+}
+
+fn other_error(error: anyhow::Error) -> BackendError {
+    BackendError::Other(error.into())
 }
 
 /// Whether jj has a Git form for the signatures of a commit. It panics on some
@@ -880,10 +943,14 @@ impl Backend for DemandPagedBackend {
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
         self.bring_first_side(&contents).await?;
-        if sign_with.is_none() {
+        let unsigned = sign_with.is_none() && has_git_form(&contents);
+        if unsigned {
             self.avoid_packed_ids(&mut contents).await?;
         }
-        let (id, stored) = self.inner.write_commit(contents, sign_with).await?;
+        let (id, stored) = match &self.metadata {
+            Some(metadata) if unsigned => self.write_unsigned_commit(metadata, contents).await?,
+            _ => self.inner.write_commit(contents, sign_with).await?,
+        };
         let encoded = proto_convert::commit_to_proto(&stored).encode_to_vec();
         self.catalog.nvme.put(KIND_COMMIT, id.as_bytes(), &encoded);
         Ok((id, stored))
@@ -906,6 +973,8 @@ impl Backend for DemandPagedBackend {
 // ─── Demand-paged jj operation store ──────────────────────────────────────────
 
 pub struct DemandPagedOpStore {
+    dir: PathBuf,
+    directory: Directory,
     inner: jj_lib::simple_op_store::SimpleOpStore,
     catalog: Arc<SegmentCatalog>,
 }
@@ -919,11 +988,28 @@ impl fmt::Debug for DemandPagedOpStore {
 }
 
 impl DemandPagedOpStore {
-    pub fn new(
-        inner: jj_lib::simple_op_store::SimpleOpStore,
+    fn load(
+        dir: &Path,
+        root_data: RootOperationData,
         catalog: Arc<SegmentCatalog>,
+        directory: Directory,
     ) -> Self {
-        Self { inner, catalog }
+        Self {
+            dir: dir.to_owned(),
+            directory,
+            inner: jj_lib::simple_op_store::SimpleOpStore::load(dir, root_data),
+            catalog,
+        }
+    }
+
+    /// Write a file as jj does, but without a sync.
+    fn write(&self, kind: &'static str, dir: &str, id: &[u8], bytes: &[u8]) -> OpStoreResult<()> {
+        write_bytes_if_missing(&self.dir.join(dir).join(to_hex(id)), bytes).map_err(|source| {
+            OpStoreError::WriteObject {
+                object_type: kind,
+                source: source.into(),
+            }
+        })
     }
 
     fn decode_view_bytes(bytes: &[u8]) -> Result<View> {
@@ -979,7 +1065,13 @@ impl OpStore for DemandPagedOpStore {
     }
 
     async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
-        self.inner.write_view(view).await
+        if self.directory == Directory::Workspace {
+            return self.inner.write_view(view).await;
+        }
+        let id = ViewId::new(blake2b_hash(view).to_vec());
+        let bytes = proto_convert::view_to_proto(view).encode_to_vec();
+        self.write("view", "views", id.as_bytes(), &bytes)?;
+        Ok(id)
     }
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
@@ -1017,7 +1109,14 @@ impl OpStore for DemandPagedOpStore {
     }
 
     async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
-        self.inner.write_operation(operation).await
+        if self.directory == Directory::Workspace {
+            return self.inner.write_operation(operation).await;
+        }
+        assert!(!operation.parents.is_empty());
+        let id = OperationId::new(blake2b_hash(operation).to_vec());
+        let bytes = proto_convert::operation_to_proto(operation).encode_to_vec();
+        self.write("operation", "operations", id.as_bytes(), &bytes)?;
+        Ok(id)
     }
 
     async fn resolve_operation_id_prefix(
@@ -1040,28 +1139,31 @@ impl OpStore for DemandPagedOpStore {
 
 pub(crate) fn store_factories(
     catalog: Arc<SegmentCatalog>,
+    directory: Directory,
 ) -> jj_lib::store_factories::StoreFactories {
     let mut factories = jj_lib::default_backend_factories::default_backend_factories();
     let backend_catalog = catalog.clone();
     factories.add_backend(
         jj_lib::git_backend::GitBackend::NAME,
         Box::new(move |settings, store_path| {
-            let git_settings = jj_lib::default_backend_factories::git_backend_settings(settings)
-                .map_err(jj_lib::backend::BackendLoadError::new)?;
-            let inner = jj_lib::git_backend::GitBackend::load(&git_settings, store_path)?;
-            Ok(Box::new(DemandPagedBackend::new(
-                inner,
-                backend_catalog.clone(),
-            )))
+            let backend =
+                DemandPagedBackend::load(settings, store_path, backend_catalog.clone(), directory)?;
+            Ok(Box::new(backend))
         }),
     );
     factories.add_op_store(
         jj_lib::simple_op_store::SimpleOpStore::NAME,
         Box::new(move |_settings, store_path, root_data| {
-            let inner = jj_lib::simple_op_store::SimpleOpStore::load(store_path, root_data);
-            Ok(Box::new(DemandPagedOpStore::new(inner, catalog.clone())))
+            let store = DemandPagedOpStore::load(store_path, root_data, catalog.clone(), directory);
+            Ok(Box::new(store))
         }),
     );
+    if directory == Directory::Cache {
+        factories.add_index_store(
+            DefaultIndexStore::NAME,
+            Box::new(|_settings, store_path| Ok(Box::new(CacheIndexStore::load(store_path)))),
+        );
+    }
     factories
 }
 
@@ -1244,14 +1346,15 @@ impl Repository {
     /// jj builds the index of a later operation from only one operation below
     /// it, and reads the commits of the others again. An old release may have
     /// lost one that only an operation names. Then the index is all that is left
-    /// of it, and no later operation would load.
+    /// of it, and no later operation would load. So jj's own store writes the
+    /// index from the indexes, without the commits.
     fn share_checkpoint_index(&self, index_dir: &Path, payload: &CheckpointPayload) -> Result<()> {
         let links: BTreeMap<&str, &[u8]> = payload
             .jj_index_files
             .iter()
             .filter_map(|(path, link)| Some((path.strip_prefix(OP_LINKS)?, &link[..])))
             .collect();
-        let (index_store, store) = (self.repo_loader.index_store(), self.repo_loader.store());
+        let (index_store, store) = (DefaultIndexStore::load(index_dir), self.repo_loader.store());
         let mut shared: Option<(jj_lib::operation::Operation, Box<dyn MutableIndex>)> = None;
         for head in &payload.op_heads {
             if !links.contains_key(&head[..]) {
@@ -1818,6 +1921,38 @@ mod tests {
             description: description.map(str::to_string),
             sparse_paths: None,
             changes,
+        }
+    }
+
+    #[test]
+    fn a_directory_with_a_workspace_keeps_the_syncs_of_jj() {
+        for (directory, ours) in [(Directory::Cache, true), (Directory::Workspace, false)] {
+            let root = TestTempDir::new("directory");
+            let host = super::super::HostResources::new(directory);
+            let path = root.path().join("repo");
+            let faults = super::super::FaultPoints::from_environment();
+            let spec = bucket_spec(root.path());
+            let repo = Repository::new_with_faults_and_budget(
+                &test_settings(),
+                path.clone(),
+                Some(&spec),
+                faults,
+                host,
+            )
+            .unwrap();
+            let index_store = repo.repo_loader.index_store();
+            assert_eq!(
+                index_store.downcast_ref::<CacheIndexStore>().is_some(),
+                ours
+            );
+            let op_store = repo
+                .repo_loader
+                .op_store()
+                .downcast_ref::<DemandPagedOpStore>();
+            assert_eq!(op_store.unwrap().directory, directory);
+            let backend = repo.store.backend_impl::<DemandPagedBackend>().unwrap();
+            assert_eq!(backend.metadata.is_some(), ours);
+            assert_eq!(path.join(jj_tandem_storage::CACHE_MARK).exists(), ours);
         }
     }
 
@@ -2544,7 +2679,7 @@ mod tests {
             cache.clone(),
             Some(&spec),
             crate::FaultPoints::inert(),
-            Arc::new(crate::StagingBudget::default()),
+            super::super::HostResources::new(Directory::Cache),
             0,
         )
         .unwrap();

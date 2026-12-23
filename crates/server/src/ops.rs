@@ -139,6 +139,11 @@ impl Ops {
         )
     }
 
+    /// Free only if no repair runs.
+    pub(crate) fn repair(&self) -> Arc<Mutex<PathBuf>> {
+        Arc::clone(&self.repair)
+    }
+
     fn probes(&self) -> Router {
         Router::new()
             .route("/healthz", get(health))
