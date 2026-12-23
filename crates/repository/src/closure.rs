@@ -161,14 +161,15 @@ where
     }
 }
 
-/// Every object in `trees`, compared with nothing.
-pub(super) fn objects_in_trees<G: ObjectGraph>(graph: &G, trees: Vec<TreeId>) -> Result<Delta> {
+/// What the trees of one commit add to those of its parents, without what
+/// `is_known`. The commit itself is not in the result.
+pub(super) fn objects_in_commit<G: ObjectGraph>(
+    graph: &G,
+    node: &CommitNode,
+    is_known: impl Fn(&ObjectKey) -> Result<bool>,
+) -> Result<Delta> {
     let mut delta = Delta::default();
-    let node = CommitNode {
-        parents: Vec::new(),
-        trees,
-    };
-    Walk::new(graph, |_: &ObjectKey| Ok(false)).name_changed_trees(&node, &mut delta)?;
+    Walk::new(graph, is_known).name_changed_trees(node, &mut delta)?;
     Ok(delta)
 }
 

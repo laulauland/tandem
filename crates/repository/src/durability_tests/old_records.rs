@@ -7,6 +7,7 @@ use super::raw_objects::{
     assert_has_commit, assert_has_tree, import, import_tree, old_repository, raw_tree, tree_of,
     upload_commit_of,
 };
+use super::shards::write_old_shard;
 use super::*;
 use crate::closure::ObjectGraph as _;
 use crate::record::is_loss;
@@ -66,7 +67,7 @@ fn publish_two_workspaces(host: &Host) -> (Repository, String, String) {
     let saved = snapshot_on(&repo, "old", Some("main"), "new", b"new").unwrap();
     let root = repo.store.root_commit_id().hex();
     let healthy = snapshot_on(&repo, "healthy", Some(&root), "note", b"healthy").unwrap();
-    assert!(records_as_v050(&repo, &format!("shards/{saved}")) > 0);
+    assert!(write_old_shard(&repo, &saved) > 0);
     (repo, saved, healthy)
 }
 

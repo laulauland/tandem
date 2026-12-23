@@ -2,12 +2,20 @@
 //! names yet.
 //!
 //! `workspaces/<name>.json` points to the commit of a workspace.
-//! `shards/<commit>` holds one commit with its complete trees. A pointer is
-//! written only when every commit below it is in the published history or has a
-//! shard of its own, so the pointer can always be followed on an empty disk.
+//! `shards/<commit>` holds one commit and the objects that its parents do not
+//! have, so a save costs what it changes. A pointer is written only when every
+//! commit below it is in the published history or has a shard of its own, so the
+//! pointer can always be followed on an empty disk. That stays so: nothing
+//! deletes a shard, and a compaction deletes only what the segments have.
 //!
-//! A shard is usable if each of its records replays. One that is not is written
-//! again from the disk. If that is impossible, only its workspace is lost.
+//! A shard is usable if each of its records replays and no object is absent that
+//! its parents do not bring. One that is not is written again from the disk. If
+//! that is impossible, only its workspace is lost. An object is in the shard of
+//! one commit or in the published history, not in every shard above it.
+//!
+//! A server checks a shard one time and then remembers it. It does not see that
+//! the bucket damages the shard of a parent later, and it writes the next saves
+//! on top. The next start finds the damage, and repairs it if the disk is there.
 
 use anyhow::{anyhow, Context as _, Result};
 use jj_lib::backend::CommitId;
@@ -16,7 +24,7 @@ use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_wal::{self as wal, RecordKind};
 use std::collections::{HashMap, HashSet};
 
-use super::closure::{objects_in_trees, ObjectGraph as _, ObjectKey};
+use super::closure::{ObjectGraph as _, ObjectKey};
 use super::forge_api::{SHARD_KEY_PREFIX, WORKSPACE_KEY_PREFIX};
 use super::parallel::read_all;
 use super::record::{is_loss, missing};
@@ -41,16 +49,20 @@ impl Repository {
     /// Give `tip` and each commit below it that the bucket cannot restore yet a
     /// shard, parents first.
     pub(super) fn store_shards(&self, tip: &CommitId) -> Result<()> {
-        enum Step {
-            Visit(CommitId),
-            Store(CommitId),
-        }
-
         // One lost object can be below every published commit. Publish it once
         // instead of a shard for each of them.
         if self.has_gap_to_fill()? {
             self.fill_gaps()?;
         }
+        self.store_chain(tip)
+    }
+
+    fn store_chain(&self, tip: &CommitId) -> Result<()> {
+        enum Step {
+            Visit(CommitId),
+            Store(CommitId),
+        }
+
         let mut stack: Vec<Step> = vec![Step::Visit(tip.clone())];
         while let Some(step) = stack.pop() {
             match step {
@@ -82,27 +94,13 @@ impl Repository {
             .map_err(|e| anyhow!("stored shards lock: {e}"))
     }
 
+    /// The caller has made sure that the bucket can restore the parents.
     pub(super) fn write_shard(&self, id: &CommitId) -> Result<()> {
-        let commit_key: ObjectKey = (RecordKind::Commit, id.to_bytes());
-        let node = self.commit(id)?.ok_or_else(|| missing(&commit_key))?;
-        let delta = objects_in_trees(self, node.trees)?;
-        if let Some(key) = delta.missing.first() {
-            return Err(self.why_missing(key));
-        }
+        let node = self.commit(id)?;
+        let node = node.ok_or_else(|| missing(&(RecordKind::Commit, id.to_bytes())))?;
         let mut records = Vec::new();
-        for key in delta.objects.iter().chain([&commit_key]) {
-            match self.read_record(key) {
-                Ok(record) => records.push(record.ok_or_else(|| missing(key))?),
-                // Its packed form cannot come back under its id. The segment
-                // serves it.
-                Err(error) if is_loss(&error) && self.is_packed(key) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        for key in self.repairs_for_commit(&commit_key)? {
-            if !delta.objects.contains(&key) {
-                records.extend(self.read_record(&key)?);
-            }
+        for key in self.objects_for_shard(id, &node)? {
+            records.extend(self.record_for_shard(&key)?);
         }
         let entry = wal::WalEntry {
             op_id: id.to_bytes(),
@@ -111,25 +109,45 @@ impl Repository {
         };
         let key = Self::shard_key(&id.hex());
         self.bucket
-            // A usable shard is never written again, so this can only replace a
-            // damaged one.
+            // This replaces a damaged shard, or the one that another saver wrote
+            // since the check. Each writer brings all that the bucket did not
+            // have, so either shard is enough.
             .put_overwrite(&key, &entry.encode()?)
             .with_context(|| format!("write workspace shard {key}"))?;
         Ok(())
     }
 
+    /// `None` if only a segment can serve the object, because its packed form
+    /// does not come back under its id.
+    fn record_for_shard(&self, key: &ObjectKey) -> Result<Option<wal::WalRecord>> {
+        match self.read_record(key) {
+            Ok(record) => record.ok_or_else(|| missing(key)).map(Some),
+            Err(error) if is_loss(&error) && self.is_packed(key) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     // ─── Recovery ─────────────────────────────────────────────────────────────
 
-    /// Whether an empty disk gets the commit back from its shard.
+    /// Whether an empty disk gets the commit back from its shard and its parents.
     pub(super) fn has_usable_shard(&self, id: &CommitId) -> Result<bool> {
         let Shard::Entry(entry) = self.read_shard(&id.hex())? else {
             return Ok(false);
         };
-        for record in &entry.records {
-            match self.check_record(record) {
-                Ok(()) => {}
+        let mut absent: HashSet<ObjectKey> = match self.commit(id)? {
+            Some(node) => self.objects_for_shard(id, &node)?.into_iter().collect(),
+            None => return Ok(false),
+        };
+        for record in entry.records {
+            match self.check_record(&record) {
+                Ok(()) => absent.remove(&(record.kind, record.id)),
                 Err(error) if is_loss(&error) => return Ok(false),
                 Err(error) => return Err(error),
+            };
+        }
+        for key in &absent {
+            if self.record_for_shard(key)?.is_some() {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -230,7 +248,9 @@ impl Repository {
             }
         }
         for id in unusable {
-            if let Err(error) = self.write_shard(&id) {
+            // The shard alone is not enough if a parent has none.
+            self.stored_shards()?.remove(&id);
+            if let Err(error) = self.store_chain(&id) {
                 tracing::error!(
                     commit = %id.hex(),
                     error = format!("{error:#}"),

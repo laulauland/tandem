@@ -16,6 +16,7 @@ mod old_records;
 mod raw_objects;
 mod requests;
 mod segment_reads;
+mod shards;
 mod uploads;
 mod workspaces;
 

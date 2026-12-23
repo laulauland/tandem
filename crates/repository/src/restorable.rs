@@ -24,7 +24,7 @@ use std::sync::{Arc, RwLockReadGuard, RwLockWriteGuard};
 
 use super::bucket::{self, encoded_record_len, object_kind_for_record, StagingBudget};
 use super::checkpoint::Checkpoint;
-use super::closure::{CommitNode, Delta, ObjectGraph, ObjectKey, Walk};
+use super::closure::{objects_in_commit, CommitNode, Delta, ObjectGraph, ObjectKey, Walk};
 use super::compaction_turns::{Event, Tail};
 use super::parallel::read_all;
 use super::record::{git_parents, is_loss, missing};
@@ -93,6 +93,14 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    /// Whether the bucket has all of each object that counts as known, in a form
+    /// that comes back.
+    fn is_whole(&self) -> bool {
+        matches!(self.checkpoint, CheckpointEvidence::Complete)
+            && self.unreplayable.is_empty()
+            && self.unwritten.is_empty()
+    }
+
     fn tail(&self) -> Tail {
         Tail {
             entries: self.operations.len(),
@@ -335,11 +343,52 @@ impl Repository {
         }
     }
 
-    /// The same for one commit that is to be saved outside of the history.
-    pub(super) fn repairs_for_commit(&self, commit: &ObjectKey) -> Result<Vec<ObjectKey>> {
+    /// What a shard has to hold to bring this commit back, if the bucket can
+    /// restore its parents: the objects that they do not have. The commit is the
+    /// last one.
+    ///
+    /// Where the published history has lost something, a parent counts as
+    /// restorable without being whole. Then this goes through the complete trees
+    /// and leaves out only what the bucket has for certain.
+    pub(super) fn objects_for_shard(
+        &self,
+        id: &CommitId,
+        node: &CommitNode,
+    ) -> Result<Vec<ObjectKey>> {
         let slot = self.current_evidence()?;
         let evidence = slot.as_ref().context("evidence was just built")?;
-        self.repairs_for(std::slice::from_ref(commit), evidence, &HashSet::new())
+        let mut delta = if evidence.is_whole() {
+            objects_in_commit(self, node, |key| self.is_known(key, evidence))?
+        } else {
+            let alone = CommitNode {
+                parents: Vec::new(),
+                trees: node.trees.clone(),
+            };
+            let mut delta = objects_in_commit(self, &alone, |_| Ok(false))?;
+            delta.objects.retain(|key| !self.is_stored(key, evidence));
+            delta
+        };
+        if let Some(key) = delta.missing.first() {
+            return Err(self.why_missing(key));
+        }
+        let commit = (RecordKind::Commit, id.to_bytes());
+        let mut repairs =
+            self.repairs_for(std::slice::from_ref(&commit), evidence, &HashSet::new())?;
+        let held: HashSet<_> = delta.objects.iter().chain([&commit]).cloned().collect();
+        repairs.retain(|key| !held.contains(key));
+        delta.objects.extend(repairs);
+        delta.objects.push(commit);
+        Ok(delta.objects)
+    }
+
+    /// Whether the bucket has a record of this object that replays. It says
+    /// nothing about what the object names.
+    fn is_stored(&self, key: &ObjectKey, evidence: &Evidence) -> bool {
+        // Nobody has checked the files of an old checkpoint.
+        let is_packed = self.catalog.checkpoint().knows_completeness() && self.is_packed(key);
+        (is_packed || evidence.objects.contains(key))
+            && !evidence.unreplayable.contains(key)
+            && !evidence.unwritten.contains(key)
     }
 
     /// How many objects a publish has to keep in mind since the checkpoint.

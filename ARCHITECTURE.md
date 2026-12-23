@@ -134,9 +134,14 @@ result.
 - A workspace snapshot is a commit that no operation names. Before its pointer
   is written, it and each commit below it that the bucket cannot restore yet have
   a shard in the bucket (`crates/repository/src/shards.rs`), or the snapshot
-  fails with HTTP 422. A shard with a bad record is written again. A workspace
-  whose shards are lost or damaged fails alone: the server logs an
-  error, opens the repository, and compacts it without that workspace.
+  fails with HTTP 422. A shard holds only the objects that the parents of the
+  commit and the published history do not have. No code deletes a shard, except
+  with its complete repository. A shard with a bad or an absent record is written
+  again. A workspace whose shards are lost or damaged fails alone: the server
+  logs an error, opens the repository, and compacts it without that workspace.
+  A shard is not a second copy of published objects. If one of these is lost, the
+  next publish or snapshot writes it again from the local disk. If the disk does
+  not have it, a snapshot that needs it is refused.
 - Buckets that a release up to v0.5.0 wrote stay readable, but are looser. An
   entry holds whatever was uploaded since the previous publish, so an object can
   be in the entry of an unrelated operation, or in none. Checkpoints do not say

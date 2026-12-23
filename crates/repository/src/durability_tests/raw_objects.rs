@@ -291,7 +291,7 @@ fn an_import_with_old_file_modes_survives_disk_loss() {
             // Each compaction but the first works from the checkpoint alone.
             repo = host.start_on_new_disk().unwrap();
         }
-        // New work next to the old trees. Its shard has them too.
+        // New work next to the old trees. Its shard relies on them.
         let saved = snapshot_on(&repo, "agent", Some("main"), "dir/new", b"new").unwrap();
         drop(repo);
 
