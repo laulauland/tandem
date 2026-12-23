@@ -861,6 +861,45 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
+            "/api/ops:stream": {
+                "post": {
+                    "operationId": "streamHistory",
+                    "summary": "Stream operations with their views and commits",
+                    "description": "The request names wanted and held operations, up to 1024 together. The answer has the wanted ones and their ancestors, newest first, without the held ones and theirs. It may end early; its end marker then says that there is more.",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/vnd.tandem.fetch": {
+                                "schema": {"type": "string", "format": "binary"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Operation stream",
+                            "content": {
+                                "application/vnd.tandem.fetch": {
+                                    "schema": {"type": "string", "format": "binary"}
+                                }
+                            }
+                        },
+                        "503": {
+                            "description": "The host serves as many streams as it can",
+                            "headers": {
+                                "Retry-After": {
+                                    "description": "Seconds to wait before the next attempt",
+                                    "schema": {"type": "integer"}
+                                }
+                            },
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             "/api/objects:fetch": {
                 "post": {
                     "operationId": "fetchObjectsV05",

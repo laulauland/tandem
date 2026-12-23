@@ -29,6 +29,7 @@ mod faults;
 mod forge_api;
 mod git_bundle;
 mod heads;
+pub mod history_transfer;
 mod intent;
 #[cfg(test)]
 mod intent_tests;

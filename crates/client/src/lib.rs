@@ -7,6 +7,7 @@ use jj_lib::store_factories::StoreFactories;
 pub mod backend;
 pub mod cache;
 pub mod env;
+mod history_fetch;
 pub mod http_client;
 mod object_fetch;
 mod object_walk;
@@ -18,6 +19,7 @@ pub mod repo_link;
 mod retry;
 mod sessions;
 mod verify;
+mod version_hint;
 
 #[cfg(test)]
 #[path = "../../../testing/mock_server.rs"]

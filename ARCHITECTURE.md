@@ -50,6 +50,13 @@ that grows with the bytes sent, so a slow reader cannot keep its place; the
 client keeps what arrived and asks for the rest. If a batch transfer makes no
 progress several times in a row, single-object reads continue from there.
 
+Before jj loads new operation heads, the client asks for the operations that it
+does not hold, with their views and the commits that they wrote. The server
+walks from the heads back to the operations that the client names as known, and
+the answer goes into the client cache under the same bounds as an object batch.
+This only fills the cache: jj still loads the operations and resolves concurrent
+heads itself, and it reads one by one what is missing.
+
 The client checks files, symlinks, trees, operations, and views against their
 content ids before it uses or caches them. There are two limits:
 

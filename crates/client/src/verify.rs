@@ -2,8 +2,8 @@
 
 use anyhow::{ensure, Context as _, Result};
 use jj_lib::object_id::ObjectId as _;
-use jj_tandem_jj::ids;
 use jj_tandem_jj::protos::simple_store;
+use jj_tandem_jj::{ids, proto_convert};
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::object_stream::{ObjectKey, ObjectKind};
 use prost::Message as _;
@@ -38,6 +38,15 @@ pub(crate) fn object(
     Ok(Some(tree))
 }
 
+/// Whether jj can use the bytes as a commit. They do not hash to its id, so the
+/// server is trusted to have given the right one.
+pub(crate) fn commit(id: &[u8], data: &[u8]) -> Result<()> {
+    simple_store::Commit::decode(data)
+        .context("decode commit")
+        .and_then(|commit| proto_convert::validate_commit(&commit))
+        .with_context(|| format!("commit {} is malformed", to_hex(id)))
+}
+
 pub(crate) fn same_id(kind: &str, id: &[u8], actual: &[u8]) -> Result<()> {
     ensure!(
         id == actual,
@@ -68,6 +77,21 @@ mod tests {
             for tree_id in [TreeId::Exact, TreeId::Normalized] {
                 assert!(object(&key, b"hello", tree_id).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn a_commit_must_be_one_that_jj_can_use() {
+        let mut proto = simple_store::Commit {
+            root_tree: vec![vec![4; 20]],
+            change_id: vec![5; 16],
+            ..Default::default()
+        };
+        commit(&[1; 20], &proto.encode_to_vec()).unwrap();
+        proto.root_tree.clear();
+        for data in [proto.encode_to_vec(), b"\xff".to_vec()] {
+            let error = commit(&[1; 20], &data).unwrap_err();
+            assert!(error.to_string().contains(&"01".repeat(20)), "{error:#}");
         }
     }
 

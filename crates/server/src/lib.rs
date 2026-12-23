@@ -5,6 +5,7 @@ mod compat_v0_5;
 pub mod control;
 pub mod forge;
 pub mod github_mirror;
+mod history_stream;
 mod http;
 mod logging;
 mod object_stream;
@@ -13,6 +14,7 @@ mod ops;
 mod process;
 pub mod readiness;
 pub mod site;
+mod streaming;
 pub mod tailscale;
 mod writer;
 
@@ -50,7 +52,7 @@ pub struct Server {
     body_admission: Arc<tokio::sync::Semaphore>,
     control_body_admission: Arc<tokio::sync::Semaphore>,
     publish_admission: PublishAdmission,
-    stream_admission: Arc<tokio::sync::Semaphore>,
+    stream_admission: streaming::Admission,
     pub(crate) github_app: Arc<github_mirror::GitHubAppSlot>,
     pub(crate) mirror_notify: Arc<tokio::sync::Notify>,
     mirror_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -270,7 +272,7 @@ impl Server {
         control_body_admission: Arc<tokio::sync::Semaphore>,
         host_publish: Arc<tokio::sync::Semaphore>,
     ) -> Self {
-        let stream_admission = object_stream::admission(repository.metrics());
+        let stream_admission = streaming::Admission::new(repository.metrics());
         let publish_metrics = repository.metrics().publisher(name);
         Self {
             repository: Arc::new(repository),
@@ -303,10 +305,7 @@ impl Server {
     }
 
     /// Share one limit between all repositories of a host.
-    pub(crate) fn with_stream_admission(
-        mut self,
-        stream_admission: Arc<tokio::sync::Semaphore>,
-    ) -> Self {
+    pub(crate) fn with_stream_admission(mut self, stream_admission: streaming::Admission) -> Self {
         self.stream_admission = stream_admission;
         self
     }
@@ -823,6 +822,7 @@ fn test_repo_info_capabilities() -> Vec<String> {
         return [
             wire::RepoCapability::WatchHeads,
             wire::RepoCapability::ObjectStream,
+            wire::RepoCapability::HistoryStream,
         ]
         .map(|capability| capability.as_str().to_string())
         .to_vec();

@@ -85,6 +85,8 @@ pub enum RepoCapability {
     /// The server has the `object_stream` route, and tree reads say whether the
     /// tree is normalized.
     ObjectStream,
+    /// The server has the `history_stream` route.
+    HistoryStream,
 }
 
 impl RepoCapability {
@@ -94,6 +96,7 @@ impl RepoCapability {
             RepoCapability::HeadsSnapshot => "headsSnapshot",
             RepoCapability::CopyTracking => "copyTracking",
             RepoCapability::ObjectStream => "objectStream",
+            RepoCapability::HistoryStream => "historyStream",
         }
     }
 
@@ -103,6 +106,7 @@ impl RepoCapability {
             "headsSnapshot" => Some(RepoCapability::HeadsSnapshot),
             "copyTracking" => Some(RepoCapability::CopyTracking),
             "objectStream" => Some(RepoCapability::ObjectStream),
+            "historyStream" => Some(RepoCapability::HistoryStream),
             _ => None,
         }
     }

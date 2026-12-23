@@ -42,6 +42,8 @@ mod git_round_trip;
 mod github_mirror;
 #[path = "integration/handshake.rs"]
 mod handshake;
+#[path = "integration/history_transfer.rs"]
+mod history_transfer;
 #[path = "integration/http_api.rs"]
 mod http_api;
 #[path = "integration/log_streaming.rs"]

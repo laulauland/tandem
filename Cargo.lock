@@ -2989,6 +2989,7 @@ dependencies = [
  "jj-lib",
  "jj-tandem-jj",
  "jj-tandem-protocol",
+ "jj-tandem-repository",
  "proptest",
  "prost",
  "reqwest",

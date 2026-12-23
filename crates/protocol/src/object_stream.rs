@@ -25,6 +25,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 
+use crate::framing::{err, push_part, read_array, read_part, read_u32, read_up_to};
 use crate::wire::{kind_name, WireError, KIND_FILE, KIND_SYMLINK, KIND_TREE};
 
 /// Commit, change and object ids of the Git backend are SHA-1.
@@ -111,10 +112,6 @@ impl Answer {
     }
 }
 
-fn err(message: impl Into<String>) -> WireError {
-    WireError(message.into())
-}
-
 // ─── Request ──────────────────────────────────────────────────────────────────
 
 pub fn encode_request(keys: &[ObjectKey]) -> Vec<u8> {
@@ -189,8 +186,7 @@ pub fn push_answer(out: &mut Vec<u8>, answer: &Answer) {
         _ => return out.push(RECORD_UNAVAILABLE),
     };
     out.push(tag);
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    out.extend_from_slice(data);
+    push_part(out, data);
 }
 
 pub fn push_end(out: &mut Vec<u8>, answered: usize) {
@@ -229,7 +225,7 @@ impl<R: Read> AnswerReader<R> {
         }
         let [tag] = read_array(&mut self.input)?;
         if tag == RECORD_END {
-            let declared = u32::from_le_bytes(read_array(&mut self.input)?) as usize;
+            let declared = read_u32(&mut self.input)? as usize;
             if declared != self.answered {
                 return Err(err(format!(
                     "object stream declares {declared} answers but carried {}",
@@ -246,8 +242,12 @@ impl<R: Read> AnswerReader<R> {
             return Err(err("object stream answers more ids than were requested"));
         }
         let answer = match tag {
-            RECORD_FOUND => Answer::Found(self.read_data()?),
-            RECORD_NORMALIZED_TREE => Answer::NormalizedTree(self.read_data()?),
+            RECORD_FOUND => {
+                Answer::Found(read_part(&mut self.input, MAX_OBJECT_BYTES, "an object")?)
+            }
+            RECORD_NORMALIZED_TREE => {
+                Answer::NormalizedTree(read_part(&mut self.input, MAX_OBJECT_BYTES, "an object")?)
+            }
             RECORD_MISSING => Answer::Missing,
             RECORD_UNAVAILABLE => Answer::Unavailable,
             other => return Err(err(format!("unknown object stream record {other:#04x}"))),
@@ -255,37 +255,4 @@ impl<R: Read> AnswerReader<R> {
         self.answered += 1;
         Ok(Some(answer))
     }
-
-    fn read_data(&mut self) -> Result<Vec<u8>, WireError> {
-        let len = u32::from_le_bytes(read_array(&mut self.input)?) as usize;
-        if len > MAX_OBJECT_BYTES {
-            return Err(err(format!(
-                "object stream declares a {len}-byte object; the limit is {MAX_OBJECT_BYTES}"
-            )));
-        }
-        let data = read_up_to(&mut self.input, len)?;
-        if data.len() != len {
-            return Err(err("object stream ended inside an object"));
-        }
-        Ok(data)
-    }
-}
-
-/// Read until `limit` bytes or the end of input. The buffer grows with the
-/// bytes that arrive, never with the length somebody declared.
-fn read_up_to(input: &mut impl Read, limit: usize) -> Result<Vec<u8>, WireError> {
-    let mut data = Vec::new();
-    input
-        .take(limit as u64)
-        .read_to_end(&mut data)
-        .map_err(|error| err(format!("read object stream: {error}")))?;
-    Ok(data)
-}
-
-fn read_array<const N: usize>(input: &mut impl Read) -> Result<[u8; N], WireError> {
-    let mut bytes = [0; N];
-    input
-        .read_exact(&mut bytes)
-        .map_err(|error| err(format!("object stream ended early: {error}")))?;
-    Ok(bytes)
 }

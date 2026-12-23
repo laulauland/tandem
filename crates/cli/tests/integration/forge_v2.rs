@@ -821,6 +821,7 @@ fn ci_checks_report_list_permissions_and_openapi() {
         "/api/checks",
         "/api/land",
         "/api/objects:stream",
+        "/api/ops:stream",
         "/api/workspaces/{id}/snapshot",
     ] {
         assert!(

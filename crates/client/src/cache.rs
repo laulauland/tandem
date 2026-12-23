@@ -73,6 +73,8 @@ const TOUCH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub const NAMESPACE_OPERATION: &str = "op";
 /// Namespace for cached views.
 pub const NAMESPACE_VIEW: &str = "view";
+/// The kind name of commits, as `wire::kind_name` gives it.
+pub(crate) const NAMESPACE_COMMIT: &str = "commit";
 
 const MAGIC: &[u8; 8] = b"tdmcache";
 const FORMAT_VERSION: u8 = 2;
@@ -226,8 +228,9 @@ impl RepositoryCache {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe cache key")
         })?;
         // Content-addressed, so an entry that is already there is already
-        // right. Skipping the rewrite keeps a hot read path off the disk.
-        if path.exists() {
+        // right, unless it was cut off. Skipping the rewrite keeps a hot read
+        // path off the disk.
+        if self.probably_contains(namespace, id) {
             return Ok(());
         }
         let size = entry_size(data.len());
@@ -244,6 +247,14 @@ impl RepositoryCache {
         })?;
         self.cache.sweeper.wrote(size);
         Ok(())
+    }
+
+    /// Remove an entry that is intact but of no use, so that `put` can replace
+    /// it.
+    pub(crate) fn discard(&self, namespace: &str, id: &[u8]) {
+        if let Some(path) = self.entry_path(namespace, id) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// `<namespace>/<first two hex digits>/<rest>` below the scope.
@@ -523,6 +534,19 @@ mod tests {
         fs::write(&path, &raw[..raw.len() - 4]).expect("truncate the entry");
 
         assert_eq!(cache.get("commit", b"\x33"), None);
+    }
+
+    #[test]
+    fn an_entry_that_was_cut_off_is_written_again() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let cache = repository(tmp.path());
+        cache.put("operation", b"\x44", b"0123456789").unwrap();
+        let path = cache.entry_path("operation", b"\x44").expect("entry path");
+        fs::write(&path, b"").expect("truncate the entry");
+
+        cache.put("operation", b"\x44", b"0123456789").unwrap();
+        let data = cache.get("operation", b"\x44");
+        assert_eq!(data.as_deref(), Some(&b"0123456789"[..]));
     }
 
     #[test]

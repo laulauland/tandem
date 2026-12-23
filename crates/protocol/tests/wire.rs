@@ -237,6 +237,7 @@ fn capability_names_round_trip() {
         RepoCapability::HeadsSnapshot,
         RepoCapability::CopyTracking,
         RepoCapability::ObjectStream,
+        RepoCapability::HistoryStream,
     ] {
         assert_eq!(
             RepoCapability::from_name(capability.as_str()),

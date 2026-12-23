@@ -45,6 +45,7 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::{
     hex::{from_hex, to_hex},
+    history_stream,
     http::{etag_for_version, version_from_etag},
     object_stream, wire,
 };
@@ -91,6 +92,11 @@ pub fn router(server: Arc<Server>) -> Router {
             crate::object_stream::PATH,
             post(crate::object_stream::stream_objects)
                 .layer(DefaultBodyLimit::max(object_stream::MAX_REQUEST_BYTES)),
+        )
+        .route(
+            crate::history_stream::PATH,
+            post(crate::history_stream::stream_history)
+                .layer(DefaultBodyLimit::max(history_stream::MAX_REQUEST_BYTES)),
         )
         .route(compat_v0_5::FETCH_PATH, post(compat_v0_5::fetch))
         .route(compat_v0_5::PREFETCH_PATH, post(compat_v0_5::prefetch))
@@ -180,14 +186,18 @@ async fn require_authority(
             "this identity cannot report CI checks",
         ));
     }
-    let is_object_stream = method == axum::http::Method::POST && path == crate::object_stream::PATH;
+    let is_stream = method == axum::http::Method::POST
+        && matches!(
+            path,
+            crate::object_stream::PATH | crate::history_stream::PATH
+        );
     let is_compat_read = method == axum::http::Method::POST
         && matches!(path, compat_v0_5::FETCH_PATH | compat_v0_5::PREFETCH_PATH);
     let readonly_check_allowed =
         method == axum::http::Method::POST && path == "/api/checks" && context.can_write_checks();
     if method != axum::http::Method::GET
         && method != axum::http::Method::HEAD
-        && !is_object_stream
+        && !is_stream
         && !is_compat_read
         && !readonly_check_allowed
         && authority.is_readonly()
@@ -226,9 +236,9 @@ async fn require_authority(
     let is_writer_control =
         request.method() == axum::http::Method::POST && request.uri().path().ends_with("/writer");
     //
-    // An object stream has a small body and an admission of its own. With one
+    // A stream has a small body and an admission of its own. With one
     // of the few body permits, a slow reader would hold up every write.
-    let body_permit = if requires_body_permit(request.method()) && !is_object_stream {
+    let body_permit = if requires_body_permit(request.method()) && !is_stream {
         Some(
             server
                 .acquire_body(is_writer_control)
@@ -2343,6 +2353,8 @@ mod auth_tests {
 
 #[cfg(test)]
 mod forge_v2_tests {
+    use prost::Message as _;
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request};
@@ -2546,6 +2558,7 @@ mod forge_v2_tests {
             "/api/mirror/github/sync",
             "/api/workspaces/{id}/snapshot",
             "/api/objects:stream",
+            "/api/ops:stream",
             "/api/objects:fetch",
             "/api/trees:prefetch",
             "/api/search",
@@ -2918,47 +2931,184 @@ mod forge_v2_tests {
 
     #[tokio::test]
     async fn a_full_host_refuses_a_stream_before_it_reads_the_request() {
-        let (_directory, server) = test_server(crate::auth::AuthMode::None);
-        let app = router(Arc::clone(&server));
-        let reported = |line: &str| {
-            let page = server.repository.metrics().render(server.sample(true));
-            assert!(page.lines().any(|actual| actual == line), "{line}\n{page}");
-        };
-        // A body that never ends: a handler that reads it first would hang.
-        let endless = || Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>());
-        let ask = |body: Body| {
-            app.clone().oneshot(request(
-                Method::POST,
-                crate::object_stream::PATH,
-                body,
-                None,
-            ))
-        };
-        let mut waiting = Vec::new();
-        for _ in 0..crate::object_stream::MAX_ACTIVE_STREAMS {
-            let mut stream = Box::pin(ask(endless()));
-            assert!(futures::poll!(stream.as_mut()).is_pending());
-            waiting.push(stream);
-        }
-        let refused = ask(endless()).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
-        reported("tandem_object_streams_active 16");
-        reported("tandem_object_streams_limit 16");
-        reported("tandem_object_streams_rejected_total 1");
+        let objects = object_stream::encode_request(&[HELLO_BLOB]);
+        let history = history_stream::HistoryRequest::default().encode();
+        let (object_route, history_route) =
+            (crate::object_stream::PATH, crate::history_stream::PATH);
+        // This server does not have the object, and no operation is wanted.
+        for (path, body, other, other_body, series, sent) in [
+            (object_route, &objects, history_route, &history, "object", 5),
+            (
+                history_route,
+                &history,
+                object_route,
+                &objects,
+                "history",
+                0,
+            ),
+        ] {
+            let (_directory, server) = test_server(crate::auth::AuthMode::None);
+            let app = router(Arc::clone(&server));
+            let reported = |line: &str| {
+                let line = format!("tandem_{series}_{line}");
+                let page = server.repository.metrics().render(server.sample(true));
+                assert!(page.lines().any(|actual| actual == line), "{line}\n{page}");
+            };
+            // A body that never ends: a handler that reads it first would hang.
+            let endless =
+                || Body::from_stream(futures::stream::pending::<Result<Bytes, Infallible>>());
+            let ask = |path: &str, body: Body| {
+                app.clone().oneshot(request(Method::POST, path, body, None))
+            };
+            let mut waiting = Vec::new();
+            for _ in 0..crate::streaming::MAX_ACTIVE_STREAMS {
+                let mut stream = Box::pin(ask(path, endless()));
+                assert!(futures::poll!(stream.as_mut()).is_pending());
+                waiting.push(stream);
+            }
+            let refused = ask(path, endless()).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
+            reported("streams_active 16");
+            reported("streams_limit 16");
+            reported("streams_rejected_total 1");
 
-        // Nothing else waits for a stream, and a place that is free is used.
-        let (status, _, _) = call(&app, Method::GET, "/api/info", Body::empty(), None).await;
+            // Nothing else waits for a place, not even streams of the other
+            // kind, and a place that is free is used.
+            let (status, _, _) = call(&app, Method::GET, "/api/info", Body::empty(), None).await;
+            assert_eq!(status, StatusCode::OK);
+            let served = ask(other, Body::from(other_body.clone())).await.unwrap();
+            assert_eq!(served.status(), StatusCode::OK);
+            waiting.pop();
+            let served = ask(path, Body::from(body.clone())).await.unwrap();
+            assert_eq!(served.status(), StatusCode::OK);
+            let _ = axum::body::to_bytes(served.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            reported(&format!("stream_bytes_total {sent}"));
+        }
+    }
+
+    async fn fetch_history(
+        app: &Router,
+        request: Vec<u8>,
+        actor: Option<&str>,
+    ) -> (StatusCode, Bytes) {
+        let path = crate::history_stream::PATH;
+        let (status, _, bytes) = call(app, Method::POST, path, Body::from(request), actor).await;
+        (status, bytes)
+    }
+
+    /// Two operations after the head, the older one first. Nothing publishes
+    /// them.
+    async fn two_operations(app: &Router) -> [(history_stream::OperationKey, Vec<u8>); 2] {
+        use jj_tandem_repository::protos::simple_op_store::{CommitPredecessors, Operation};
+        let (_, _, heads) = call(app, Method::GET, "/api/heads", Body::empty(), None).await;
+        let heads: wire::HeadsBody = serde_json::from_slice(&heads).unwrap();
+        let path = format!("/api/ops/{}", heads.heads[0]);
+        let (_, _, head) = call(app, Method::GET, &path, Body::empty(), None).await;
+        let mut operation = Operation::decode(&head[..]).unwrap();
+        let mut parent = from_hex(&heads.heads[0]).unwrap();
+        let mut stored = Vec::new();
+        for step in 1..=2 {
+            operation.parents = vec![parent];
+            operation.commit_predecessors = vec![CommitPredecessors {
+                commit_id: vec![0; 20],
+                predecessor_ids: Vec::new(),
+            }];
+            operation.stores_commit_predecessors = true;
+            let metadata = operation.metadata.as_mut().unwrap();
+            metadata.end_time.as_mut().unwrap().millis_since_epoch += step;
+            let data = operation.encode_to_vec();
+            let body = Body::from(data.clone());
+            let (status, headers, _) = call(app, Method::POST, "/api/ops", body, None).await;
+            assert!(status.is_success(), "{status}");
+            parent = from_hex(headers[wire::HEADER_OPERATION_ID].to_str().unwrap()).unwrap();
+            stored.push((parent.clone().try_into().unwrap(), data));
+        }
+        stored.try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_history_fetch_gives_the_bytes_of_single_reads_and_changes_nothing() {
+        use history_stream::{HistoryItem, HistoryReader, HistoryRequest};
+        let (_directory, app) = test_app();
+        seed_default_workspace(&app).await;
+        let get = |path: String| {
+            let app = app.clone();
+            async move {
+                let (status, _, bytes) =
+                    call(&app, Method::GET, &path, Body::empty(), Some("readonly")).await;
+                assert_eq!(status, StatusCode::OK, "{path}");
+                bytes.to_vec()
+            }
+        };
+        let before = get("/api/heads".into()).await;
+        let [older, newer] = two_operations(&app).await;
+        let heads: wire::HeadsBody = serde_json::from_slice(&before).unwrap();
+        let request = HistoryRequest {
+            wanted: vec![newer.0],
+            held: vec![from_hex(&heads.heads[0]).unwrap().try_into().unwrap()],
+        };
+        let (status, body) = fetch_history(&app, request.encode(), Some("readonly")).await;
         assert_eq!(status, StatusCode::OK);
-        waiting.pop();
-        let keys = object_stream::encode_request(&[HELLO_BLOB]);
-        let served = ask(Body::from(keys)).await.unwrap();
-        assert_eq!(served.status(), StatusCode::OK);
-        let _ = axum::body::to_bytes(served.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        // This server does not have the object: only the record counts.
-        reported("tandem_object_stream_bytes_total 5");
+        let mut reader = HistoryReader::new(&body[..]).unwrap();
+        for (id, data) in [newer, older] {
+            let HistoryItem::Record(record) = reader.next_item().unwrap() else {
+                panic!("two operations");
+            };
+            assert_eq!(record.operation, data);
+            assert_eq!(
+                record.operation,
+                get(format!("/api/ops/{}", to_hex(&id))).await
+            );
+            let operation =
+                jj_tandem_repository::protos::simple_op_store::Operation::decode(&data[..])
+                    .unwrap();
+            let view_id = to_hex(&operation.view_id);
+            assert_eq!(
+                record.view,
+                Some(get(format!("/api/views/{view_id}")).await)
+            );
+            let root = get(format!("/api/objects/commit/{}", "00".repeat(20))).await;
+            assert_eq!(record.commits, [([0; 20], Some(root))]);
+        }
+        assert_eq!(
+            reader.next_item().unwrap(),
+            HistoryItem::End { more: false }
+        );
+        assert_eq!(get("/api/heads".into()).await, before);
+    }
+
+    #[tokio::test]
+    async fn hostile_history_fetches_are_refused_before_any_read() {
+        use history_stream::{HistoryRequest, MAX_REQUEST_IDS};
+        let (_directory, app) = test_app();
+        let asking = |count: usize| {
+            HistoryRequest {
+                wanted: vec![[7; 64]; count],
+                held: Vec::new(),
+            }
+            .encode()
+        };
+        let mut huge_count = asking(1);
+        huge_count[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut truncated = asking(2);
+        truncated.pop();
+        for (name, body, expected) in [
+            ("empty", Vec::new(), StatusCode::BAD_REQUEST),
+            ("truncated", truncated, StatusCode::BAD_REQUEST),
+            ("huge count", huge_count, StatusCode::BAD_REQUEST),
+            (
+                "one id too many",
+                asking(MAX_REQUEST_IDS + 1),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            ("the most ids", asking(MAX_REQUEST_IDS), StatusCode::OK),
+        ] {
+            let (status, bytes) = fetch_history(&app, body, None).await;
+            assert_eq!(status, expected, "{name}: {bytes:?}");
+        }
     }
 
     /// The bytes that v0.5.0 sends and expects, written out: no code of today

@@ -152,6 +152,7 @@ Metrics that matter, and when to alert:
 | `tandem_publish_rejected_total{repository}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503` because the queue is full. |
 | `tandem_publish_wait_seconds`, `tandem_publish_hold_seconds` | p95 wait is more than 5 seconds. A high hold time is the cause; a high wait alone is contention. |
 | `tandem_object_streams_rejected_total` | `rate(...[5m]) > 0` for 10 minutes: clones and updates come back later, because `tandem_object_streams_active` is at `tandem_object_streams_limit`. A high `tandem_object_stream_hold_seconds` means slow readers or slow reads. |
+| `tandem_history_streams_rejected_total` | The same for the operations that clients read before a save or a command. These streams have places of their own. While they are refused, saves are slow. |
 | `tandem_bucket_operation_duration_seconds{operation,outcome}` | `outcome="error"` increases, or p99 leaves its normal range. `conflict` is a lost compare-and-swap: some are normal. |
 | `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
 | `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
@@ -160,7 +161,7 @@ Metrics that matter, and when to alert:
 | `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
 
 Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
-`tandem_object_stream_bytes_total`,
+`tandem_object_stream_bytes_total`, `tandem_history_stream_bytes_total`,
 `tandem_cache_{hits,misses,evictions}_total`, `tandem_cache_used_bytes`, and
 `tandem_event_subscribers` to find a cause or to plan capacity.
 

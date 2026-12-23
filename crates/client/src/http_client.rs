@@ -32,6 +32,7 @@ use jj_tandem_protocol::{
         SquashRequest, StorageStatsResponse, TreeListResponse, WhoAmIResponse, WorkspaceSummary,
     },
     hex::{from_hex, to_hex},
+    history_stream::HistoryRequest,
     http::etag_for_version,
     names::RepositoryName,
     object_stream::{self, ObjectKey, ObjectKind},
@@ -507,11 +508,22 @@ impl TandemClient {
         &self,
         keys: &[ObjectKey],
     ) -> Result<reqwest::blocking::Response> {
+        self.request_stream("/api/objects:stream", object_stream::encode_request(keys))
+    }
+
+    pub(crate) fn request_history(
+        &self,
+        request: &HistoryRequest,
+    ) -> Result<reqwest::blocking::Response> {
+        self.request_stream("/api/ops:stream", request.encode())
+    }
+
+    fn request_stream(&self, path: &str, body: Vec<u8>) -> Result<reqwest::blocking::Response> {
         self.send(
             self.http
-                .post(self.url("/api/objects:stream"))
+                .post(self.url(path))
                 .header(reqwest::header::CONTENT_TYPE, wire::CONTENT_TYPE_FETCH)
-                .body(object_stream::encode_request(keys)),
+                .body(body),
         )
     }
 
@@ -656,9 +668,18 @@ impl TandemClient {
         }) {
             return Some(data);
         }
-        self.cache
-            .as_ref()
-            .and_then(|cache| cache.get(namespace, id))
+        let cache = self.cache.as_ref()?;
+        let data = cache.get(namespace, id)?;
+        // Older clients stored commits without this check, and jj panics on a
+        // bad one. Everything else was checked against its id.
+        if kind == wire::KIND_COMMIT {
+            if let Err(error) = verify::commit(id, &data) {
+                tracing::warn!(error = %format!("{error:#}"), "discarding a cached commit");
+                cache.discard(namespace, id);
+                return None;
+            }
+        }
+        Some(data)
     }
 
     /// Write an object and hand back its id and the bytes the server settled
@@ -1573,9 +1594,12 @@ fn header_id(response: &reqwest::blocking::Response, header: &str) -> Result<Vec
     from_hex(value).with_context(|| format!("{header} header is not hex"))
 }
 
-/// Check an object that was read or written on its own. A commit passes: its id
-/// covers the raw Git commit, which the wire form does not carry.
+/// Check an object that was read or written on its own. Of a commit only the
+/// structure: its id covers the raw Git commit, which the wire form does not carry.
 fn verify_object(kind: u16, id: &[u8], data: &[u8], tree_id: verify::TreeId) -> Result<()> {
+    if kind == wire::KIND_COMMIT {
+        return verify::commit(id, data);
+    }
     let Some(kind) = ObjectKind::from_wire_kind(kind) else {
         return Ok(());
     };

@@ -58,7 +58,21 @@ impl DaemonProcess {
         Self::start_with_options(root, home, debounce_ms, "30")
     }
 
+    pub fn start_with_env(root: &Path, home: &Path, env: &[(&str, &str)]) -> Self {
+        Self::spawn(root, home, DEBOUNCE_MS, "30", env)
+    }
+
     fn start_with_options(root: &Path, home: &Path, debounce_ms: &str, writer_ttl: &str) -> Self {
+        Self::spawn(root, home, debounce_ms, writer_ttl, &[])
+    }
+
+    fn spawn(
+        root: &Path,
+        home: &Path,
+        debounce_ms: &str,
+        writer_ttl: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
         let mut cmd = Command::new(common::tandem_bin());
         cmd.current_dir(root)
             .args([
@@ -72,6 +86,7 @@ impl DaemonProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         common::isolate_env(&mut cmd, home);
+        cmd.envs(env.iter().copied());
         let mut child = cmd.spawn().expect("spawn tandem daemon");
 
         let mut daemon = Self {
@@ -117,6 +132,20 @@ impl DaemonProcess {
         );
         common::assert_ok(&out, "read the daemon's status");
         serde_json::from_str(&common::stdout_str(&out)).expect("the status is JSON")
+    }
+
+    /// Stop it from running until `resume`, as a suspended machine does.
+    pub fn pause(&self) {
+        self.signal(libc::SIGSTOP);
+    }
+
+    pub fn resume(&self) {
+        self.signal(libc::SIGCONT);
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let sent = unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+        assert_eq!(sent, 0, "signal the daemon");
     }
 
     pub fn stop(&mut self) {

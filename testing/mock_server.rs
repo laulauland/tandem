@@ -111,10 +111,9 @@ fn serve(mut stream: TcpStream, handler: &Handler) {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         head.push_str("\r\n");
-        let sent = stream
-            .write_all(head.as_bytes())
-            .and_then(|()| stream.write_all(&reply.body));
-        if sent.is_err() {
+        // One write: a second small one would wait for a delayed ACK.
+        let response = [head.as_bytes(), &reply.body].concat();
+        if stream.write_all(&response).is_err() {
             return;
         }
     }

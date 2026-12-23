@@ -130,7 +130,7 @@ fn info_endpoint_carries_the_compatibility_handshake() {
             .iter()
             .map(|c| c.as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["watchHeads", "objectStream"]
+        vec!["watchHeads", "objectStream", "historyStream"]
     );
 }
 

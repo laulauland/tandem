@@ -133,14 +133,31 @@ pub fn commit_to_proto(commit: &Commit) -> crate::protos::simple_store::Commit {
     proto
 }
 
+/// Check that `commit_from_proto` and jj can take a commit, whoever wrote it.
+/// jj asserts on each of these, and an imported or signed commit has them too.
+pub fn validate_commit(commit: &crate::protos::simple_store::Commit) -> anyhow::Result<()> {
+    let ids = [&commit.parents, &commit.predecessors, &commit.root_tree];
+    anyhow::ensure!(
+        ids.into_iter().flatten().all(|id| id.len() == 20) && commit.change_id.len() == 16,
+        "the commit has an id of a wrong length"
+    );
+    let terms = commit.root_tree.len();
+    anyhow::ensure!(terms % 2 == 1, "the commit has {terms} root tree terms");
+    // jj takes labels that are all empty for none, whatever their number.
+    let labels = &commit.conflict_labels;
+    let has_labels = labels.len() > 1 && labels.iter().any(|label| !label.is_empty());
+    anyhow::ensure!(
+        labels.is_empty() || (labels.len() % 2 == 1 && !has_labels) || labels.len() == terms,
+        "the commit has {} labels for {terms} root tree terms",
+        labels.len()
+    );
+    Ok(())
+}
+
 /// Validate the Git upload shape before constructing merges or writing a commit.
 pub fn validate_git_commit(commit: &crate::protos::simple_store::Commit) -> anyhow::Result<()> {
+    validate_commit(commit)?;
     if commit.parents.is_empty()
-        || commit.parents.iter().any(|id| id.len() != 20)
-        || commit.predecessors.iter().any(|id| id.len() != 20)
-        || commit.change_id.len() != 16
-        || commit.root_tree.len().is_multiple_of(2)
-        || commit.root_tree.iter().any(|id| id.len() != 20)
         || (!commit.conflict_labels.is_empty()
             && commit.conflict_labels.len() != commit.root_tree.len())
         || commit
@@ -858,6 +875,78 @@ mod tests {
             ),
             commit
         );
+    }
+
+    /// Every accepted commit goes through the conversion that would panic.
+    #[test]
+    fn a_commit_is_valid_when_jj_can_take_it() {
+        use crate::protos::simple_store::Commit as Proto;
+        let commit = |terms: usize, labels: &[&str]| Proto {
+            root_tree: vec![vec![4; 20]; terms],
+            conflict_labels: labels.iter().map(|label| label.to_string()).collect(),
+            change_id: vec![5; 16],
+            ..Default::default()
+        };
+        let taken = |proto: Proto| {
+            let valid = validate_commit(&proto).is_ok();
+            if valid {
+                let commit = commit_from_proto(proto);
+                let labels =
+                    jj_lib::conflict_labels::ConflictLabels::from_merge(commit.conflict_labels);
+                let sides = commit.root_tree.num_sides();
+                assert!(labels.num_sides().is_none_or(|labeled| labeled == sides));
+            }
+            valid
+        };
+        for (terms, labels, valid) in [
+            (0, &[][..], false),
+            (1, &[], true),
+            (2, &[], false),
+            (3, &[], true),
+            (3, &["a", "b", "c"], true),
+            (3, &["a", "", "c"], true),
+            (3, &["a", "b"], false),
+            (3, &["a", "b", "c", "d", "e"], false),
+            (1, &["a", "b", "c"], false),
+            // jj drops these labels.
+            (1, &["a"], true),
+            (3, &["a"], true),
+            (1, &["", "", ""], true),
+            (1, &["", ""], false),
+        ] {
+            assert_eq!(taken(commit(terms, labels)), valid, "{terms} {labels:?}");
+        }
+
+        // The root commit has no parents, and imported commits can be signed.
+        let imported = Proto {
+            parents: vec![vec![1; 20], vec![2; 20]],
+            predecessors: vec![vec![3; 20]],
+            secure_sig: Some(b"signature".to_vec()),
+            ..commit(1, &[])
+        };
+        assert!(taken(imported.clone()));
+        // An upload has to be in the one form that Tandem writes.
+        let upload = |labels: &[&str]| {
+            let parents = vec![vec![1; 20]];
+            validate_git_commit(&Proto {
+                parents,
+                ..commit(3, labels)
+            })
+        };
+        assert!(upload(&[]).is_ok() && upload(&["a", "b", "c"]).is_ok());
+        assert!(upload(&["a"]).is_err() && upload(&["a", "b\n", "c"]).is_err());
+        assert!(validate_git_commit(&imported).is_err());
+        let changes: [fn(&mut Proto); 4] = [
+            |commit| commit.parents[1] = vec![2; 19],
+            |commit| commit.predecessors[0] = vec![3; 21],
+            |commit| commit.root_tree[0] = Vec::new(),
+            |commit| commit.change_id = vec![5; 20],
+        ];
+        for change in changes {
+            let mut wrong = imported.clone();
+            change(&mut wrong);
+            assert!(!taken(wrong));
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! management to a remote tandem server over HTTP.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use prost::Message as _;
 use crate::env::env_flag_enabled;
 use crate::http_client::TandemClient;
 use crate::repo_link;
+use crate::version_hint::VersionHint;
 
 const CAS_MAX_ATTEMPTS: usize = 80;
 const CAS_BACKOFF_BASE_MS: u64 = 2;
@@ -30,8 +31,7 @@ const VERSION_CACHE_FILE: &str = "heads_version_cache";
 pub struct TandemOpHeadsStore {
     client: Arc<TandemClient>,
     workspace_id: String,
-    cached_version: Mutex<Option<u64>>,
-    version_cache_path: PathBuf,
+    version: VersionHint,
     optimistic_version_cache: bool,
     update_guard: Mutex<()>,
     pending_updates: AtomicUsize,
@@ -61,15 +61,8 @@ fn optimistic_version_cache_enabled() -> bool {
     !env_flag_enabled(BENCH_DISABLE_OPTIMISTIC_VERSION_ENV)
 }
 
-fn load_cached_version(path: &Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    raw.trim().parse::<u64>().ok()
-}
-
-fn persist_cached_version(path: &Path, version: u64) {
-    if let Err(err) = std::fs::write(path, version.to_string()) {
-        tracing::debug!(path = %path.display(), error = %err, "failed to persist heads version cache");
-    }
+fn version_hint(store_path: &Path, optimistic: bool) -> VersionHint {
+    VersionHint::new(optimistic.then(|| store_path.join(VERSION_CACHE_FILE)))
 }
 
 struct PendingUpdateGuard<'a> {
@@ -95,19 +88,12 @@ impl TandemOpHeadsStore {
 
         let client = TandemClient::connect(server_addr)
             .map_err(|e| jj_lib::backend::BackendInitError(e.into()))?;
-        let version_cache_path = store_path.join(VERSION_CACHE_FILE);
         let optimistic_version_cache = optimistic_version_cache_enabled();
-        let cached_version = if optimistic_version_cache {
-            load_cached_version(&version_cache_path)
-        } else {
-            None
-        };
 
         Ok(Self {
             client,
             workspace_id: workspace_id.to_string(),
-            cached_version: Mutex::new(cached_version),
-            version_cache_path,
+            version: version_hint(store_path, optimistic_version_cache),
             optimistic_version_cache,
             update_guard: Mutex::new(()),
             pending_updates: AtomicUsize::new(0),
@@ -126,57 +112,15 @@ impl TandemOpHeadsStore {
         store_path: &Path,
     ) -> Result<Self, BackendLoadError> {
         let workspace_id = repo_link::read_workspace_id(store_path)?;
-        let version_cache_path = store_path.join(VERSION_CACHE_FILE);
         let optimistic_version_cache = optimistic_version_cache_enabled();
-        let cached_version = if optimistic_version_cache {
-            load_cached_version(&version_cache_path)
-        } else {
-            None
-        };
         Ok(Self {
             client,
             workspace_id,
-            cached_version: Mutex::new(cached_version),
-            version_cache_path,
+            version: version_hint(store_path, optimistic_version_cache),
             optimistic_version_cache,
             update_guard: Mutex::new(()),
             pending_updates: AtomicUsize::new(0),
         })
-    }
-
-    fn cached_version(&self) -> Option<u64> {
-        *self.cached_version.lock().expect("cached version lock")
-    }
-
-    fn remember_version(&self, version: u64) {
-        let mut guard = self.cached_version.lock().expect("cached version lock");
-        if guard.is_some_and(|cached| cached == version) {
-            return;
-        }
-        *guard = Some(version);
-        drop(guard);
-
-        if self.optimistic_version_cache {
-            persist_cached_version(&self.version_cache_path, version);
-        }
-    }
-
-    fn clear_cached_version(&self) {
-        let mut guard = self.cached_version.lock().expect("cached version lock");
-        *guard = None;
-        drop(guard);
-
-        if self.optimistic_version_cache {
-            if let Err(err) = std::fs::remove_file(&self.version_cache_path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    tracing::debug!(
-                        path = %self.version_cache_path.display(),
-                        error = %err,
-                        "failed to clear heads version cache"
-                    );
-                }
-            }
-        }
     }
 
     fn operation_view_id(&self, op_id: &[u8]) -> Option<Vec<u8>> {
@@ -246,7 +190,7 @@ impl OpHeadsStore for TandemOpHeadsStore {
         // Retry loop for CAS conflicts. Start with a cached version when
         // available to avoid an unconditional get_heads() RTT on hot commit paths.
         let mut expected_version = if self.optimistic_version_cache {
-            if let Some(version) = self.cached_version() {
+            if let Some(version) = self.version.get() {
                 version
             } else {
                 let state =
@@ -256,7 +200,7 @@ impl OpHeadsStore for TandemOpHeadsStore {
                             new_op_id: new_id.clone(),
                             source: e.into(),
                         })?;
-                self.remember_version(state.version);
+                self.version.observe(state.version);
                 state.version
             }
         } else {
@@ -267,7 +211,7 @@ impl OpHeadsStore for TandemOpHeadsStore {
                     new_op_id: new_id.clone(),
                     source: e.into(),
                 })?;
-            self.remember_version(state.version);
+            self.version.observe(state.version);
             state.version
         };
 
@@ -298,9 +242,9 @@ impl OpHeadsStore for TandemOpHeadsStore {
 
             if result.ok {
                 if saw_contention {
-                    self.clear_cached_version();
+                    self.version.forget();
                 } else {
-                    self.remember_version(result.version);
+                    self.version.observe(result.version);
                 }
                 tracing::debug!(
                     rpc_method = "updateOpHeads",
@@ -345,7 +289,7 @@ impl OpHeadsStore for TandemOpHeadsStore {
             "CAS retry limit exceeded"
         );
 
-        self.clear_cached_version();
+        self.version.forget();
 
         Err(OpHeadsStoreError::Write {
             new_op_id: new_id.clone(),
@@ -359,6 +303,9 @@ impl OpHeadsStore for TandemOpHeadsStore {
             .client
             .get_heads_state()
             .map_err(|e| OpHeadsStoreError::Read(e.into()))?;
+        // First, because the next call can take long, and a save can use this.
+        self.version.observe(state.version);
+        self.client.prefetch_history(&state, &self.workspace_id);
         let workspace_head_present = state.workspace_heads.contains_key(&self.workspace_id);
         let effective_heads = self.heads_for_workspace(state.clone());
         tracing::debug!(
@@ -370,7 +317,6 @@ impl OpHeadsStore for TandemOpHeadsStore {
             effective_heads = effective_heads.len(),
             "loaded op heads for workspace"
         );
-        self.remember_version(state.version);
         Ok(effective_heads)
     }
 
@@ -383,27 +329,3 @@ impl OpHeadsStore for TandemOpHeadsStore {
 struct NoopLock;
 
 impl OpHeadsStoreLock for NoopLock {}
-
-#[cfg(test)]
-mod tests {
-    use super::{load_cached_version, persist_cached_version};
-
-    #[test]
-    fn heads_version_cache_round_trip() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let cache_path = temp.path().join("heads_version_cache");
-
-        assert_eq!(load_cached_version(&cache_path), None);
-        persist_cached_version(&cache_path, 42);
-        assert_eq!(load_cached_version(&cache_path), Some(42));
-    }
-
-    #[test]
-    fn heads_version_cache_ignores_invalid_content() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let cache_path = temp.path().join("heads_version_cache");
-
-        std::fs::write(&cache_path, "not-a-version").expect("write invalid cache file");
-        assert_eq!(load_cached_version(&cache_path), None);
-    }
-}
