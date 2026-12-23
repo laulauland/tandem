@@ -14,6 +14,7 @@ use jj_tandem_jj::protos::simple_op_store::{CommitPredecessors, Operation, View}
 use jj_tandem_jj::protos::simple_store::Commit;
 use jj_tandem_protocol::wire::KIND_COMMIT;
 use prost::Message as _;
+use serde_json::json;
 
 use crate::clone::{clone_workspace, tree_of};
 use crate::common::{self, ServerFixture};
@@ -94,10 +95,44 @@ fn publish_foreign(fx: &ServerFixture, count: usize) {
     }
 }
 
+/// Land `count` private saves of somebody else. No operation wrote the commit
+/// that lands; only the one of the land names it, as what the new one replaced.
+fn land_foreign(fx: &ServerFixture, count: usize) {
+    let post = |path: &str, body: serde_json::Value| -> serde_json::Value {
+        let response = common::http_client()
+            .post(common::api_url(&fx.addr, path))
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = response.status();
+        let text = response.text().unwrap();
+        assert!(status.is_success(), "POST {path}: {status} {text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    for landed in 0..count {
+        let workspace = format!("/api/workspaces/{FOREIGN}-{landed}/snapshot");
+        let change = json!({
+            "path": format!("landed-{landed}.txt"),
+            "action": "upsert",
+            "contentBase64": "bGFuZGVkCg==",
+        });
+        let save = json!({ "description": format!("land {landed}"), "changes": [change] });
+        let saved = post(&workspace, save);
+        post(
+            "/api/land",
+            json!({ "source": saved["commitId"], "targetBookmark": "main" }),
+        );
+    }
+}
+
 /// One save of a daemon that slept while `foreign` operations arrived. Asleep
 /// for real: an idle one can look at the heads at any moment, and then the
 /// save would find a part of the work done.
-fn save_after(foreign: usize, rtt_ms: u64) -> (Requests, Duration) {
+fn save_after(
+    publish: fn(&ServerFixture, usize),
+    foreign: usize,
+    rtt_ms: u64,
+) -> (Requests, Duration) {
     let fx = ServerFixture::start();
     let (root, _) = clone_workspace(&fx, "mine", "agent-a");
     let mut daemon = DaemonProcess::start_with_env(
@@ -109,7 +144,7 @@ fn save_after(foreign: usize, rtt_ms: u64) -> (Requests, Duration) {
     daemon.wait_for_publish();
 
     daemon.pause();
-    publish_foreign(&fx, foreign);
+    publish(&fx, foreign);
     let before = requests(&fx);
     let started = Instant::now();
     std::fs::write(root.join("mine.txt"), b"second\n").unwrap();
@@ -133,10 +168,22 @@ fn assert_saved(fx: &ServerFixture, root: &Path) {
 
 #[test]
 fn a_save_costs_the_same_requests_after_50_and_200_foreign_operations() {
+    assert_flat_cost(publish_foreign);
+}
+
+#[test]
+fn a_save_costs_the_same_requests_after_50_and_200_foreign_lands() {
+    assert_flat_cost(land_foreign);
+}
+
+fn assert_flat_cost(publish: fn(&ServerFixture, usize)) {
     let [few, many] = [50, 200].map(|foreign| {
-        let (cost, elapsed) = save_after(foreign, 20);
+        let (cost, elapsed) = save_after(publish, foreign, 20);
         let total: u64 = cost.values().sum();
         println!("{foreign} foreign operations: {total} requests, {elapsed:?}, {cost:?}");
+        // One load, one look after the event of the save, and room for one
+        // more event. A load that publishes what it resolved takes four.
+        assert!(cost["/api/heads"] <= 3, "{cost:?}");
         total
     });
     assert!(few <= 20, "{few} requests after 50 operations");

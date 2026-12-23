@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use jj_tandem_protocol::history_stream::{HistoryItem, HistoryReader};
+use jj_tandem_jj::protos::simple_store;
+use jj_tandem_protocol::history_stream::{CommitKey, HistoryItem, HistoryReader};
 use proptest::prelude::*;
 use proptest::sample::Index;
 
@@ -331,7 +332,7 @@ fn what_cannot_be_sent_is_left_out() {
 }
 
 #[test]
-fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
+fn a_record_has_the_view_and_the_new_commits_of_the_operation() {
     let root = tempfile::tempdir().unwrap();
     let bucket = root.path().join("bucket");
     std::fs::create_dir_all(&bucket).unwrap();
@@ -343,13 +344,16 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
     let repository =
         Repository::new(&settings, root.path().join("cache"), bucket.to_str()).unwrap();
     let commit = repository.get_object_sync("commit", &[0; 20]).unwrap();
-    let view = simple_op_store::View {
-        head_ids: vec![vec![0; 20]],
-        ..Default::default()
-    }
-    .encode_to_vec();
-    let view_id = repository.put_view_sync(&view).unwrap();
-    let write = |view_id: &[u8], commits: &[u8]| {
+    let write_view = |heads: &[&[u8]]| {
+        let view = simple_op_store::View {
+            head_ids: heads.iter().map(|id| id.to_vec()).collect(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        (repository.put_view_sync(&view).unwrap(), view)
+    };
+    let (view_id, view) = write_view(&[&[0; 20]]);
+    let write_on = |parents: &[&[u8]], view_id: &[u8], commits: &[u8]| {
         let written = commits
             .iter()
             .map(|byte| simple_op_store::CommitPredecessors {
@@ -359,7 +363,7 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
             .collect();
         let operation = simple_op_store::Operation {
             view_id: view_id.to_vec(),
-            parents: vec![vec![0; 64]],
+            parents: parents.iter().map(|id| id.to_vec()).collect(),
             metadata: Some(simple_op_store::OperationMetadata {
                 start_time: Some(Default::default()),
                 end_time: Some(Default::default()),
@@ -374,10 +378,11 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
             operation,
         )
     };
-    let stream = |id: &[u8]| {
+    let write = |view_id: &[u8], commits: &[u8]| write_on(&[&[0; 64]], view_id, commits);
+    let stream_above = |id: &[u8], held: &[&[u8]]| {
         let request = HistoryRequest {
             wanted: vec![id.try_into().unwrap()],
-            held: Vec::new(),
+            held: held.iter().map(|id| (*id).try_into().unwrap()).collect(),
         };
         let mut body = Vec::new();
         let summary = repository.stream_history(request, NO_LIMITS, |chunk| {
@@ -392,6 +397,7 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
         assert_eq!(records.len(), summary.operations);
         records
     };
+    let stream = |id: &[u8]| stream_above(id, &[]);
 
     // Commit 7 does not exist. The root operation is not stored.
     let (id, operation) = write(&view_id, &[0, 7]);
@@ -406,7 +412,8 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
     let record = |data: &[u8], most_bytes| {
         let operation = simple_op_store::Operation::decode(data).unwrap();
         let data = data.to_vec();
-        repository.record(Pending { data, operation }, most_bytes)
+        let mut new_commits = NewCommits::new(&repository, NO_LIMITS);
+        repository.record(Pending { data, operation }, &mut new_commits, most_bytes)
     };
     let mut size = RECORD_BASE_BYTES + operation.len() + view.len();
     let without_view = HistoryRecord {
@@ -427,6 +434,30 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
     assert_eq!(left_out, [([0; 20], None), ([7; 20], None)]);
     assert_eq!(record(&operation, size + commit.len()), whole);
 
+    // A land on the server: the operation does not say that it wrote the commit.
+    let mut landed = simple_store::Commit::decode(&*commit).unwrap();
+    landed.parents = vec![vec![0; 20]];
+    landed.description = "landed".into();
+    let landed = landed.encode_to_vec();
+    let (landed_id, landed) = repository.put_object_sync("commit", &landed).unwrap();
+    let (landed_view_id, landed_view) = write_view(&[&[0; 20], &landed_id]);
+    let (land_id, land) = write_on(&[&id], &landed_view_id, &[]);
+    let landed_id: CommitKey = landed_id.try_into().unwrap();
+    let land = HistoryRecord {
+        operation: land,
+        view: Some(landed_view.clone()),
+        commits: vec![(landed_id, Some(landed))],
+    };
+    assert_eq!(stream(&land_id), [land.clone(), whole.clone()]);
+    // The next one keeps the view, so it brings nothing.
+    let (merge_id, merge) = write_on(&[&land_id, &id], &landed_view_id, &[]);
+    let merge = HistoryRecord {
+        operation: merge,
+        view: Some(landed_view),
+        commits: Vec::new(),
+    };
+    assert_eq!(stream_above(&merge_id, &[&id]), [merge, land]);
+
     let (id, operation) = write(&[9; 64], &[]);
     let without_view = HistoryRecord {
         operation,
@@ -445,24 +476,6 @@ fn a_record_has_the_view_and_the_commits_that_the_operation_wrote() {
         commits: Vec::new(),
     };
     assert_eq!(stream(&id), [without_commits]);
-}
-
-#[test]
-fn a_record_names_all_commits_that_were_written_or_none() {
-    let operation = |ids: Vec<Vec<u8>>| simple_op_store::Operation {
-        commit_predecessors: ids
-            .into_iter()
-            .map(|commit_id| simple_op_store::CommitPredecessors {
-                commit_id,
-                predecessor_ids: Vec::new(),
-            })
-            .collect(),
-        ..Default::default()
-    };
-    let named = |ids| written_commits(&operation(ids)).map(|ids| ids.len());
-    assert_eq!(named(vec![vec![1; 20]; MAX_RECORD_COMMITS]), Some(16_384));
-    assert_eq!(named(vec![vec![1; 20]; MAX_RECORD_COMMITS + 1]), None);
-    assert_eq!(named(vec![vec![1; 20], vec![2; 19]]), None);
 }
 
 #[test]

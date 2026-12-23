@@ -121,7 +121,7 @@ fn rest_probe_request_counts_and_bytes() {
     // Without the operation stream, catch-up takes 16 requests.
     assert_eq!(
         (startup, publish, catchup),
-        (2, 8, 7),
+        (2, 8, 5),
         "the frozen CLI workload request shape regressed"
     );
 }

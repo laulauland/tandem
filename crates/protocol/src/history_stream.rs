@@ -13,8 +13,9 @@
 //! reader check each one against an id that it already waits for, so a record
 //! carries no operation id.
 //!
-//! A record names each commit that the operation wrote once, or none of them. A
-//! view or a commit of length 0 was left out. A record is read as a whole, so
+//! A record names a commit once. It names each that the operation wrote, or none
+//! at all, and then some that are new in its view: the views of its parents do not
+//! name them. A view or a commit of length 0 was left out. A record is read as a whole, so
 //! its size and its number of commits have a limit, and a server leaves out what
 //! would go over it. The reader gets all that was left out on its own.
 //!

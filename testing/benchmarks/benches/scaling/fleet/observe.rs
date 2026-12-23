@@ -138,18 +138,25 @@ impl Observation {
         };
         let stats = operations(cfg, agents);
         let saves = stats["save"].acknowledged;
-        eprintln!("   kind     ack      /s   p50 ms   p95 ms   p99 ms   max ms");
-        for name in ["save", "land", "read"] {
+        eprintln!("   kind          ack      /s   p50 ms   p95 ms   p99 ms   max ms");
+        for name in ["save", "save http", "save daemon", "land", "read"] {
             let row = &stats[name];
             if let Some(s) = &row.latency {
                 eprintln!(
-                    "   {name:5} {:6} {:7.2} {:8.1} {:8.1} {:8.1} {:8.1}",
+                    "   {name:11} {:5} {:7.2} {:8.1} {:8.1} {:8.1} {:8.1}",
                     row.acknowledged, row.per_s, s.p50_ms, s.p95_ms, s.p99_ms, s.max_ms
                 );
             } else {
-                eprintln!("   {name:5}      0    0.00");
+                eprintln!("   {name:11}     0    0.00");
             }
         }
+        // A daemon that cannot catch up has few saves, and its next one never ends.
+        let first_daemon_saves: Vec<_> = agents
+            .iter()
+            .filter(|agent| has_daemon(agent))
+            .map(|agent| agent.samples.first().map(|(_, ms)| ms.round()))
+            .collect();
+        eprintln!("   first save of each daemon, ms {first_daemon_saves:?}");
         let completed: Vec<_> = agents.iter().map(|a| a.samples.len()).collect();
         let unfinished: u64 = agents.iter().map(|a| a.unfinished).sum();
         let per_save = |v: Option<f64>| v.filter(|_| saves > 0).map(|n| n / saves as f64);
@@ -174,7 +181,7 @@ impl Observation {
         }
         Ok(json!({
             "binary":tandem_bin_path(), "config":cfg, "daemons":DAEMONS, "cold_verified":true,
-            "operations":stats, "unfinished":unfinished, "refusals":self.refused,
+            "operations":stats, "first_daemon_save_ms":first_daemon_saves, "unfinished":unfinished, "refusals":self.refused,
             "completed_by_agent":completed, "slowest":slowest, "fastest":fastest,
             "bucket_counted_by":source,"bucket_bytes_per_save":per_save(bytes),"bucket_requests_per_save":per_save(requests),
             "peak_rss_kib":self.peak_kib,"op_heads":self.heads,"metrics_delta":self.metrics,
@@ -190,15 +197,24 @@ struct Outcomes {
     latency: Option<Latency>,
 }
 
+/// The daemons have stopped before the report.
+fn has_daemon(agent: &Agent) -> bool {
+    agent.edit.agent < DAEMONS
+}
+
 fn operations(cfg: Config, agents: &[Agent]) -> BTreeMap<&'static str, Outcomes> {
+    let all = |_: &Agent| true;
     [
-        ("save", Kind::Save),
-        ("land", Kind::Land),
-        ("read", Kind::Read),
+        ("save", Kind::Save, all as fn(&Agent) -> bool),
+        ("save http", Kind::Save, |agent| !has_daemon(agent)),
+        ("save daemon", Kind::Save, has_daemon),
+        ("land", Kind::Land, all),
+        ("read", Kind::Read, all),
     ]
-    .map(|(name, kind)| {
+    .map(|(name, kind, among)| {
         let times: Vec<_> = agents
             .iter()
+            .filter(|agent| among(agent))
             .flat_map(|a| &a.samples)
             .filter_map(|(k, ms)| (*k == kind).then_some(*ms))
             .collect();

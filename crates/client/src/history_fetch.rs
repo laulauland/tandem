@@ -1,17 +1,17 @@
 //! Bringing the operations of other writers into the cache in few round trips.
 //!
 //! When jj loads new heads, it reads every operation that it has not seen, the
-//! view of each, and the commits these wrote, one after the other. This runs
+//! view of each, and the commits that are new in these, one after the other. This runs
 //! before that and asks for all of them together. jj then finds them in the
 //! cache and resolves the heads as it always does. What this could not get, jj
 //! reads on its own, so a failure here costs time and nothing else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::BufReader;
 
 use anyhow::{bail, ensure, Context as _, Result};
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::op_store::Operation;
+use jj_lib::op_store::{Operation, View};
 use jj_tandem_jj::ids;
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::history_stream::{
@@ -245,15 +245,19 @@ impl<'a> Arrivals<'a> {
         if !self.asked.remove(&id) {
             return Ok(());
         }
-        if let Some(view) = &record.view {
-            match check_view(&operation, view) {
-                Ok(()) => self.store(NAMESPACE_VIEW, operation.view_id.as_bytes(), view)?,
+        let mut known_view = None;
+        if let Some(data) = &record.view {
+            match check_view(&operation, data) {
+                Ok(view) => {
+                    self.store(NAMESPACE_VIEW, operation.view_id.as_bytes(), data)?;
+                    known_view = Some(view);
+                }
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), "left a view out");
                 }
             }
         }
-        match check_commit_keys(&operation, &record.commits) {
+        match check_commit_keys(&operation, known_view, &record.commits) {
             Ok(()) => self.store_commits(&record.commits)?,
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "left the commits of an operation out");
@@ -352,23 +356,36 @@ fn installable(arrived: &BTreeMap<OperationKey, Arrived>) -> Vec<OperationKey> {
     order
 }
 
-fn check_view(operation: &Operation, view: &[u8]) -> Result<()> {
-    let (id, _) = ids::view_with_id(view)?;
-    verify::same_id("view", operation.view_id.as_bytes(), &id)
+fn check_view(operation: &Operation, data: &[u8]) -> Result<View> {
+    let (id, view) = ids::view_with_id(data)?;
+    verify::same_id("view", operation.view_id.as_bytes(), &id)?;
+    Ok(view)
 }
 
-/// The record names each commit that the operation wrote once and no other, or
-/// it names none.
+/// The record names a commit once, and only one that the operation or its view
+/// names. jj reads on its own what the record should have named and does not.
 fn check_commit_keys(
     operation: &Operation,
+    view: Option<View>,
     commits: &[(CommitKey, Option<Vec<u8>>)],
 ) -> Result<()> {
-    let written = operation.commit_predecessors.iter().flatten();
-    let mut given: Vec<&[u8]> = commits.iter().map(|(id, _)| &id[..]).collect();
-    given.sort_unstable();
+    let mut given: HashSet<&[u8]> = commits.iter().map(|(id, _)| &id[..]).collect();
+    ensure!(given.len() == commits.len(), "a commit is there twice");
+    for (written, _) in operation.commit_predecessors.iter().flatten() {
+        given.remove(written.as_bytes());
+    }
+    if given.is_empty() {
+        return Ok(());
+    }
+    if let Some(view) = view {
+        for named in jj_lib::view::View::new(view, false).all_referenced_commit_ids() {
+            given.remove(named.as_bytes());
+        }
+    }
     ensure!(
-        given.is_empty() || given.into_iter().eq(written.map(|(id, _)| id.as_bytes())),
-        "the commits are not those that the operation wrote"
+        given.is_empty(),
+        "neither the operation nor its view names {} of the commits",
+        given.len()
     );
     Ok(())
 }

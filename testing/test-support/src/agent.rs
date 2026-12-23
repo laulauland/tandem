@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use jj_lib::backend::{CommitId, CopyId, FileId, TreeValue};
@@ -75,7 +76,7 @@ impl Agent {
     }
 
     /// The repo as it is right now, which means as the server says it is.
-    pub fn head(&self) -> Result<std::sync::Arc<ReadonlyRepo>> {
+    pub fn head(&self) -> Result<Arc<ReadonlyRepo>> {
         self.loader()?
             .load_at_head(None)
             .block_on()
@@ -136,9 +137,18 @@ impl Agent {
         files: &[(String, Vec<u8>)],
         description: &str,
     ) -> Result<(UnpublishedOperation, Vec<WrittenFile>, CommitId)> {
-        let repo = self.head()?;
+        self.prepare_files_at(&self.head()?, files, description)
+    }
+
+    /// The same from a repo that was loaded before, as a daemon keeps one.
+    pub fn prepare_files_at(
+        &self,
+        repo: &Arc<ReadonlyRepo>,
+        files: &[(String, Vec<u8>)],
+        description: &str,
+    ) -> Result<(UnpublishedOperation, Vec<WrittenFile>, CommitId)> {
         let store = repo.store().clone();
-        let parent = self.working_commit(&repo)?;
+        let parent = self.working_commit(repo)?;
 
         let mut builder = MergedTreeBuilder::new(parent.tree());
         let mut staged: Vec<(String, Vec<u8>)> = Vec::new();

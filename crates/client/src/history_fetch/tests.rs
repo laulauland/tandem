@@ -63,9 +63,9 @@ fn operation(
     (id.try_into().unwrap(), data)
 }
 
-fn view(head: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+fn view(heads: Vec<Vec<u8>>) -> (Vec<u8>, Vec<u8>) {
     let data = View {
-        head_ids: vec![head],
+        head_ids: heads,
         ..Default::default()
     }
     .encode_to_vec();
@@ -90,6 +90,9 @@ struct Node {
     parents: Vec<usize>,
     ended: i64,
     commits: usize,
+    /// The view names one more commit, and the operation does not say that it
+    /// wrote it. A land on the server is like that.
+    landed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -126,7 +129,7 @@ impl Stored {
         let mut operations: Vec<(OperationKey, Vec<u8>)> = Vec::new();
         let mut views = Vec::new();
         for (at, node) in graph.iter().enumerate() {
-            let mut commits: Vec<Vec<u8>> = (0..node.commits)
+            let mut commits: Vec<Vec<u8>> = (0..node.commits + usize::from(node.landed))
                 .map(|nth| {
                     commit.change_id = vec![at as u8 + 1; 16];
                     commit.description = format!("commit {nth} of {at}");
@@ -134,7 +137,9 @@ impl Stored {
                     repository.put_object_sync("commit", &data).unwrap().0
                 })
                 .collect();
-            let (view_id, view) = view(commits.first().cloned().unwrap_or(vec![0; 20]));
+            let landed = commits.split_off(node.commits);
+            let first = commits.first().cloned().unwrap_or(vec![0; 20]);
+            let (view_id, view) = view([vec![first], landed].concat());
             repository.put_view_sync(&view).unwrap();
             if node.commits > 2 {
                 commits.push(vec![0xee; 20]); // not on the server
@@ -156,7 +161,7 @@ impl Stored {
             let store = walk_to(&root, "op_store");
             store.join(kind).join(to_hex(id))
         };
-        let (foreign_view_id, foreign_view) = view(vec![0x77; 20]);
+        let (foreign_view_id, foreign_view) = view(vec![vec![0x77; 20]]);
         let (_, foreign_operation) = operation(vec![vec![0; 64]], foreign_view_id, &[], 0);
         for (at, is_view, damage) in damaged {
             let at = at.index(graph.len());
@@ -293,11 +298,15 @@ impl Served {
             let operation = OperationProto::decode(&*data).unwrap();
             pending.extend(operation.parents);
             let view = self.client.get_view(&operation.view_id).ok();
-            loaded.insert(("view", operation.view_id), view);
-            for commit in operation.commit_predecessors {
-                let data = self.client.get_object(wire::KIND_COMMIT, &commit.commit_id);
-                loaded.insert(("commit", commit.commit_id), data.ok());
+            let named = view
+                .iter()
+                .flat_map(|data| View::decode(&data[..]).unwrap().head_ids);
+            let written = operation.commit_predecessors.into_iter();
+            for id in written.map(|commit| commit.commit_id).chain(named) {
+                let data = self.client.get_object(wire::KIND_COMMIT, &id);
+                loaded.insert(("commit", id), data.ok());
             }
+            loaded.insert(("view", operation.view_id), view);
         }
         Loaded {
             heads: heads.iter().map(|id| id.to_bytes()).collect(),
@@ -306,7 +315,6 @@ impl Served {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Loaded {
     heads: Vec<Vec<u8>>,
     entries: BTreeMap<(&'static str, Vec<u8>), Option<Vec<u8>>>,
@@ -317,11 +325,12 @@ fn graph() -> impl Strategy<Value = Vec<Node>> {
         proptest::collection::vec(any::<Index>(), 0..3),
         prop_oneof![4 => Just(None), 1 => (0..2000i64).prop_map(Some)],
         0..4usize,
+        any::<bool>(),
     );
     proptest::collection::vec(node, 1..14).prop_map(|nodes| {
         let nodes = nodes.into_iter().enumerate();
         nodes
-            .map(|(at, (parents, wrong_clock, commits))| {
+            .map(|(at, (parents, wrong_clock, commits, landed))| {
                 let parents: BTreeSet<_> = match at {
                     0 => BTreeSet::new(),
                     _ => parents.iter().map(|index| index.index(at)).collect(),
@@ -330,6 +339,7 @@ fn graph() -> impl Strategy<Value = Vec<Node>> {
                     parents: parents.into_iter().collect(),
                     ended: wrong_clock.unwrap_or(at as i64 * 100),
                     commits,
+                    landed,
                 }
             })
             .collect()
@@ -414,7 +424,12 @@ proptest! {
         cuts in cuts(),
     ) {
         for round in load_twice(&graph, picks, &damaged, cuts) {
-            prop_assert_eq!(&round.one_by_one.0, &round.streamed.0);
+            let (one_by_one, streamed) = (&round.one_by_one.0, &round.streamed.0);
+            // The walk starts at the heads, so equal entries mean that a head
+            // that only one of them has is behind another one.
+            prop_assert_eq!(&one_by_one.entries, &streamed.entries);
+            // Only more history in the cache can prove a head superfluous.
+            prop_assert!(streamed.heads.iter().all(|head| one_by_one.heads.contains(head)));
             let singles = round.streamed.1.iter().filter(|path| !path.ends_with(":stream"));
             prop_assert!(singles.count() <= round.one_by_one.1.len());
         }
@@ -439,6 +454,41 @@ proptest! {
     }
 }
 
+#[test]
+fn the_loaded_history_shows_that_the_workspace_head_is_behind() {
+    let resolved = |commits: usize| {
+        let node = |at: usize| Node {
+            parents: at.checked_sub(1).into_iter().collect(),
+            ended: at as i64,
+            commits,
+            landed: false,
+        };
+        let stored = Arc::new(Stored::new(&[0, 1, 2].map(node), &[]));
+        let ids = stored.heads(&BTreeSet::from([0, 1, 2]));
+        let heads = heads_body(1, vec![ids[2].clone()], &ids[0]);
+        let limits = HistoryLimits {
+            bytes: usize::MAX,
+            operation_reads: usize::MAX,
+        };
+        let breaks = Vec::new();
+        let served = Served::new(
+            stored,
+            Arc::new(Mutex::new(heads)),
+            &["historyStream"],
+            Cuts { limits, breaks },
+        );
+        let heads = futures::executor::block_on(served.store.get_op_heads()).unwrap();
+        let at = |id: &jj_lib::op_store::OperationId| {
+            let id = to_hex(id.as_bytes());
+            ids.iter().position(|known| *known == id).unwrap()
+        };
+        heads.iter().map(at).collect::<Vec<_>>()
+    };
+    assert_eq!(resolved(1), [2]);
+    // Without commits all have the same view. That changes nothing.
+    assert_eq!(resolved(0), [2]);
+}
+
 // ─── Against a server that does as the test says ─────────────────────────────
 
 /// Operations in a row, the newest first, with a view and a commit each.
@@ -447,7 +497,7 @@ fn row(count: usize) -> Vec<(OperationKey, HistoryRecord)> {
     let mut row: Vec<_> = (0..count)
         .map(|at| {
             let commit_id = [at as u8 + 1; 20];
-            let (view_id, view) = view(commit_id.to_vec());
+            let (view_id, view) = view(vec![commit_id.to_vec()]);
             let (id, operation) = operation(
                 vec![std::mem::take(&mut parent)],
                 view_id,
@@ -626,7 +676,7 @@ fn a_stream_that_breaks_after_every_operation_still_ends() {
 fn what_does_not_belong_to_a_wanted_operation_is_left_out() {
     let row = row(2);
     let other = {
-        let (view_id, view) = view(vec![0x77; 20]);
+        let (view_id, view) = view(vec![vec![0x77; 20]]);
         let (id, operation) = operation(vec![vec![0; 64]], view_id, &[vec![0x77; 20]], 9);
         let commits = vec![([0x77; 20], Some(commit("other")))];
         let view = Some(view);
@@ -660,6 +710,33 @@ fn what_does_not_belong_to_a_wanted_operation_is_left_out() {
     // One commit too many: which of them to believe?
     assert_eq!(cached(&client, &row[0]), [true, false, false]);
     assert_eq!(cached(&client, &row[1]), [true, false, false]);
+}
+
+#[test]
+fn a_record_names_only_commits_of_its_operation_or_its_view() {
+    let key = |byte| [byte; 20];
+    let view = || {
+        Some(View {
+            head_ids: vec![key(2).to_vec(), key(3).to_vec()],
+            ..Default::default()
+        })
+    };
+    let (_, data) = operation(vec![vec![0; 64]], vec![7; 64], &[key(1).to_vec()], 0);
+    let (_, operation) = ids::operation_with_id(&data).unwrap();
+    let accepts = |view: Option<View>, named: &[u8]| {
+        let view = view.map(|view| ids::view_with_id(&view.encode_to_vec()).unwrap().1);
+        let commits: Vec<_> = named.iter().map(|byte| (key(*byte), None)).collect();
+        check_commit_keys(&operation, view, &commits).is_ok()
+    };
+    // jj reads what is not named on its own.
+    for named in [&[][..], &[1], &[3], &[3, 1, 2]] {
+        assert!(accepts(view(), named), "{named:?}");
+    }
+    for named in [&[4][..], &[1, 4], &[1, 1], &[2, 2]] {
+        assert!(!accepts(view(), named), "{named:?}");
+    }
+    assert!(accepts(None, &[1]));
+    assert!(!accepts(None, &[1, 2]));
 }
 
 /// jj then reads on its own, and reports what is wrong.
@@ -1081,19 +1158,20 @@ fn faults() -> impl Strategy<Value = Vec<Fault>> {
 fn records(graph: &[Node]) -> Vec<(OperationKey, HistoryRecord)> {
     let mut made: Vec<(OperationKey, HistoryRecord)> = Vec::new();
     for (at, node) in graph.iter().enumerate() {
-        let commits: Vec<(CommitKey, _)> = (0..node.commits)
+        let commits: Vec<(CommitKey, _)> = (0..node.commits + usize::from(node.landed))
             .map(|nth| {
                 let mut id = [at as u8 + 1; 20];
                 id[1] = nth as u8;
                 (id, Some(commit(&format!("commit {nth} of {at}"))))
             })
             .collect();
-        let (view_id, view) = view(vec![at as u8 + 1; 20]);
         let mut parents: Vec<_> = node.parents.iter().map(|at| made[*at].0.to_vec()).collect();
         if parents.is_empty() {
             parents.push(vec![0; 64]);
         }
-        let written: Vec<_> = commits.iter().map(|(id, _)| id.to_vec()).collect();
+        let mut written: Vec<_> = commits.iter().map(|(id, _)| id.to_vec()).collect();
+        let landed = written.split_off(node.commits);
+        let (view_id, view) = view([vec![vec![at as u8 + 1; 20]], landed].concat());
         let (id, operation) = operation(parents, view_id, &written, node.ended);
         let record = HistoryRecord {
             operation,

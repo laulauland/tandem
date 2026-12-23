@@ -10,12 +10,16 @@ use anyhow::{Context as _, Result};
 use jj_tandem_jj::protos::simple_op_store;
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::history_stream::{
-    self, CommitKey, HistoryRecord, HistoryRequest, OperationKey, COMMIT_BASE_BYTES,
-    MAX_RECORD_BYTES, MAX_RECORD_COMMITS, RECORD_BASE_BYTES,
+    self, HistoryRecord, HistoryRequest, OperationKey, COMMIT_BASE_BYTES, MAX_RECORD_BYTES,
+    RECORD_BASE_BYTES,
 };
 use prost::Message as _;
 
 use crate::{NotFound, Repository};
+
+mod new_commits;
+
+use new_commits::NewCommits;
 
 /// Small records are gathered into chunks of at least this size.
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -149,24 +153,30 @@ impl Repository {
             // One that is too large for a record counts as unreadable here.
             (operation.len() <= MAX_RECORD_BYTES - RECORD_BASE_BYTES).then_some(operation)
         });
+        let mut new_commits = NewCommits::new(self, limits);
         write_history(
             walk,
             limits.bytes,
-            |pending| self.record(pending, MAX_RECORD_BYTES),
+            |pending| self.record(pending, &mut new_commits, MAX_RECORD_BYTES),
             emit,
         )
     }
 
     /// The operation, and what fits with it in `most_bytes`. The client reads
     /// the rest on its own.
-    fn record(&self, pending: Pending, most_bytes: usize) -> HistoryRecord {
+    fn record(
+        &self,
+        pending: Pending,
+        new_commits: &mut NewCommits,
+        most_bytes: usize,
+    ) -> HistoryRecord {
         let Pending { data, operation } = pending;
         let mut room = Room(most_bytes.saturating_sub(RECORD_BASE_BYTES + data.len()));
         let view_id = &operation.view_id;
         let view = room.fit(|| readable("view", view_id, || self.get_view_sync(view_id)));
-        let commits = written_commits(&operation)
-            .filter(|ids| room.reserve(ids.len() * COMMIT_BASE_BYTES))
-            .unwrap_or_default()
+        let ids = new_commits.of(&operation, view.as_deref(), room.0 / COMMIT_BASE_BYTES);
+        room.reserve(ids.len() * COMMIT_BASE_BYTES);
+        let commits = ids
             .into_iter()
             .map(|id| {
                 let read = || self.get_object_sync("commit", &id);
@@ -179,16 +189,6 @@ impl Repository {
             commits,
         }
     }
-}
-
-/// The commits that an operation wrote, or `None` if a record cannot name them.
-fn written_commits(operation: &simple_op_store::Operation) -> Option<Vec<CommitKey>> {
-    let written = &operation.commit_predecessors;
-    if written.len() > MAX_RECORD_COMMITS {
-        return None;
-    }
-    let id = |commit: &simple_op_store::CommitPredecessors| commit.commit_id[..].try_into().ok();
-    written.iter().map(id).collect()
 }
 
 /// The bytes that a record can still take.

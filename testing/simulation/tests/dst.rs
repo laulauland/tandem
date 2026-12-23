@@ -978,11 +978,16 @@ fn a_client_continues_after_the_server_divided_its_publish() -> anyhow::Result<(
     let (op, _, large) = agent.prepare_files(&files, "large")?;
     let original = op.operation().id().hex();
     assert!(agent.publish_once(&cluster, &op)?);
-    op.leave_unpublished();
+    let own = op.leave_unpublished();
     let state = oracle::api_heads(&cluster)?;
     assert!(!state.heads.contains(&original));
-    assert_eq!(agent.head()?.operation().id().hex(), original);
-    let (next, _, small) = agent.prepare_files(&[("note".into(), b"second".to_vec())], "small")?;
+    // A new load sees them, also where they change nothing in the view.
+    assert_eq!(
+        std::collections::BTreeSet::from([agent.head()?.operation().id().hex()]),
+        state.heads
+    );
+    let note = [("note".into(), b"second".to_vec())];
+    let (next, _, small) = agent.prepare_files_at(&own, &note, "small")?;
     assert!(agent.publish_once(&cluster, &next)?);
     next.leave_unpublished();
     cluster.cold_restart()?;

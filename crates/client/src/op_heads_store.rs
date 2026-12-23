@@ -1,6 +1,7 @@
 //! TandemOpHeadsStore — jj-lib OpHeadsStore impl that routes head
 //! management to a remote tandem server over HTTP.
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,6 +14,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::*;
 use jj_lib::op_store::OperationId;
 use jj_lib::settings::UserSettings;
+use jj_tandem_jj::protos::simple_op_store::Operation;
 use prost::Message as _;
 
 use crate::env::env_flag_enabled;
@@ -25,6 +27,9 @@ const CAS_BACKOFF_BASE_MS: u64 = 2;
 const CAS_BACKOFF_MAX_MS: u64 = 256;
 const BENCH_DISABLE_OPTIMISTIC_VERSION_ENV: &str =
     "TANDEM_BENCH_DISABLE_OPTIMISTIC_OP_HEAD_VERSION_CACHE";
+/// How far a head of a workspace is looked for behind the global one. Past it jj
+/// does the walk, and pays for it with a publish.
+const MAX_ANCESTOR_READS: usize = 1024;
 const VERSION_CACHE_FILE: &str = "heads_version_cache";
 
 /// OpHeadsStore implementation that proxies all reads/writes to a tandem server.
@@ -123,44 +128,59 @@ impl TandemOpHeadsStore {
         })
     }
 
-    fn operation_view_id(&self, op_id: &[u8]) -> Option<Vec<u8>> {
-        let data = self.client.get_operation(op_id).ok()?;
-        let proto = jj_tandem_jj::protos::simple_op_store::Operation::decode(&*data).ok()?;
-        Some(proto.view_id)
+    /// Mostly from the local cache, where the history that others wrote is
+    /// already.
+    fn operation(&self, id: &[u8]) -> Option<Operation> {
+        let data = self.client.get_operation(id).ok()?;
+        Operation::decode(&*data).ok()
     }
+}
 
-    fn heads_for_workspace(&self, state: crate::http_client::HeadsState) -> Vec<OperationId> {
-        let mut ids = state.heads;
-        let workspace_head = state.workspace_heads.get(&self.workspace_id).cloned();
+/// The heads that jj resolves when it loads the repository for a workspace.
+///
+/// The head of the workspace is one of them, or else a command could load the
+/// repository at an operation that its working copy has not seen. It is left out
+/// only if the global head has seen it. jj would find that too: with two heads
+/// it asks for the heads again, walks their ancestors, and publishes the result.
+/// So a walk here costs no more reads than the one that it replaces, also for a
+/// client without a cache.
+fn heads_for_workspace(
+    mut heads: Vec<Vec<u8>>,
+    workspace_head: Option<&Vec<u8>>,
+    read: impl Fn(&[u8]) -> Option<Operation>,
+) -> Vec<OperationId> {
+    if let Some(workspace_head) = workspace_head.filter(|head| !heads.contains(head)) {
+        let is_seen = matches!(&heads[..], [only] if has_ancestor(only, workspace_head, read));
+        if !is_seen {
+            heads.push(workspace_head.clone());
+        }
+    }
+    heads.into_iter().map(OperationId::new).collect()
+}
 
-        if let Some(workspace_head) = workspace_head {
-            if ids.len() == 1 && ids[0].as_slice() != workspace_head.as_slice() {
-                let global_head = ids[0].clone();
-                let global_view = self.operation_view_id(&global_head);
-                let workspace_view = self.operation_view_id(&workspace_head);
-                let same_view = global_view.is_some() && global_view == workspace_view;
-                if same_view {
-                    // During workspace init we can end up with sibling operations
-                    // that carry equivalent view state. Letting jj resolve those
-                    // heads can pick the global head and trip sibling-operation
-                    // checks before the first user command. Prefer the workspace
-                    // op only for this equivalent-view case.
-                    ids = vec![workspace_head];
-                } else {
-                    ids.push(workspace_head);
-                }
-            } else {
-                let already_present = ids
-                    .iter()
-                    .any(|head| head.as_slice() == workspace_head.as_slice());
-                if !already_present {
-                    ids.push(workspace_head);
-                }
+/// Whether `ancestor` is found behind the operation `id`. `false` can also mean
+/// that the search met its limit or an operation that it cannot read. It does
+/// not go on after that: a server that does not answer must not be asked for
+/// each sibling.
+///
+/// The search is by breadth, because the server names the heads of all
+/// workspaces as parents each time it merges.
+fn has_ancestor(id: &[u8], ancestor: &Vec<u8>, read: impl Fn(&[u8]) -> Option<Operation>) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = VecDeque::from([id.to_vec()]);
+    for _ in 0..MAX_ANCESTOR_READS {
+        let Some(id) = pending.pop_front() else { break };
+        let Some(operation) = read(&id) else { break };
+        if operation.parents.contains(ancestor) {
+            return true;
+        }
+        for parent in operation.parents {
+            if seen.insert(parent.clone()) {
+                pending.push_back(parent);
             }
         }
-
-        ids.into_iter().map(OperationId::new).collect()
     }
+    false
 }
 
 #[async_trait]
@@ -307,7 +327,11 @@ impl OpHeadsStore for TandemOpHeadsStore {
         self.version.observe(state.version);
         self.client.prefetch_history(&state, &self.workspace_id);
         let workspace_head_present = state.workspace_heads.contains_key(&self.workspace_id);
-        let effective_heads = self.heads_for_workspace(state.clone());
+        let effective_heads = heads_for_workspace(
+            state.heads.clone(),
+            state.workspace_heads.get(&self.workspace_id),
+            |id| self.operation(id),
+        );
         tracing::debug!(
             rpc_method = "getHeads",
             workspace_id = %self.workspace_id,
@@ -329,3 +353,6 @@ impl OpHeadsStore for TandemOpHeadsStore {
 struct NoopLock;
 
 impl OpHeadsStoreLock for NoopLock {}
+
+#[cfg(test)]
+mod tests;
