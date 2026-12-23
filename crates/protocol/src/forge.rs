@@ -470,8 +470,7 @@ pub struct CompactRequest {
 #[serde(rename_all = "camelCase")]
 pub struct CompactResponse {
     pub checkpoint_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_segment_id: Option<String>,
+    pub new_segment_ids: Vec<String>,
     pub packed_objects: usize,
     pub packed_raw_bytes: u64,
     pub packed_compressed_bytes: u64,
@@ -1379,7 +1378,7 @@ mod tests {
     fn compact_response_serializes_camel_case_and_roundtrips() {
         let response = CompactResponse {
             checkpoint_id: "cp-2".to_string(),
-            new_segment_id: Some("seg-9".to_string()),
+            new_segment_ids: vec!["seg-9".to_string()],
             packed_objects: 30,
             packed_raw_bytes: 9000,
             packed_compressed_bytes: 3000,
@@ -1390,7 +1389,7 @@ mod tests {
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["checkpointId"], "cp-2");
-        assert_eq!(json["newSegmentId"], "seg-9");
+        assert_eq!(json["newSegmentIds"], serde_json::json!(["seg-9"]));
         assert_eq!(json["packedObjects"], 30);
         assert_eq!(json["packedRawBytes"], 9000);
         assert_eq!(json["packedCompressedBytes"], 3000);
@@ -1401,17 +1400,6 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<CompactResponse>(json).unwrap(),
             response
-        );
-
-        let no_segment = CompactResponse {
-            new_segment_id: None,
-            ..response
-        };
-        let json = serde_json::to_value(&no_segment).unwrap();
-        assert!(json.get("newSegmentId").is_none());
-        assert_eq!(
-            serde_json::from_value::<CompactResponse>(json).unwrap(),
-            no_segment
         );
     }
 

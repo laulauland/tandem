@@ -86,7 +86,8 @@ ENVIRONMENT:
                             cache of immutable objects. Defaults to 2 GiB
     TANDEM_COMPACT_INTERVAL_SECS
                             Interval in seconds for background compaction and GC
-                            in `td serve` (default: 3600, 0 disables)
+                            in `td serve` (default: 3600). Many new publishes
+                            start one earlier. 0 disables both
     TANDEM_GITHUB_APP_ID    GitHub App numeric ID used to authenticate one-way
                             push mirrors in `td serve`
     TANDEM_GITHUB_APP_PRIVATE_KEY_PATH
@@ -303,7 +304,7 @@ enum Commands {
         /// forge
         #[arg(long)]
         single_repo: bool,
-        /// Interval in seconds for background compaction and GC (0 disables)
+        /// Interval in seconds for background compaction and GC; many new publishes start one earlier (0 disables both)
         #[arg(long, env = "TANDEM_COMPACT_INTERVAL_SECS", default_value_t = 3600)]
         compact_interval_secs: u64,
         /// Interval in seconds for background GitHub push mirror sync (0 disables)
@@ -1957,10 +1958,7 @@ fn run_repo_compact(server_addr: &str, name: Option<&str>, gc: bool, json: bool)
                 println!("{}", serde_json::to_string_pretty(&compact).unwrap());
             } else {
                 println!("checkpointId: {}", compact.checkpoint_id);
-                println!(
-                    "newSegmentId: {}",
-                    compact.new_segment_id.as_deref().unwrap_or("-")
-                );
+                println!("newSegmentIds: {}", compact.new_segment_ids.join(" "));
                 println!(
                     "packed: {} objects, {} -> {} bytes",
                     compact.packed_objects,

@@ -157,10 +157,11 @@ impl Repository {
     /// Apply the index that the bucket has now. Local heads that it does not
     /// name stay, because they may be the work of another writer.
     fn follow_index(&self) -> Result<HeadsMetadata> {
-        // Another host may have compacted the history below the new heads. The
-        // manifest is read before the index, so a checkpoint that comes between
-        // the two can only be newer than the index needs.
-        self.load_new_checkpoint()?;
+        // Another host may have compacted the history below the new heads.
+        self.with_newest_checkpoint(|| self.follow_index_above_checkpoint())
+    }
+
+    fn follow_index_above_checkpoint(&self) -> Result<HeadsMetadata> {
         let local = self.read_heads_metadata()?;
         let (had_index, version) = {
             let seen = self.index_seen()?;

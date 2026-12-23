@@ -55,6 +55,14 @@ impl Host {
         }
     }
 
+    /// Woken when a repository wants a compaction before the timer starts one.
+    pub(crate) fn compaction_due(&self) -> Arc<tokio::sync::Notify> {
+        match self {
+            Self::Forge(forge) => forge.compaction_due(),
+            Self::Single(server) => server.repository.compaction_due(),
+        }
+    }
+
     fn auth_mode(&self) -> &AuthMode {
         match self {
             Self::Forge(forge) => forge.auth_mode(),
@@ -824,9 +832,11 @@ mod tests {
             "tandem_land_duration_seconds_count{outcome=\"ok\"} 1",
             "tandem_land_duration_seconds_count{outcome=\"invalid\"} 1",
             "tandem_compaction_duration_seconds_count{outcome=\"ok\"} 1",
-            "tandem_repository_lock_hold_seconds_count{operation=\"compact\"} 1",
-            "tandem_repository_lock_wait_seconds_count{operation=\"compact\"} 1",
+            // The cut and the swap.
+            "tandem_repository_lock_hold_seconds_count{operation=\"compact\"} 2",
+            "tandem_repository_lock_wait_seconds_count{operation=\"compact\"} 2",
             "tandem_publish_wait_seconds_count{repository=\"single\"} 3",
+            "tandem_uncompacted_entries 0",
             "tandem_actor_errors_total{actor=\"compaction\"} 0",
             "tandem_event_subscribers 1",
             "tandem_resident_engines 1",

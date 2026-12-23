@@ -54,6 +54,11 @@ pub enum Step {
     ArmCrash(CrashWindow),
     /// Fail the next publish and let the server go on; `None` disarms it.
     FailPublish(Option<PublishFailure>),
+    /// Compact the storage, and stop the server at `crash`.
+    Compact {
+        gc: bool,
+        crash: Option<CrashWindow>,
+    },
     /// Take the server away and bring it back over the same durable state.
     Restart,
     /// Take the server away, throw its disk away too, and bring it back over
@@ -108,6 +113,10 @@ impl Step {
             Step::FailDerivedHeadWal(on) => format!("derived-head WAL failure = {on}"),
             Step::ArmCrash(window) => format!("arm a crash at {}", window.as_str()),
             Step::FailPublish(failure) => format!("fail the next publish: {failure:?}"),
+            Step::Compact { gc, crash } => format!(
+                "compact with gc = {gc}, crash = {:?}",
+                crash.map(CrashWindow::as_str)
+            ),
             Step::Restart => "restart the server".to_string(),
             Step::ColdRestart => "restart the server from the bucket alone".to_string(),
         }
@@ -225,6 +234,32 @@ pub fn generate_together(seed: u64) -> Schedule {
         agent_count: 6,
         steps,
     }
+}
+
+/// The schedule with compactions between its steps. They come from numbers of
+/// their own, so the other steps stay what the seed always meant.
+pub fn with_compactions(schedule: Schedule) -> Schedule {
+    let mut rng = Rng::new(!schedule.seed);
+    let mut steps = Vec::new();
+    for step in schedule.steps {
+        // Any other step arms a fault for the step after it.
+        let is_complete = matches!(
+            step,
+            Step::Commit { .. }
+                | Step::CommitTogether { .. }
+                | Step::Describe { .. }
+                | Step::CommitAcrossRestart { .. }
+                | Step::Restart
+                | Step::ColdRestart
+        );
+        steps.push(step);
+        if is_complete && rng.chance(40) {
+            let crash = rng.chance(50).then(|| *rng.pick(&CrashWindow::COMPACTION));
+            let gc = rng.chance(75);
+            steps.push(Step::Compact { gc, crash });
+        }
+    }
+    Schedule { steps, ..schedule }
 }
 
 fn some_files(rng: &mut Rng) -> Vec<(String, Vec<u8>)> {
@@ -398,9 +433,14 @@ fn apply(
             let description = "a commit across a restart";
             let agent = &mut agents[*agent];
             if *lose_disk {
-                let heads = oracle::api_heads(cluster)?.heads;
+                // The bucket can be ahead of the disk that is lost.
+                let mut heads = None;
                 let error = agent
-                    .commit_files_around(files, description, || cluster.cold_restart())
+                    .commit_files_around(files, description, || {
+                        cluster.cold_restart()?;
+                        heads = Some(oracle::api_heads(cluster)?.heads);
+                        Ok(())
+                    })
                     .err()
                     .context("a publish without its uploads was acknowledged")?;
                 ensure!(
@@ -408,7 +448,7 @@ fn apply(
                     "a publish without its uploads failed for another reason: {error:#}"
                 );
                 ensure!(
-                    oracle::api_heads(cluster)?.heads == heads,
+                    heads == Some(oracle::api_heads(cluster)?.heads),
                     "a refused publish moved the heads"
                 );
                 agent.commit_files(files, description)?;
@@ -420,11 +460,31 @@ fn apply(
         Step::FailDerivedHeadWal(on) => cluster.faults.fail_derived_head_wal(*on),
         Step::FailPublish(failure) => arm(cluster, *failure),
         Step::ArmCrash(window) => cluster.faults.crash_at(Some(*window)),
+        Step::Compact { gc, crash } => {
+            cluster.faults.crash_at(*crash);
+            let outcome = compact(cluster, *gc);
+            if !cluster.halted() {
+                // The compaction had nothing to do at this window.
+                cluster.faults.crash_at(None);
+                outcome?;
+            }
+        }
         Step::Restart => cluster.restart().context("restart the server")?,
         Step::ColdRestart => cluster
             .cold_restart()
             .context("restart the server from the bucket alone")?,
     }
+    Ok(())
+}
+
+fn compact(cluster: &Cluster, gc: bool) -> Result<()> {
+    let response = reqwest::blocking::Client::new()
+        .post(format!("{}/api/compact", cluster.base_url()))
+        .json(&serde_json::json!({ "gc": gc }))
+        .send()?;
+    let status = response.status();
+    let body = response.text()?;
+    ensure!(status.is_success(), "compaction: {status}: {body}");
     Ok(())
 }
 

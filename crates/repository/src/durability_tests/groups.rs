@@ -171,6 +171,104 @@ fn sixteen_publishes_of_one_version_take_one_index_write() {
     }
 }
 
+/// Every entry of the group counts, not one for the group.
+#[test]
+fn a_group_counts_each_of_its_entries_for_the_next_compaction() {
+    let host = Host::new();
+    let (repo, faults) = start(&host);
+    repo.compact_sync(true).unwrap();
+    assert_eq!(repo.compaction_tail().entries, 0);
+    let mut largest = 0;
+    for round in 0..5 {
+        let first = prepare(&repo, round, Kind::Upload);
+        // Each round moves the same bookmarks.
+        let rest: Vec<_> = (1..=32)
+            .map(|number| Prepared {
+                commit: first.commit.clone(),
+                ..prepare(&repo, number, Kind::Bookmark)
+            })
+            .collect();
+        assert!(!repo.is_compaction_due(), "{:?}", repo.compaction_tail());
+        let before = repo.compaction_tail().entries;
+        let results = publish_together(&repo, &faults, &first, &rest, || {});
+        results.into_iter().for_each(|result| result.unwrap());
+        largest = largest.max(repo.compaction_tail().entries - before);
+        if repo.is_compaction_due() {
+            break;
+        }
+    }
+    assert!(repo.is_compaction_due());
+    assert!(largest >= 32, "{largest}");
+    let cold = host.start_on_new_disk().unwrap();
+    assert_eq!(repo.compaction_tail(), cold.uncompacted().unwrap());
+
+    repo.compact_sync(true).unwrap();
+    assert!(!repo.is_compaction_due());
+    assert_eq!(repo.compaction_tail().entries, 0);
+}
+
+/// A group is in the cut with all of its entries or with none of them.
+#[test]
+fn a_compaction_beside_groups_takes_whole_groups() {
+    let host = Host::new();
+    let (repo, faults) = start(&host);
+    let group = |from: u8| -> (Prepared, Vec<Prepared>) {
+        let kinds = [Kind::Upload, Kind::Land, Kind::Bookmark];
+        let mut numbers = from..from + 6;
+        let first = prepare(&repo, numbers.next().unwrap(), Kind::Upload);
+        let rest = numbers.map(|n| prepare(&repo, n, kinds[n as usize % 3]));
+        (first, rest.collect())
+    };
+    let publish = |(first, rest): &(Prepared, Vec<Prepared>), between: &dyn Fn()| {
+        let results = publish_together(&repo, &faults, first, rest, between);
+        results.into_iter().for_each(|result| result.unwrap());
+    };
+    let groups = [0, 10, 20].map(group);
+    let compact = || repo.compact_sync(true).unwrap();
+    std::thread::scope(|scope| {
+        publish(&groups[0], &|| {});
+        let of_first_group = repo.compaction_tail();
+        // The second group comes after the cut.
+        faults.hold_next_compaction();
+        let compaction = scope.spawn(compact);
+        faults.wait_for_held_compaction();
+        publish(&groups[1], &|| {});
+        let of_both_groups = repo.compaction_tail();
+        faults.release_compaction();
+        compaction.join().unwrap();
+        let left = repo.compaction_tail();
+        assert_eq!(
+            left.entries,
+            of_both_groups.entries - of_first_group.entries
+        );
+        assert_eq!(left.bytes, of_both_groups.bytes - of_first_group.bytes);
+        let cold = host.start_on_new_disk().unwrap();
+        assert_eq!(left, cold.uncompacted().unwrap());
+
+        // The next one starts while the third group has the lock.
+        let started = AtomicUsize::new(0);
+        std::thread::scope(|inner| {
+            publish(&groups[2], &|| {
+                inner.spawn(|| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    compact()
+                });
+                while started.load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+            });
+        });
+    });
+    drop(repo);
+    let cold = host.start_on_new_disk().unwrap();
+    for prepared in groups
+        .iter()
+        .flat_map(|(first, rest)| rest.iter().chain([first]))
+    {
+        prepared.assert_kept(&cold);
+    }
+}
+
 /// An operation with these commits and one that nobody uploaded.
 fn without_a_commit(repo: &Repository, number: u8, parent: &[u8], commits: &[&[u8]]) -> Prepared {
     let mut head_ids: Vec<_> = commits.iter().map(|id| id.to_vec()).collect();
@@ -645,27 +743,45 @@ fn fault() -> impl Strategy<Value = Option<Fault>> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, max_shrink_iters: 200, ..Default::default() })]
 
-    /// Whatever fails in a group, an empty disk has every file that was
-    /// acknowledged, and everyone who was refused can come again.
+    /// Whatever fails in a group, also with a compaction beside it, an empty disk
+    /// has every file that was acknowledged, and everyone who was refused can come
+    /// again.
     #[test]
     fn a_group_keeps_what_it_acknowledged(
         kinds in prop::collection::vec(
             prop::sample::select(vec![Kind::Upload, Kind::Bookmark, Kind::Land]), 2..7),
         fault in fault(),
+        has_compaction in any::<bool>(),
     ) {
         let host = Host::new();
         let (repo, faults) = start(&host);
         let prepared: Vec<_> = (0..).zip(&kinds).map(|(n, kind)| prepare(&repo, n, *kind)).collect();
-        let results = publish_together(&repo, &faults, &prepared[0], &prepared[1..], || {
+        let publish = || publish_together(&repo, &faults, &prepared[0], &prepared[1..], || {
             if let Some(fault) = fault {
                 fault.arm(&faults);
             }
         });
-        if fault.is_none() {
-            prop_assert!(results.iter().all(Result::is_ok));
-        }
+        let results = std::thread::scope(|scope| {
+            if !has_compaction {
+                return publish();
+            }
+            faults.hold_next_compaction();
+            let compaction = scope.spawn(|| repo.compact_sync(true));
+            faults.wait_for_held_compaction();
+            let results = publish();
+            faults.release_compaction();
+            let compacted = compaction.join().unwrap();
+            assert!(fault.is_some() || compacted.is_ok(), "{compacted:?}");
+            results
+        });
+        let is_all_ok = results.iter().all(Result::is_ok);
+        prop_assert!(fault.is_some() || is_all_ok);
+        let counted = (is_all_ok && !faults.halted()).then(|| repo.compaction_tail());
         drop(repo);
         let cold = host.start_on_new_disk().unwrap();
+        if let Some(counted) = counted {
+            prop_assert_eq!(counted, cold.uncompacted().unwrap());
+        }
         for (prepared, _) in prepared.iter().zip(&results).filter(|(_, result)| result.is_ok()) {
             prepared.assert_kept(&cold);
         }

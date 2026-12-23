@@ -257,16 +257,58 @@ fn a_checkpoint_lists_what_nobody_can_write_again() {
         .map(|(id, _)| (RecordKind::Tree, id.clone()));
     let trees: HashSet<_> = trees.collect();
     assert_eq!(*old.repo.lossy_objects().unwrap(), trees);
-    let cold = host.start_on_new_disk().unwrap();
-    cold.compact_sync(true).unwrap();
-    let cold = host.start_on_new_disk().unwrap();
-    let listed = cold.catalog.lossy_or_find(|| panic!("it is known"));
-    assert_eq!(*listed.unwrap(), trees);
+    let mut head = old.head.clone();
+    let mut most_runs = 0;
+    // The list also stays when later checkpoints merge the run that has it.
+    for number in 1..8 {
+        let cold = host.start_on_new_disk().unwrap();
+        cold.compact_sync(true).unwrap();
+        let cold = host.start_on_new_disk().unwrap();
+        let checkpoint = cold.catalog.checkpoint();
+        let listed = checkpoint.lossy_or_find(|| panic!("it is known"));
+        assert_eq!(*listed.unwrap(), trees);
+        most_runs = most_runs.max(checkpoint.runs().len());
+        let file = upload_file(&cold, &[number]);
+        head = save_note(&cold, &head, number, &file).0.id;
+    }
+    assert!((2..7).contains(&most_runs), "{most_runs} runs");
 
     old.repo.compact_sync(true).unwrap();
     let cold = host.start_on_new_disk().unwrap();
-    let listed = cold.catalog.lossy_or_find(|| panic!("it is known"));
+    let listed = cold
+        .catalog
+        .checkpoint()
+        .lossy_or_find(|| panic!("it is known"));
     assert!(listed.unwrap().is_empty());
+}
+
+/// The releases between 0.5 and this one wrote these lists into the payload.
+#[test]
+fn the_lists_of_an_old_checkpoint_stay() {
+    let host = Host::new();
+    drop(Upgraded::new(&host));
+    let repo = host.start_on_new_disk().unwrap();
+    super::gaps::publish_a_predecessor_with_a_gap(&repo);
+    let repo = host.start_on_new_disk().unwrap();
+    repo.compact_sync(true).unwrap();
+    let listed = |repo: &Repository| {
+        let checkpoint = repo.catalog.checkpoint();
+        let objects = checkpoint.objects();
+        let listed = objects.filter(|(_, _, location)| location.lossy || location.incomplete);
+        listed
+            .map(|(kind, id, location)| {
+                ((kind, id.to_vec()), (location.lossy, location.incomplete))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = listed(&repo);
+    assert!(before.values().any(|(lossy, _)| *lossy));
+    assert!(before.values().any(|(_, incomplete)| *incomplete));
+    super::compactions::write_old_checkpoint(&repo, |_| ());
+
+    let repo = host.start_on_new_disk().unwrap();
+    assert!(repo.catalog.checkpoint().legacy_key().is_some());
+    assert_eq!(listed(&repo), before);
 }
 
 /// To know if a conflict replays, jj reads its first side. A disk that cannot be

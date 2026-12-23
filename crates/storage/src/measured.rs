@@ -26,11 +26,13 @@ pub(crate) fn wrap(
 /// The first segment of a key, limited to the ones that Tandem writes. The
 /// limit keeps an unexpected key out of the metric labels.
 fn key_class(key: &str) -> &'static str {
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 14] = [
         "wal",
         "index",
         "segments",
         "checkpoints",
+        "runs",
+        "jj-index",
         "manifest",
         "workspaces",
         "shards",

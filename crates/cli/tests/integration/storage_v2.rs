@@ -6,6 +6,7 @@ use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::time::{Duration, Instant};
 
 use jj_tandem_client::{FileChange, FileChangeAction, SnapshotRequest, TandemClient};
 use jj_tandem_protocol::forge::{CompactResponse, SearchResponse, StorageStatsResponse};
@@ -492,4 +493,57 @@ fn a_new_client_does_not_need_the_source_of_a_landed_commit() {
     run(&dir, &["evolog", "-r", "main", "-p"]);
     let show = |path: &str| run(&dir, &["file", "show", "-r", "main", path]);
     assert_eq!([show("one"), show("two")], ["1", "2"]);
+}
+
+/// The timer of these servers does not fire during the test.
+#[test]
+fn a_running_server_compacts_a_long_tail_by_itself() {
+    let tmp = TempDir::new().unwrap();
+    let home = common::isolated_home(tmp.path());
+    for is_forge in [true, false] {
+        let dir = tmp.path().join(if is_forge { "forge" } else { "single" });
+        let bucket = dir.join("bucket");
+        let disk = dir.join("disk");
+        std::fs::create_dir_all(&bucket).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+        let addr = common::free_addr();
+        let bucket_arg = bucket.to_string_lossy();
+        let args = ["--bucket", &bucket_arg, "--compact-interval-secs", "86400"];
+        let spawn = if is_forge {
+            common::spawn_forge_server
+        } else {
+            common::spawn_server_with_args_and_env
+        };
+        let mut server = ForgeProcess {
+            child: spawn(&disk, &addr, &args, &[], &home),
+            addr,
+        };
+        let addr = server.addr.clone();
+        let (url, runs) = if is_forge {
+            common::wait_for_forge_server(&addr, &mut server.child);
+            let create = ["repo", "create", "--server", &addr, "project"];
+            common::assert_ok(&common::run_tandem_in(tmp.path(), &create, &home), "create");
+            let runs = bucket.join("repos/project/runs");
+            (format!("http://{addr}/repos/project"), runs)
+        } else {
+            common::wait_for_server(&addr, &mut server.child);
+            (format!("http://{addr}"), bucket.join("runs"))
+        };
+        let http = reqwest::blocking::Client::new();
+        for number in 0..128 {
+            assert!(!runs.exists(), "compacted after {number} publishes");
+            let request = http.post(format!("{url}/api/bookmarks/mark-{number}"));
+            let body = serde_json::json!({ "rev": "root()" });
+            let response = request.json(&body).send().expect("set a bookmark");
+            assert!(response.status().is_success(), "{:?}", response.text());
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !runs.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "no compaction, forge: {is_forge}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::storage_v2::{
-    blake2b_256_hex, checkpoint_key, StorageManifest, KIND_COMMIT, KIND_TREE, MANIFEST_KEY,
+    blake2b_256_hex, checkpoint_key, CheckpointPayload, ObjectSegmentRef, StorageManifest,
+    KIND_COMMIT, KIND_OPERATION, KIND_TREE, KIND_VIEW, MANIFEST_KEY,
 };
 use jj_tandem_storage::segments::{segment_key, SegmentBuilder};
 
@@ -38,7 +39,10 @@ fn a_repeated_publish_of_a_compacted_operation_changes_nothing() {
 /// Put the checkpoint in the form of v0.5.0, which does not say what is
 /// complete.
 fn forget_completeness(repo: &Repository) {
-    edit_checkpoint(repo, |_, _| ());
+    write_old_checkpoint(repo, |payload| {
+        payload.incomplete = None;
+        payload.lossy = None;
+    });
 }
 
 /// Also put the objects in the form of v0.5.0: trees and commits as jj reads
@@ -80,53 +84,111 @@ pub(super) fn pack_without(repo: &Repository, left_out: &[&[u8]]) {
     });
 }
 
+/// Also have `data` in the place of the object `id`.
+pub(super) fn pack_with(repo: &Repository, id: &[u8], data: &[u8]) {
+    pack_again(repo, |kind, of| match of == id {
+        true => Some(data.to_vec()),
+        false => repo.catalog.fetch(kind, of).unwrap(),
+    });
+}
+
 /// Put what `record` gives for each packed object in one new segment, under a
 /// checkpoint in the form of v0.5.0.
 fn pack_again(repo: &Repository, record: impl Fn(u8, &[u8]) -> Option<Vec<u8>>) {
-    edit_checkpoint(repo, |manifest, payload| {
+    write_old_checkpoint(repo, |payload| {
+        payload.incomplete = None;
+        payload.lossy = None;
         let mut builder = SegmentBuilder::new();
-        let objects = payload["object_index"].as_array_mut().unwrap();
-        objects.retain(|object| {
-            let kind = object["kind"].as_u64().unwrap() as u8;
-            let id = from_hex(object["id_hex"].as_str().unwrap()).unwrap();
-            let data = record(kind, &id);
+        payload.object_index.retain(|object| {
+            let id = from_hex(&object.id_hex).unwrap();
+            let data = record(object.kind, &id);
             let kept = data.is_some();
             if let Some(data) = data {
-                builder.insert(kind, id, data);
+                builder.insert(object.kind, id, data);
             }
             kept
         });
         let (segment, bytes, _) = builder.finish().unwrap();
-        for object in objects {
-            object["segment_id"] = segment.clone().into();
+        for object in &mut payload.object_index {
+            object.segment_id = segment.clone();
         }
         repo.bucket
             .put_immutable(&segment_key(&segment), &bytes)
             .unwrap();
-        payload["segments"] = vec![segment.clone()].into();
-        manifest.live_segments = vec![segment];
+        payload.segments = vec![segment];
     });
 }
 
-fn edit_checkpoint(
-    repo: &Repository,
-    edit: impl FnOnce(&mut StorageManifest, &mut serde_json::Value),
-) {
-    let bucket = &repo.bucket;
-    let mut manifest =
-        StorageManifest::decode(&bucket.get(MANIFEST_KEY).unwrap().unwrap()).unwrap();
-    let bytes = bucket
-        .get(&checkpoint_key(&manifest.checkpoint_id))
-        .unwrap();
-    let json = zstd::stream::decode_all(&bytes.unwrap()[..]).unwrap();
-    let mut payload: serde_json::Value = serde_json::from_slice(&json).unwrap();
-    for of_this_version in ["incomplete", "lossy"] {
-        let fields = payload.as_object_mut().unwrap();
-        fields.remove(of_this_version).unwrap();
+/// Replace the checkpoint with an equal one in the form that all releases up to
+/// 0.5 wrote, after an `edit`.
+pub(super) fn write_old_checkpoint(repo: &Repository, edit: impl FnOnce(&mut CheckpointPayload)) {
+    let checkpoint = repo.catalog.checkpoint();
+    let cut = checkpoint.manifest().unwrap().cut();
+    let mut head_ops_and_views = Vec::new();
+    for head in &cut.op_heads {
+        let id = from_hex(head).unwrap();
+        let data = repo.get_operation_sync(&id).unwrap();
+        let view_id = jj_tandem_jj::ids::operation_with_id(&data)
+            .unwrap()
+            .1
+            .view_id;
+        let view = repo.get_view_sync(view_id.as_bytes()).unwrap();
+        head_ops_and_views.push((KIND_OPERATION, head.clone(), data));
+        head_ops_and_views.push((KIND_VIEW, view_id.hex(), view));
     }
-    edit(&mut manifest, &mut payload);
+    let mut object_index = Vec::new();
+    let mut incomplete = Vec::new();
+    let mut lossy = Vec::new();
+    for (kind, id, location) in checkpoint.objects() {
+        let id_hex = to_hex(id);
+        if location.incomplete {
+            incomplete.push((kind, id_hex.clone()));
+        }
+        if location.lossy {
+            lossy.push((kind, id_hex.clone()));
+        }
+        object_index.push(ObjectSegmentRef {
+            kind,
+            id_hex,
+            segment_id: location.segment.to_string(),
+        });
+    }
+    let mut jj_index_files = Vec::new();
+    for directory in ["op_links", "segments", "changed_paths"] {
+        let Ok(files) = std::fs::read_dir(repo.repo_dir.join("index").join(directory)) else {
+            continue;
+        };
+        for file in files {
+            let file = file.unwrap();
+            let name = format!("{directory}/{}", file.file_name().to_str().unwrap());
+            jj_index_files.push((name, std::fs::read(file.path()).unwrap()));
+        }
+    }
+    let mut payload = CheckpointPayload {
+        version: cut.version,
+        op_heads: cut.op_heads,
+        workspace_heads: cut.workspace_heads,
+        segments: checkpoint
+            .segments()
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
+        object_index,
+        incomplete: Some(incomplete),
+        lossy: Some(lossy),
+        jj_index_files,
+        head_ops_and_views,
+    };
+    edit(&mut payload);
     let bytes = zstd::bulk::compress(&serde_json::to_vec(&payload).unwrap(), 3).unwrap();
-    manifest.checkpoint_id = blake2b_256_hex(&bytes);
+    let manifest = StorageManifest {
+        version: payload.version,
+        checkpoint_id: blake2b_256_hex(&bytes),
+        checkpoint_op_heads: payload.op_heads,
+        live_segments: payload.segments,
+        updated_at: 0,
+    };
+    let bucket = &repo.bucket;
     bucket
         .put_immutable(&checkpoint_key(&manifest.checkpoint_id), &bytes)
         .unwrap();
@@ -160,7 +222,7 @@ fn a_description_edit_after_a_compaction_does_not_read_the_tree() {
             forget_completeness(&repo);
             drop(repo);
             repo = host.start();
-            assert!(!repo.catalog.knows_completeness());
+            assert!(!repo.catalog.checkpoint().knows_completeness());
         }
         let mut data = protos::simple_store::Commit::decode(
             repo.get_object_sync("commit", &original)

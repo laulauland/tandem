@@ -220,8 +220,12 @@ impl ForgeServer {
 
     pub(crate) fn sample(&self, ready: bool) -> HostSample {
         let mut repositories_behind = RepositoriesBehind::default();
-        self.engines.for_each_ready(|engine| {
+        let (mut uncompacted_entries, mut uncompacted_bytes) = (0, 0);
+        self.engines.for_each_ready(|_, engine| {
             crate::count_lag(&mut repositories_behind, engine.repository.lag());
+            let tail = engine.repository.compaction_tail();
+            uncompacted_entries = tail.entries.max(uncompacted_entries);
+            uncompacted_bytes = tail.bytes.max(uncompacted_bytes);
         });
         HostSample {
             ready,
@@ -234,6 +238,8 @@ impl ForgeServer {
                 .sum_ready(|engine| engine.repository.cache_used_bytes()),
             damaged_caches: self.damaged_caches(),
             repositories_behind,
+            uncompacted_entries,
+            uncompacted_bytes,
         }
     }
 
@@ -244,7 +250,7 @@ impl ForgeServer {
     pub(crate) fn open_repositories(&self) -> Vec<Arc<Repository>> {
         let mut open = Vec::new();
         self.engines
-            .for_each_ready(|engine| open.push(Arc::clone(&engine.repository)));
+            .for_each_ready(|_, engine| open.push(Arc::clone(&engine.repository)));
         open
     }
 
@@ -673,6 +679,22 @@ impl ForgeServer {
         Ok((server, summary))
     }
 
+    pub(crate) fn compaction_due(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.resources.compaction_due)
+    }
+
+    /// Compact the open repositories that asked for it. The timer finds the
+    /// others with [`Self::compact_due_repos`].
+    pub async fn compact_long_tails(self: &Arc<Self>, actor: &ActorMetrics) -> usize {
+        let mut names = Vec::new();
+        self.engines.for_each_ready(|name, engine| {
+            if engine.repository.is_compaction_due() {
+                names.push(name.to_string());
+            }
+        });
+        self.compact_repos(names, actor).await
+    }
+
     /// `actor` is the one compaction handle of this host.
     pub async fn compact_due_repos(self: &Arc<Self>, actor: &ActorMetrics) -> usize {
         let repo_names = match blocking(Arc::clone(self), |server| {
@@ -694,7 +716,25 @@ impl ForgeServer {
                 return 0;
             }
         };
+        self.compact_repos(repo_names, actor).await
+    }
 
+    /// An open repository that asked for a turn must be able to ask again.
+    fn give_up_turn(&self, name: &str) {
+        self.engines.for_each_ready(|open, engine| {
+            if open == name {
+                if let Err(error) = engine.repository.give_up_turn() {
+                    tracing::warn!(repository = %name, %error, "could not end a compaction turn");
+                }
+            }
+        });
+    }
+
+    async fn compact_repos(
+        self: &Arc<Self>,
+        repo_names: Vec<String>,
+        actor: &ActorMetrics,
+    ) -> usize {
         let queue = actor.queue();
         let mut compacted = 0usize;
         let total = repo_names.len();
@@ -705,6 +745,9 @@ impl ForgeServer {
                 move |server| server.load_ready_engine(&name)
             })
             .await;
+            if !matches!(loaded, Ok(Some(_))) {
+                self.give_up_turn(&name);
+            }
             let lease = match loaded {
                 Ok(Some(lease)) => lease,
                 Ok(None) => continue,
@@ -902,21 +945,21 @@ impl<T> LoadingSlots<T> {
 
     fn sum_ready(&self, value: impl Fn(&T) -> u64) -> u64 {
         let mut sum = 0;
-        self.for_each_ready(|engine| sum += value(engine));
+        self.for_each_ready(|_, engine| sum += value(engine));
         sum
     }
 
     /// Visit the loaded engines in place: a clone of one looks like a user to
     /// `evict_idle`. All requests wait for this, so `visit` must do no I/O.
-    fn for_each_ready(&self, mut visit: impl FnMut(&Arc<T>)) {
+    fn for_each_ready(&self, mut visit: impl FnMut(&str, &Arc<T>)) {
         let entries = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for slot in entries.values() {
+        for (name, slot) in entries.iter() {
             let state = slot.state.lock().unwrap_or_else(|error| error.into_inner());
             if let LoadState::Ready(engine) = &*state {
-                visit(engine);
+                visit(name, engine);
             }
         }
     }
@@ -5099,21 +5142,8 @@ mod tests {
                     "tandem_actor_queue_depth{{actor=\"compaction\"}} {expected}\n"
                 ))
         };
-        // The pass stops at the second repository, because a publish holds it.
-        let second = harness.forge.load_ready_engine("b").unwrap().unwrap();
-        harness.forge.faults.hold_next_wal_write();
-        let engine = Arc::clone(&second.engine);
-        let publish = tokio::task::spawn_blocking(move || {
-            engine.set_bookmark_sync(
-                "main",
-                "root()",
-                &jj_tandem_repository::PublishAuthority::Admin,
-            )
-        });
-        let faults = Arc::clone(&harness.forge.faults);
-        tokio::task::spawn_blocking(move || faults.wait_for_held_wal_write())
-            .await
-            .unwrap();
+        // The pass stops at the first repository.
+        harness.forge.faults.hold_next_compaction();
         let pass = tokio::spawn({
             let forge = Arc::clone(&harness.forge);
             async move {
@@ -5122,17 +5152,91 @@ mod tests {
             }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !depth(1) {
+            while !depth(2) {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("one repository is done, one is in progress, and one waits");
+        .expect("one repository is in progress, and two wait");
         pass.abort();
         assert!(pass.await.unwrap_err().is_cancelled());
         assert!(depth(0), "an aborted pass leaves no queue");
-        harness.forge.faults.release_wal_write();
-        publish.await.unwrap().unwrap();
+        harness.forge.faults.release_compaction();
+    }
+
+    async fn set_bookmark(harness: &Harness, repo: &str, name: &str) {
+        let (status, body) = call_simple(
+            &harness.router,
+            Method::POST,
+            &format!("/repos/{repo}/api/bookmarks/{name}"),
+            Some(serde_json::json!({"rev": "root()"})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn a_long_tail_is_compacted_without_the_timer_and_without_a_stop_of_publishes() {
+        let harness = harness();
+        for name in ["long", "short"] {
+            let body = serde_json::json!({ "name": name });
+            let (status, _) =
+                call_simple(&harness.router, Method::POST, "/api/repos", Some(body), &[]).await;
+            assert_eq!(status, StatusCode::CREATED);
+            set_bookmark(&harness, name, "first").await;
+        }
+        let actor = crate::compaction_actor(harness.forge.metrics());
+        assert_eq!(harness.forge.compact_long_tails(&actor).await, 0);
+
+        let due = harness.forge.compaction_due();
+        for number in 0..128 {
+            set_bookmark(&harness, "long", &format!("mark-{number}")).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), due.notified())
+            .await
+            .expect("the repository asks for a compaction");
+        let sample = harness.forge.sample(true);
+        assert!(sample.uncompacted_entries >= 128 && sample.uncompacted_bytes > 0);
+
+        harness.forge.faults.hold_next_compaction();
+        let pass = tokio::spawn({
+            let forge = Arc::clone(&harness.forge);
+            async move { forge.compact_long_tails(&actor).await }
+        });
+        let faults = Arc::clone(&harness.forge.faults);
+        tokio::task::spawn_blocking(move || faults.wait_for_held_compaction())
+            .await
+            .unwrap();
+        set_bookmark(&harness, "long", "during").await;
+        harness.forge.faults.release_compaction();
+        assert_eq!(pass.await.unwrap(), 1, "only the long one");
+        // Each has the one publish that no checkpoint covers, or two.
+        assert!(harness.forge.sample(true).uncompacted_entries <= 2);
+    }
+
+    /// The turn of a repository that the pass cannot use must not stay open.
+    #[tokio::test]
+    async fn a_repository_that_missed_its_turn_asks_again() {
+        let harness = harness();
+        let body = serde_json::json!({ "name": "long" });
+        let (status, _) =
+            call_simple(&harness.router, Method::POST, "/api/repos", Some(body), &[]).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let actor = crate::compaction_actor(harness.forge.metrics());
+        let due = harness.forge.compaction_due();
+        for turn in 0..2 {
+            for number in 0..128 {
+                set_bookmark(&harness, "long", &format!("mark-{turn}-{number}")).await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), due.notified())
+                .await
+                .expect("the repository asks for a compaction");
+            let gate = harness.forge.repo_gate("long");
+            let in_use = (turn == 0).then(|| gate.try_enter_exclusive().unwrap());
+            let compacted = harness.forge.compact_long_tails(&actor).await;
+            assert_eq!(compacted, usize::from(in_use.is_none()));
+        }
     }
 
     #[tokio::test]

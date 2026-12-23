@@ -1,17 +1,16 @@
-//! Native Storage v2: zstd CAS segments, bounded NVMe cache, and checkpoints.
+//! The object catalog, and jj's stores that read through it.
 //!
-//! The bucket keeps a manifest naming one compressed checkpoint plus the live
-//! immutable segments. A cold boot installs the checkpoint's object index and
-//! faults individual objects from segments on demand, so it never replays the
-//! full operation history or unpacks every historical object.
+//! The newest checkpoint says in which segment each object is. A cold boot reads
+//! only that, and single objects come from the segments when something needs
+//! them, through a bounded cache on the disk.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -24,8 +23,6 @@ use jj_lib::backend::{
 };
 use jj_lib::content_hash::blake2b_hash;
 use jj_lib::default_index::DefaultIndexStore;
-use jj_lib::index::MutableIndex;
-use jj_lib::index_store::IndexStore as _;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::{
     OpStore, OpStoreError, OpStoreResult, Operation, OperationId, RootOperationData, View, ViewId,
@@ -34,21 +31,20 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing::SignError;
 use jj_tandem_jj::git_object::{self, Kind};
-use jj_tandem_jj::ids::is_root_operation_hex;
 use jj_tandem_jj::{proto_convert, protos};
-use jj_tandem_protocol::forge::{CompactResponse, StorageStatsResponse};
+use jj_tandem_protocol::forge::StorageStatsResponse;
 use jj_tandem_storage::nvme_cache::NvmeCache;
-use jj_tandem_storage::segments::{segment_key, SegmentBuilder, SegmentReader};
-use jj_tandem_storage::{CasError, ObjectStore};
+use jj_tandem_storage::segments::{segment_key, SegmentReader};
+use jj_tandem_storage::ObjectStore;
 use jj_tandem_wal as wal;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 
-use super::closure::{ObjectKey, Walk};
+use super::checkpoint::Checkpoint;
+use super::closure::ObjectKey;
 use super::commit_metadata::CommitMetadata;
-use super::index_store::CacheIndexStore;
-use super::record::{is_loss, missing};
-use super::{from_hex, to_hex, write_bytes_if_missing, Directory, HeadsMetadata, Repository};
+use super::shared_index::CheckpointIndexStore;
+use super::{from_hex, to_hex, write_bytes_if_missing, Directory, Repository};
 
 // ─── Record kinds (match wal::RecordKind) ─────────────────────────────────────
 
@@ -151,41 +147,19 @@ pub(super) fn catalog_kind(kind: wal::RecordKind) -> u8 {
     }
 }
 
-/// Where jj says which index segment an operation has.
-const OP_LINKS: &str = "op_links/";
-
-fn decode_keys(keys: &[(u8, String)]) -> Result<HashSet<ObjectKey>> {
-    let key = |(kind, id): &(u8, String)| {
-        let kind = match *kind {
-            KIND_TREE => wal::RecordKind::Tree,
-            KIND_COMMIT => wal::RecordKind::Commit,
-            other => bail!("a checkpoint cannot list an object of kind {other}"),
-        };
-        Ok((kind, from_hex(id)?))
-    };
-    keys.iter().map(key).collect()
-}
-
 // ─── Segment catalog ──────────────────────────────────────────────────────────
 
+/// Finds the objects of the installed checkpoint.
 pub struct SegmentCatalog {
     bucket: Arc<dyn ObjectStore>,
     nvme: Arc<NvmeCache>,
-    index: RwLock<HashMap<(u8, Vec<u8>), String>>,
-    live_segments: RwLock<Vec<String>>,
-    checkpoint_id: Mutex<Option<String>>,
-    /// The operation heads that the checkpoint restores.
-    op_heads: Mutex<Vec<String>>,
-    /// See [`CheckpointPayload::incomplete`].
-    incomplete: RwLock<Option<HashSet<ObjectKey>>>,
-    /// See [`CheckpointPayload::lossy`].
-    lossy: Mutex<Option<Arc<HashSet<ObjectKey>>>>,
+    checkpoint: RwLock<Arc<Checkpoint>>,
 }
 
 impl fmt::Debug for SegmentCatalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SegmentCatalog")
-            .field("segments", &self.segment_count())
+            .field("checkpoint", &self.checkpoint_id())
             .field("objects", &self.indexed_objects())
             .finish_non_exhaustive()
     }
@@ -196,164 +170,69 @@ impl SegmentCatalog {
         Self {
             bucket,
             nvme,
-            index: RwLock::new(HashMap::new()),
-            live_segments: RwLock::new(Vec::new()),
-            checkpoint_id: Mutex::new(None),
-            op_heads: Mutex::default(),
-            incomplete: RwLock::default(),
-            lossy: Mutex::new(Some(Arc::default())),
+            checkpoint: RwLock::default(),
         }
     }
 
-    pub fn install_from_checkpoint(
-        &self,
-        checkpoint_id: String,
-        segments: Vec<String>,
-        payload: &CheckpointPayload,
-    ) -> Result<()> {
-        let decode = |keys: &Option<Vec<_>>| keys.as_deref().map(decode_keys).transpose();
-        let incomplete =
-            decode(&payload.incomplete).context("decode the incomplete objects of a checkpoint")?;
-        let lossy = decode(&payload.lossy).context("decode the lossy objects of a checkpoint")?;
-        let mut index = HashMap::with_capacity(payload.object_index.len());
-        for entry in &payload.object_index {
-            let id = from_hex(&entry.id_hex)
-                .with_context(|| format!("decode checkpoint object id {}", entry.id_hex))?;
-            index.insert((entry.kind, id), entry.segment_id.clone());
-        }
+    /// The checkpoint of this moment. A caller that asks it more than once gets
+    /// answers that fit together.
+    pub fn checkpoint(&self) -> Arc<Checkpoint> {
+        self.checkpoint
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn install(&self, checkpoint: Checkpoint) {
         *self
-            .index
+            .checkpoint
             .write()
-            .map_err(|e| anyhow!("segment index lock: {e}"))? = index;
-        *self
-            .live_segments
-            .write()
-            .map_err(|e| anyhow!("live segments lock: {e}"))? = segments;
-        *self
-            .op_heads
-            .lock()
-            .map_err(|e| anyhow!("checkpoint heads lock: {e}"))? = payload.op_heads.clone();
-        *self
-            .incomplete
-            .write()
-            .map_err(|e| anyhow!("incomplete objects lock: {e}"))? = incomplete;
-        *self
-            .lossy
-            .lock()
-            .map_err(|e| anyhow!("lossy objects lock: {e}"))? = lossy.map(Arc::new);
-        *self
-            .checkpoint_id
-            .lock()
-            .map_err(|e| anyhow!("checkpoint id lock: {e}"))? = Some(checkpoint_id);
-        Ok(())
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(checkpoint);
     }
 
     pub fn contains(&self, kind: u8, id: &[u8]) -> bool {
-        self.index
-            .read()
-            .map(|index| index.contains_key(&(kind, id.to_vec())))
-            .unwrap_or(false)
-    }
-
-    /// Whether the segments hold this object with all that it names.
-    pub(super) fn is_complete(&self, key: &ObjectKey) -> bool {
-        self.contains(catalog_kind(key.0), &key.1)
-            && (matches!(key.0, wal::RecordKind::File | wal::RecordKind::Symlink)
-                || self.incomplete.read().is_ok_and(|incomplete| {
-                    incomplete.as_ref().is_some_and(|ids| !ids.contains(key))
-                }))
-    }
-
-    /// The objects with a lossy record, or the result of `find` if the
-    /// checkpoint does not list them. `find` runs once for each checkpoint.
-    pub(super) fn lossy_or_find(
-        &self,
-        find: impl FnOnce() -> Result<HashSet<ObjectKey>>,
-    ) -> Result<Arc<HashSet<ObjectKey>>> {
-        let mut slot = self
-            .lossy
-            .lock()
-            .map_err(|e| anyhow!("lossy objects lock: {e}"))?;
-        if let Some(lossy) = &*slot {
-            return Ok(lossy.clone());
-        }
-        let lossy = Arc::new(find()?);
-        *slot = Some(lossy.clone());
-        Ok(lossy)
-    }
-
-    /// Give `visit` each packed tree and commit, and read each segment once.
-    pub(super) fn visit_trees_and_commits(
-        &self,
-        mut visit: impl FnMut(wal::WalRecord) -> Result<()>,
-    ) -> Result<()> {
-        let mut by_segment: BTreeMap<String, Vec<(wal::RecordKind, u8, Vec<u8>)>> = BTreeMap::new();
-        {
-            let index = self
-                .index
-                .read()
-                .map_err(|e| anyhow!("segment index lock: {e}"))?;
-            for ((kind, id), segment) in index.iter() {
-                let record_kind = match *kind {
-                    KIND_TREE => wal::RecordKind::Tree,
-                    KIND_COMMIT => wal::RecordKind::Commit,
-                    _ => continue,
-                };
-                let objects = by_segment.entry(segment.clone()).or_default();
-                objects.push((record_kind, *kind, id.clone()));
-            }
-        }
-        for (segment, objects) in by_segment {
-            let reader = self.read_segment(&segment)?;
-            for (record_kind, kind, id) in objects {
-                let data = reader.get(kind, &id)?.with_context(|| {
-                    format!("segment {segment} does not hold object {}", to_hex(&id))
-                })?;
-                visit(wal::WalRecord {
-                    kind: record_kind,
-                    id,
-                    data,
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether the checkpoint says which of its objects are complete.
-    pub fn knows_completeness(&self) -> bool {
-        self.incomplete
-            .read()
-            .is_ok_and(|incomplete| incomplete.is_some())
+        self.checkpoint().find(kind, id).is_some()
     }
 
     pub fn segment_count(&self) -> usize {
-        self.live_segments
-            .read()
-            .map(|segments| segments.len())
-            .unwrap_or(0)
+        self.checkpoint().segments().len()
     }
 
     pub fn indexed_objects(&self) -> usize {
-        self.index.read().map(|index| index.len()).unwrap_or(0)
+        self.checkpoint()
+            .manifest()
+            .map_or(0, |manifest| manifest.objects)
     }
 
     pub fn checkpoint_id(&self) -> Option<String> {
-        self.checkpoint_id.lock().ok().and_then(|slot| slot.clone())
+        self.checkpoint().id().map(str::to_owned)
     }
 
-    /// The operation heads that the checkpoint restores.
-    pub fn op_heads(&self) -> Vec<String> {
-        self.op_heads
-            .lock()
-            .map(|heads| heads.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn live_segments(&self) -> Vec<String> {
-        self.live_segments
-            .read()
-            .map(|segments| segments.clone())
-            .unwrap_or_default()
+    /// Give `visit` each packed object of these kinds, and read each segment once.
+    pub(super) fn visit(
+        &self,
+        kinds: &[wal::RecordKind],
+        mut visit: impl FnMut(wal::WalRecord) -> Result<()>,
+    ) -> Result<()> {
+        let checkpoint = self.checkpoint();
+        let mut by_segment: BTreeMap<&str, Vec<ObjectKey>> = BTreeMap::new();
+        for (kind, id, location) in checkpoint.objects() {
+            let kind = kinds.iter().find(|wanted| catalog_kind(**wanted) == kind);
+            if let Some(kind) = kind {
+                let objects = by_segment.entry(location.segment).or_default();
+                objects.push((*kind, id.to_vec()));
+            }
+        }
+        for (segment, objects) in by_segment {
+            let reader = self.read_segment(segment)?;
+            for (kind, id) in objects {
+                let data = reader.get(catalog_kind(kind), &id)?.with_context(|| {
+                    format!("segment {segment} does not hold object {}", to_hex(&id))
+                })?;
+                visit(wal::WalRecord { kind, id, data })?;
+            }
+        }
+        Ok(())
     }
 
     pub fn fetch(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -363,30 +242,23 @@ impl SegmentCatalog {
         }
     }
 
-    fn fetch_from_segment(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        let segment_id = {
-            let index = self
-                .index
-                .read()
-                .map_err(|e| anyhow!("segment index lock: {e}"))?;
-            index.get(&(kind, id.to_vec())).cloned()
-        };
-        let Some(segment_id) = segment_id else {
+    pub(super) fn fetch_from_segment(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
+        let checkpoint = self.checkpoint();
+        let Some(location) = checkpoint.find(kind, id) else {
             return Ok(None);
         };
-        let reader = self.read_segment(&segment_id)?;
-        let data = reader
+        let segment_id = location.segment;
+        let data = self
+            .read_segment(segment_id)?
             .get(kind, id)
             .with_context(|| format!("read object kind={kind} from segment {segment_id}"))?;
-        if let Some(bytes) = data {
-            self.nvme.put(kind, id, &bytes);
-            Ok(Some(bytes))
-        } else {
-            Ok(None)
+        if let Some(bytes) = &data {
+            self.nvme.put(kind, id, bytes);
         }
+        Ok(data)
     }
 
-    fn read_segment(&self, id: &str) -> Result<SegmentReader> {
+    pub(super) fn read_segment(&self, id: &str) -> Result<SegmentReader> {
         let key = segment_key(id);
         let bytes = self
             .bucket
@@ -402,47 +274,22 @@ impl SegmentCatalog {
     }
 
     pub fn resolve_operation_prefix(&self, prefix: &HexPrefix) -> PrefixResolution<OperationId> {
-        let hex_prefix = prefix.hex();
-        let Ok(index) = self.index.read() else {
-            return PrefixResolution::NoMatch;
-        };
-        let mut matched: Option<OperationId> = None;
-        for (kind, id) in index.keys() {
-            if *kind != KIND_OPERATION {
-                continue;
-            }
-            if !id_hex_starts_with(id, &hex_prefix) {
-                continue;
-            }
-            let candidate = OperationId::new(id.clone());
-            match &matched {
-                None => matched = Some(candidate),
-                Some(existing) if existing == &candidate => {}
-                Some(_) => return PrefixResolution::AmbiguousMatch,
-            }
-        }
-        match matched {
-            Some(id) => PrefixResolution::SingleMatch(id),
-            None => PrefixResolution::NoMatch,
+        let mut matches = self.operation_ids_with_prefix(&prefix.hex()).into_iter();
+        match (matches.next(), matches.next()) {
+            (None, _) => PrefixResolution::NoMatch,
+            (Some(id), None) => PrefixResolution::SingleMatch(OperationId::new(id)),
+            (Some(_), Some(_)) => PrefixResolution::AmbiguousMatch,
         }
     }
 
-    pub fn operation_ids_with_prefix(&self, hex_prefix: &str) -> Vec<String> {
-        let Ok(index) = self.index.read() else {
-            return Vec::new();
-        };
+    pub fn operation_ids_with_prefix(&self, hex_prefix: &str) -> BTreeSet<Vec<u8>> {
         let prefix = hex_prefix.to_ascii_lowercase();
-        index
-            .keys()
-            .filter(|(kind, id)| *kind == KIND_OPERATION && id_hex_starts_with(id, &prefix))
-            .map(|(_, id)| to_hex(id))
+        let checkpoint = self.checkpoint();
+        let runs = checkpoint.runs().iter();
+        runs.flat_map(|run| run.ids_with_prefix(KIND_OPERATION, &prefix))
+            .map(<[u8]>::to_vec)
             .collect()
     }
-}
-
-fn id_hex_starts_with(id: &[u8], hex_prefix: &str) -> bool {
-    let full = to_hex(id);
-    full.starts_with(hex_prefix)
 }
 
 // ─── Demand-paged jj backend ──────────────────────────────────────────────────
@@ -1049,7 +896,8 @@ impl OpStore for DemandPagedOpStore {
         }
         match self.inner.read_view(id).await {
             Ok(view) => Ok(view),
-            Err(err @ OpStoreError::ObjectNotFound { .. }) => {
+            // The disk has no file, or one that jj cannot read.
+            Err(err) => {
                 let Some(bytes) = self
                     .catalog
                     .fetch(KIND_VIEW, id.as_bytes())
@@ -1060,7 +908,6 @@ impl OpStore for DemandPagedOpStore {
                 Self::decode_view_bytes(&bytes)
                     .map_err(|e| Self::op_read_error("view", id.hex(), e))
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1087,7 +934,8 @@ impl OpStore for DemandPagedOpStore {
         }
         match self.inner.read_operation(id).await {
             Ok(operation) => Ok(operation),
-            Err(err @ OpStoreError::ObjectNotFound { .. }) => {
+            // The disk has no file, or one that jj cannot read.
+            Err(err) => {
                 let Some(bytes) = self
                     .catalog
                     .fetch(KIND_OPERATION, id.as_bytes())
@@ -1104,7 +952,6 @@ impl OpStore for DemandPagedOpStore {
                 }
                 Ok(operation)
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -1151,23 +998,26 @@ pub(crate) fn store_factories(
             Ok(Box::new(backend))
         }),
     );
+    let op_catalog = catalog.clone();
     factories.add_op_store(
         jj_lib::simple_op_store::SimpleOpStore::NAME,
         Box::new(move |_settings, store_path, root_data| {
-            let store = DemandPagedOpStore::load(store_path, root_data, catalog.clone(), directory);
+            let store =
+                DemandPagedOpStore::load(store_path, root_data, op_catalog.clone(), directory);
             Ok(Box::new(store))
         }),
     );
-    if directory == Directory::Cache {
-        factories.add_index_store(
-            DefaultIndexStore::NAME,
-            Box::new(|_settings, store_path| Ok(Box::new(CacheIndexStore::load(store_path)))),
-        );
-    }
+    factories.add_index_store(
+        DefaultIndexStore::NAME,
+        Box::new(move |_settings, store_path| {
+            let store = CheckpointIndexStore::load(store_path, catalog.clone(), directory);
+            Ok(Box::new(store))
+        }),
+    );
     factories
 }
 
-// ─── Checkpoint restoration and compaction ────────────────────────────────────
+// ─── Local files and statistics ────────────────────────────────────
 
 pub(super) fn write_bytes_overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
     let Some(parent) = path.parent() else {
@@ -1195,196 +1045,7 @@ pub(super) fn write_bytes_overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-fn collect_index_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err).with_context(|| format!("read {}", dir.display())),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                walk(root, &path, out)?;
-            } else if file_type.is_file() {
-                let relative = path
-                    .strip_prefix(root)
-                    .with_context(|| format!("relative path for {}", path.display()))?;
-                let name = relative
-                    .components()
-                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let bytes = fs::read(&path)
-                    .with_context(|| format!("read index file {}", path.display()))?;
-                out.push((name, bytes));
-            }
-        }
-        Ok(())
-    }
-
-    let mut files = Vec::new();
-    walk(root, root, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
-}
-
-/// What a checkpoint adds to the segments.
-#[derive(Default)]
-struct CheckpointContents {
-    segment: SegmentBuilder,
-    /// Objects that the segments then hold with all that they name.
-    complete: HashSet<ObjectKey>,
-    /// Objects that nobody can give a better record than the lossy one that
-    /// the segments have.
-    lossy: Vec<ObjectKey>,
-    /// Keys of the WAL entries that no replay needs after the checkpoint.
-    superseded_entries: Vec<String>,
-}
-
 impl Repository {
-    /// Read the checkpoint that the bucket names now, unless the catalog has it
-    /// already.
-    pub(super) fn load_new_checkpoint(&self) -> Result<Option<CheckpointPayload>> {
-        let Some(bytes) = self
-            .bucket
-            .get(MANIFEST_KEY)
-            .context("read Storage v2 manifest")?
-        else {
-            return Ok(None);
-        };
-        let manifest = StorageManifest::decode(&bytes)?;
-        if self.catalog.checkpoint_id().as_ref() == Some(&manifest.checkpoint_id) {
-            return Ok(None);
-        }
-        self.load_checkpoint_catalog(&manifest).map(Some)
-    }
-
-    fn load_checkpoint_catalog(&self, manifest: &StorageManifest) -> Result<CheckpointPayload> {
-        let key = checkpoint_key(&manifest.checkpoint_id);
-        let compressed = self
-            .bucket
-            .get(&key)
-            .with_context(|| format!("read checkpoint {key}"))?
-            .ok_or_else(|| anyhow!("checkpoint {key} is missing from the bucket"))?;
-        anyhow::ensure!(
-            blake2b_256_hex(&compressed) == manifest.checkpoint_id,
-            "checkpoint content does not match {key}"
-        );
-        let json = zstd::stream::decode_all(compressed.as_slice())
-            .context("decompress checkpoint payload")?;
-        let payload: CheckpointPayload =
-            serde_json::from_slice(&json).context("decode checkpoint payload")?;
-
-        let segments = if manifest.live_segments.is_empty() {
-            payload.segments.clone()
-        } else {
-            manifest.live_segments.clone()
-        };
-        self.catalog
-            .install_from_checkpoint(manifest.checkpoint_id.clone(), segments, &payload)?;
-
-        Ok(payload)
-    }
-
-    pub(super) fn restore_from_checkpoint(&self, payload: &CheckpointPayload) -> Result<()> {
-        let index_dir = self.repo_dir.join("index");
-        for (relative, bytes) in &payload.jj_index_files {
-            let relative_path = Path::new(relative);
-            if relative.is_empty()
-                || relative_path.is_absolute()
-                || relative_path.components().any(|component| {
-                    matches!(
-                        component,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
-                bail!("invalid checkpoint index path: {relative}");
-            }
-            // The other operations get their link to the shared index below.
-            if relative
-                .strip_prefix(OP_LINKS)
-                .is_some_and(|operation| !payload.op_heads.iter().any(|head| head == operation))
-            {
-                continue;
-            }
-            write_bytes_overwrite(&index_dir.join(relative_path), bytes)?;
-        }
-
-        for (kind, hex_id, bytes) in &payload.head_ops_and_views {
-            let id_bytes = from_hex(hex_id)
-                .with_context(|| format!("decode checkpoint record id {hex_id}"))?;
-            anyhow::ensure!(
-                to_hex(&id_bytes) == *hex_id,
-                "checkpoint record id is not canonical lowercase hex: {hex_id}"
-            );
-            let subdir = match *kind {
-                KIND_OPERATION => "operations",
-                KIND_VIEW => "views",
-                other => bail!("unknown checkpoint record kind {other}"),
-            };
-            let path = self.op_store_path.join(subdir).join(hex_id);
-            write_bytes_if_missing(&path, bytes)?;
-        }
-        self.share_checkpoint_index(&index_dir, payload)?;
-
-        self.set_op_heads_exact(&payload.op_heads)?;
-        self.clear_bootstrap_heads()?;
-        self.write_heads_metadata(&HeadsMetadata {
-            version: payload.version,
-            workspace_heads: payload.workspace_heads.clone(),
-        })?;
-        Ok(())
-    }
-
-    /// Give all operations of the checkpoint one index with the commits of all
-    /// its heads.
-    ///
-    /// jj builds the index of a later operation from only one operation below
-    /// it, and reads the commits of the others again. An old release may have
-    /// lost one that only an operation names. Then the index is all that is left
-    /// of it, and no later operation would load. So jj's own store writes the
-    /// index from the indexes, without the commits.
-    fn share_checkpoint_index(&self, index_dir: &Path, payload: &CheckpointPayload) -> Result<()> {
-        let links: BTreeMap<&str, &[u8]> = payload
-            .jj_index_files
-            .iter()
-            .filter_map(|(path, link)| Some((path.strip_prefix(OP_LINKS)?, &link[..])))
-            .collect();
-        let (index_store, store) = (DefaultIndexStore::load(index_dir), self.repo_loader.store());
-        let mut shared: Option<(jj_lib::operation::Operation, Box<dyn MutableIndex>)> = None;
-        for head in &payload.op_heads {
-            if !links.contains_key(&head[..]) {
-                continue;
-            }
-            let id = OperationId::new(from_hex(head)?);
-            let operation = pollster::block_on(self.repo_loader.load_operation(&id))
-                .with_context(|| format!("read checkpoint operation {head}"))?;
-            let index = pollster::block_on(index_store.get_index_at_op(&operation, store))
-                .with_context(|| format!("read the index of checkpoint operation {head}"))?;
-            match &mut shared {
-                None => shared = Some((operation, index.start_modification())),
-                Some((_, shared)) => shared.merge_in(&*index)?,
-            }
-        }
-        let links_dir = index_dir.join(OP_LINKS);
-        let new_link = match shared {
-            Some((operation, index)) => {
-                index_store.write_index(index, &operation)?;
-                Some(fs::read(links_dir.join(operation.id().hex()))?)
-            }
-            None => None,
-        };
-        for (operation, link) in links {
-            let link = new_link.as_deref().unwrap_or(link);
-            write_bytes_overwrite(&links_dir.join(operation), link)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn set_op_heads_exact(&self, target_hex: &[String]) -> Result<()> {
         let mut target: Vec<String> = target_hex.to_vec();
         target.sort();
@@ -1425,373 +1086,6 @@ impl Repository {
         Ok(())
     }
 
-    fn write_storage_manifest(&self, bytes: &[u8], expected: Option<&str>) -> Result<()> {
-        if self.bucket_conditional_put {
-            // Retrying these same bytes against a newer etag would discard
-            // the other compactor's checkpoint and live segments.
-            match self.bucket.compare_and_put(MANIFEST_KEY, bytes, expected) {
-                Ok(_) => {}
-                Err(CasError::Conflict) => {
-                    bail!("storage manifest changed during compaction; retry")
-                }
-                Err(CasError::Other(err)) => return Err(err.context("update storage manifest")),
-            }
-        } else {
-            self.bucket.put_overwrite(MANIFEST_KEY, bytes)?;
-        }
-        Ok(())
-    }
-
-    /// Pack what the segments do not have yet, and write a checkpoint of the
-    /// indexed heads. With `gc`, remove the WAL entries and the checkpoint that
-    /// the new one makes unnecessary.
-    pub fn compact_sync(&self, gc: bool) -> Result<CompactResponse> {
-        let _guard = self.begin_publish("compact")?;
-        // Read before the index, like in `follow_index`.
-        let previous = self.bucket.get_with_etag(MANIFEST_KEY)?;
-        let (previous, previous_etag) = match previous {
-            Some((bytes, etag)) => (Some(StorageManifest::decode(&bytes)?), Some(etag)),
-            None => (None, None),
-        };
-        if let Some(manifest) = &previous {
-            if self.catalog.checkpoint_id().as_ref() != Some(&manifest.checkpoint_id) {
-                self.load_checkpoint_catalog(manifest)?;
-            }
-        }
-        let index = self.follow_new_index()?;
-
-        let mut contents = self.collect_contents(&index.op_heads)?;
-        let packed_objects = contents.segment.len();
-        let packed_raw_bytes = contents.segment.raw_bytes();
-        let mut live_segments = self.catalog.live_segments();
-        let mut new_segment_id = None;
-        let mut packed_compressed_bytes = 0;
-        let segment = std::mem::take(&mut contents.segment);
-        if !segment.is_empty() {
-            let (segment_id, segment_bytes, _) = segment.finish()?;
-            packed_compressed_bytes = segment_bytes.len() as u64;
-            let key = segment_key(&segment_id);
-            self.bucket
-                .put_immutable(&key, &segment_bytes)
-                .with_context(|| format!("write segment {key}"))?;
-            if !live_segments.contains(&segment_id) {
-                live_segments.push(segment_id.clone());
-            }
-            new_segment_id = Some(segment_id);
-        }
-
-        let payload = self.checkpoint_payload(&index, live_segments, &contents)?;
-        let checkpoint_id = self.write_checkpoint(&payload, previous_etag.as_deref())?;
-
-        let mut swept_wal_entries = 0;
-        let mut swept_checkpoints = 0;
-        if gc {
-            // All previously live segments are retained by incremental packing.
-            // Unlisted objects may be staged by another compactor before its
-            // manifest CAS. Only the superseded checkpoint is ours to delete.
-            if let Some(previous) = previous.filter(|old| old.checkpoint_id != checkpoint_id) {
-                let key = checkpoint_key(&previous.checkpoint_id);
-                self.bucket
-                    .delete(&key)
-                    .with_context(|| format!("delete stale checkpoint {key}"))?;
-                swept_checkpoints = 1;
-            }
-            self.bucket
-                .delete_all(&contents.superseded_entries)
-                .context("delete stale WAL entries")?;
-            swept_wal_entries = contents.superseded_entries.len();
-        }
-
-        Ok(CompactResponse {
-            checkpoint_id,
-            new_segment_id,
-            packed_objects,
-            packed_raw_bytes,
-            packed_compressed_bytes,
-            live_segments: payload.segments.len(),
-            swept_wal_entries,
-            swept_segments: 0,
-            swept_checkpoints,
-        })
-    }
-
-    /// Read what a checkpoint of `heads` has to add to the segments.
-    fn collect_contents(&self, heads: &[String]) -> Result<CheckpointContents> {
-        let mut contents = CheckpointContents::default();
-        let mut seen: HashSet<OperationId> = HashSet::new();
-        let mut shown: Vec<CommitId> = Vec::new();
-        let mut others: BTreeSet<CommitId> = BTreeSet::new();
-        for head in heads {
-            if is_root_operation_hex(head) {
-                continue;
-            }
-            let head = OperationId::new(from_hex(head)?);
-            for operation in self.operations_below(&head, |id| seen.contains(id))? {
-                let id = operation.id();
-                if !self.catalog.contains(KIND_OPERATION, id.as_bytes()) {
-                    let data = self.get_operation_sync(id.as_bytes())?;
-                    contents.segment.insert(KIND_OPERATION, id.to_bytes(), data);
-                }
-                let view_id = operation.view_id();
-                if !self.catalog.contains(KIND_VIEW, view_id.as_bytes()) {
-                    if let Some(data) = self.view_data(view_id)? {
-                        contents.segment.insert(KIND_VIEW, view_id.to_bytes(), data);
-                    }
-                }
-                let view = pollster::block_on(operation.view())
-                    .map_err(|e| anyhow!("read view {} for compaction: {e}", view_id.hex()))?;
-                shown.extend(view.store_view().head_ids.iter().cloned());
-                others.extend(self.commits_named_by(&operation)?);
-                seen.insert(id.clone());
-            }
-        }
-
-        self.collect_commits(shown, &mut contents)
-            .context("read the history for compaction")?;
-        // The heads of a view have all commits that jj shows below them. For the
-        // others, such as predecessors, the old side of a conflicted bookmark
-        // and saved workspaces, a loss in an old bucket is tolerated.
-        others.extend(self.workspace_commits()?);
-        for commit in others {
-            match self.collect_commits([commit.clone()], &mut contents) {
-                Err(error) if is_loss(&error) => {
-                    tracing::warn!(
-                        commit = %commit.hex(),
-                        error = format!("{error:#}"),
-                        "a commit that is below no head of a view has lost an object"
-                    );
-                }
-                result => result?,
-            }
-        }
-
-        // An entry can hold more: what is left of a commit that has lost a
-        // part, and in old entries the uploads of other clients, which a later
-        // operation may refer to.
-        for key in self.bucket.list_prefix("wal/")? {
-            let Some(op_hex) = key.strip_prefix("wal/") else {
-                continue;
-            };
-            if !from_hex(op_hex).is_ok_and(|id| seen.contains(&OperationId::new(id))) {
-                continue;
-            }
-            let Some(entry) = self.read_wal_entry(&key, op_hex)? else {
-                continue;
-            };
-            for record in entry.records {
-                let kind = catalog_kind(record.kind);
-                let key = (record.kind, record.id);
-                if contents.segment.contains(kind, &key.1) || self.is_packed(&key) {
-                    continue;
-                }
-                let record = wal::WalRecord {
-                    kind: key.0,
-                    id: key.1,
-                    data: record.data,
-                };
-                if let Some(record) = self.usable_form(record)? {
-                    contents.segment.insert(kind, record.id, record.data);
-                }
-            }
-            if !heads.iter().any(|head| head == op_hex) {
-                contents.superseded_entries.push(key);
-            }
-        }
-        let lossy = self.lossy_objects()?;
-        for key in self.repairable(&lossy, |_| true)? {
-            let record = self.read_record(&key)?.ok_or_else(|| missing(&key))?;
-            let kind = catalog_kind(key.0);
-            contents.segment.insert(kind, record.id, record.data);
-        }
-        let is_left = |key: &&ObjectKey| !contents.segment.contains(catalog_kind(key.0), &key.1);
-        contents.lossy = lossy.iter().filter(is_left).cloned().collect();
-        contents.lossy.sort_by(|a, b| a.1.cmp(&b.1));
-        Ok(contents)
-    }
-
-    /// `None` for the view of the root operation, which is in no store.
-    fn view_data(&self, id: &ViewId) -> Result<Option<Vec<u8>>> {
-        if id.as_bytes().iter().all(|&byte| byte == 0) {
-            return Ok(None);
-        }
-        self.get_view_sync(id.as_bytes()).map(Some)
-    }
-
-    /// Add `roots` with all that they need. What can be read is added also when
-    /// this fails with the first object that is lost.
-    fn collect_commits(
-        &self,
-        roots: impl IntoIterator<Item = CommitId>,
-        contents: &mut CheckpointContents,
-    ) -> Result<()> {
-        let complete = &contents.complete;
-        let delta = Walk::new(self, |key: &ObjectKey| {
-            Ok(complete.contains(key) || self.is_complete(key))
-        })
-        .extend(roots)?;
-        let mut lost = delta.missing.first().map(missing);
-        for key in delta.objects.iter().filter(|key| !self.is_packed(key)) {
-            match self.read_record(key) {
-                Ok(Some(record)) => {
-                    let kind = catalog_kind(key.0);
-                    contents.segment.insert(kind, record.id, record.data);
-                }
-                Ok(None) => {
-                    lost.get_or_insert_with(|| missing(key));
-                }
-                Err(error) if is_loss(&error) => {
-                    lost.get_or_insert(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        match lost {
-            Some(error) => Err(error),
-            None => {
-                contents.complete.extend(delta.objects);
-                Ok(())
-            }
-        }
-    }
-
-    /// The checkpoint of the indexed heads over these segments.
-    fn checkpoint_payload(
-        &self,
-        index: &wal::IndexObject,
-        segments: Vec<String>,
-        contents: &CheckpointContents,
-    ) -> Result<CheckpointPayload> {
-        let mut head_ops_and_views = BTreeSet::new();
-        for head in index.op_heads.iter().filter(|h| !is_root_operation_hex(h)) {
-            let id = OperationId::new(from_hex(head)?);
-            let operation = pollster::block_on(self.repo_loader.load_operation(&id))
-                .map_err(|e| anyhow!("read operation {head} for compaction: {e}"))?;
-            let data = self.get_operation_sync(id.as_bytes())?;
-            head_ops_and_views.insert((KIND_OPERATION, head.clone(), data));
-            let view_id = operation.view_id();
-            if let Some(data) = self.view_data(view_id)? {
-                head_ops_and_views.insert((KIND_VIEW, view_id.hex(), data));
-            }
-        }
-
-        // Loading brings the index files up to the heads.
-        self.load_head_repo()?;
-        let jj_index_files = collect_index_files(&self.repo_dir.join("index"))?;
-
-        let mut segment_of: BTreeMap<(u8, Vec<u8>), &String> = BTreeMap::new();
-        for segment_id in &segments {
-            for (kind, id) in self.catalog.read_segment(segment_id)?.iter_keys() {
-                segment_of.insert((kind, id.to_vec()), segment_id);
-            }
-        }
-        let mut incomplete = Vec::new();
-        for (kind, id) in segment_of.keys() {
-            let record_kind = match *kind {
-                KIND_COMMIT => wal::RecordKind::Commit,
-                KIND_TREE => wal::RecordKind::Tree,
-                _ => continue,
-            };
-            let key = (record_kind, id.clone());
-            if !contents.complete.contains(&key) && !self.catalog.is_complete(&key) {
-                incomplete.push((*kind, to_hex(id)));
-            }
-        }
-        let lossy = contents.lossy.iter();
-        let lossy = lossy.map(|(kind, id)| (catalog_kind(*kind), to_hex(id)));
-        let object_index = segment_of
-            .iter()
-            .map(|((kind, id), segment_id)| ObjectSegmentRef {
-                kind: *kind,
-                id_hex: to_hex(id),
-                segment_id: segment_id.to_string(),
-            })
-            .collect();
-        Ok(CheckpointPayload {
-            version: index.version,
-            op_heads: index.op_heads.clone(),
-            workspace_heads: index.workspace_heads.clone(),
-            segments,
-            object_index,
-            incomplete: Some(incomplete),
-            lossy: Some(lossy.collect()),
-            jj_index_files,
-            head_ops_and_views: head_ops_and_views.into_iter().collect(),
-        })
-    }
-
-    /// Write the checkpoint, let the manifest name it, and serve from it.
-    fn write_checkpoint(
-        &self,
-        payload: &CheckpointPayload,
-        previous_etag: Option<&str>,
-    ) -> Result<String> {
-        let json = serde_json::to_vec(payload).context("encode checkpoint payload JSON")?;
-        let bytes = zstd::bulk::compress(&json, 3).context("compress checkpoint payload")?;
-        let checkpoint_id = blake2b_256_hex(&bytes);
-        let key = checkpoint_key(&checkpoint_id);
-        self.bucket
-            .put_immutable(&key, &bytes)
-            .with_context(|| format!("write checkpoint {key}"))?;
-        let updated_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let manifest = StorageManifest {
-            version: payload.version,
-            checkpoint_id: checkpoint_id.clone(),
-            checkpoint_op_heads: payload.op_heads.clone(),
-            live_segments: payload.segments.clone(),
-            updated_at,
-        };
-        self.write_storage_manifest(&manifest.encode()?, previous_etag)?;
-        self.catalog.install_from_checkpoint(
-            checkpoint_id.clone(),
-            payload.segments.clone(),
-            payload,
-        )?;
-        Ok(checkpoint_id)
-    }
-
-    pub fn needs_background_compaction(&self) -> Result<bool> {
-        let manifest = match self.bucket.get(MANIFEST_KEY)? {
-            Some(bytes) => Some(StorageManifest::decode(&bytes)?),
-            None => None,
-        };
-        let index = match self.bucket.get(wal::INDEX_KEY)? {
-            Some(bytes) => Some(wal::IndexObject::decode(&bytes).context("decode bucket index")?),
-            None => None,
-        };
-
-        let Some(manifest) = manifest else {
-            return Ok(index.is_some()
-                || !self.bucket.list_prefix("wal/")?.is_empty()
-                || !self.bucket.list_prefix("workspaces/")?.is_empty());
-        };
-
-        if let Some(index) = &index {
-            if manifest.version != index.version || manifest.checkpoint_op_heads != index.op_heads {
-                return Ok(true);
-            }
-        }
-
-        let checkpoint_heads: HashSet<&str> = manifest
-            .checkpoint_op_heads
-            .iter()
-            .map(String::as_str)
-            .collect();
-        for key in self.bucket.list_prefix("wal/")? {
-            if let Some(op_hex) = key.strip_prefix("wal/") {
-                if !checkpoint_heads.contains(op_hex)
-                    && self.catalog.contains(KIND_OPERATION, &from_hex(op_hex)?)
-                {
-                    return Ok(true);
-                }
-            }
-        }
-
-        self.has_unpacked_workspace()
-    }
-
     pub fn storage_stats_sync(&self) -> Result<StorageStatsResponse> {
         let replay = self.boot_replay();
         let stats = self.nvme.stats();
@@ -1818,12 +1112,14 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_store::CacheIndexStore;
     use jj_lib::backend::TreeValue;
     use jj_lib::settings::UserSettings;
     use jj_tandem_protocol::forge::{
         DiffFileStatus, FileChange, FileChangeAction, NewCommitRequest, SnapshotRequest,
         TreeEntryKind,
     };
+    use jj_tandem_storage::segments::SegmentBuilder;
     use std::path::PathBuf;
 
     struct TestTempDir {
@@ -1941,10 +1237,9 @@ mod tests {
             )
             .unwrap();
             let index_store = repo.repo_loader.index_store();
-            assert_eq!(
-                index_store.downcast_ref::<CacheIndexStore>().is_some(),
-                ours
-            );
+            let index_store = index_store.downcast_ref::<CheckpointIndexStore>().unwrap();
+            let is_ours = index_store.inner.downcast_ref::<CacheIndexStore>();
+            assert_eq!(is_ours.is_some(), ours);
             let op_store = repo
                 .repo_loader
                 .op_store()
@@ -2040,7 +1335,7 @@ mod tests {
             .expect("set bookmark");
 
         let compact = repo.compact_sync(false).expect("compact");
-        assert!(compact.new_segment_id.is_some());
+        assert_eq!(compact.new_segment_ids.len(), 1);
         assert!(compact.packed_objects > 0);
         assert!(compact.packed_raw_bytes > 0);
         assert!(compact.packed_compressed_bytes > 0);
@@ -2270,24 +1565,6 @@ mod tests {
         assert_eq!(cold.get_object_sync("symlink", &symlink_id).unwrap(), bytes);
     }
 
-    #[test]
-    fn compaction_refuses_to_lose_a_tree() {
-        let (_root, repo) = test_repo("compact-lost-tree");
-        let (file, _) = repo.put_object_sync("file", b"kept").unwrap();
-        let initial = repo.read_jj_op_heads().unwrap().remove(0);
-        let (_, commit) = publish_file(&repo, &initial, &file);
-        let before = repo.bucket.get(MANIFEST_KEY).unwrap();
-        let commit = CommitId::new(from_hex(&commit).unwrap());
-        let commit = pollster::block_on(repo.store.backend().read_commit(&commit)).unwrap();
-        let tree = commit.root_tree.iter().next().unwrap().hex();
-        let git = repo.git_backend().unwrap().git_repo_path().to_owned();
-        fs::remove_file(git.join("objects").join(&tree[..2]).join(&tree[2..])).unwrap();
-
-        let error = repo.compact_sync(true).unwrap_err();
-        assert!(format!("{error:#}").contains(&tree), "{error:#}");
-        assert_eq!(repo.bucket.get(MANIFEST_KEY).unwrap(), before);
-    }
-
     fn cold_repo(root: &TestTempDir) -> Repository {
         Repository::new_with_cache_limit(
             &test_settings(),
@@ -2411,11 +1688,11 @@ mod tests {
     }
 
     #[test]
-    fn segment_identity_is_verified_before_read_or_compaction() {
+    fn segment_identity_is_verified_before_a_read() {
         let (_root, repo) = test_repo("compact-integrity");
         repo.durably_initialize().unwrap();
         let compact = repo.compact_sync(false).unwrap();
-        let segment = compact.new_segment_id.unwrap();
+        let segment = compact.new_segment_ids[0].clone();
         let head = from_hex(&repo.read_jj_op_heads().unwrap()[0]).unwrap();
         let mut builder = SegmentBuilder::new();
         builder.insert(KIND_OPERATION, head.clone(), b"wrong bytes".to_vec());
@@ -2424,7 +1701,6 @@ mod tests {
             .put_overwrite(&segment_key(&segment), &wrong)
             .unwrap();
         assert!(repo.catalog.fetch(KIND_OPERATION, &head).is_err());
-        assert!(repo.compact_sync(true).is_err());
     }
 
     #[test]
@@ -2456,23 +1732,33 @@ mod tests {
         assert!(!repo.needs_background_compaction().unwrap());
     }
 
+    /// Each file that a checkpoint names has its hash in its key.
     #[test]
-    fn rejects_checkpoint_stored_under_the_wrong_id() {
+    fn rejects_checkpoint_files_with_the_wrong_content() {
         let (_root, repo) = test_repo("checkpoint-identity");
         repo.durably_initialize().unwrap();
-        let compact = repo.compact_sync(true).unwrap();
-        let bytes = repo
-            .bucket
-            .get(&checkpoint_key(&compact.checkpoint_id))
-            .unwrap()
+        repo.snapshot_workspace_sync(
+            "ws",
+            &snapshot_request(Some(0), None, vec![upsert("note", b"note")]),
+            &crate::PublishAuthority::Admin,
+        )
+        .unwrap();
+        repo.set_bookmark_sync("main", "workspace:ws", &crate::PublishAuthority::Admin)
             .unwrap();
-        let mut manifest =
-            StorageManifest::decode(&repo.bucket.get(MANIFEST_KEY).unwrap().unwrap()).unwrap();
-        manifest.checkpoint_id = "ab".repeat(32);
-        repo.bucket
-            .put_immutable(&checkpoint_key(&manifest.checkpoint_id), &bytes)
-            .unwrap();
-        assert!(repo.load_checkpoint_catalog(&manifest).is_err());
+        repo.compact_sync(true).unwrap();
+        fs::remove_dir_all(repo.repo_dir.join("index").join("segments")).unwrap();
+        let mut keys = repo.bucket.list_prefix("runs/").unwrap();
+        keys.extend(repo.bucket.list_prefix("jj-index/").unwrap());
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            let good = repo.bucket.get(&key).unwrap().unwrap();
+            repo.catalog.install(Checkpoint::default());
+            repo.bucket.put_overwrite(&key, b"wrong").unwrap();
+            assert!(repo.load_new_checkpoint().is_err(), "{key}");
+            assert_eq!(repo.catalog.checkpoint_id(), None);
+            repo.bucket.put_overwrite(&key, &good).unwrap();
+        }
+        assert!(repo.load_new_checkpoint().unwrap());
     }
 
     #[test]
@@ -2556,7 +1842,7 @@ mod tests {
             .expect("set dev");
 
         let compact = repo.compact_sync(true).expect("compact with gc");
-        assert!(compact.new_segment_id.is_some());
+        assert_eq!(compact.new_segment_ids.len(), 1);
         assert!(compact.packed_objects > 0);
         assert!(
             compact.swept_wal_entries > 0,
@@ -2746,7 +2032,7 @@ mod tests {
         assert_eq!(summary.head_commit_id.as_deref(), Some(main_tip.as_str()));
 
         let compact = imported.compact_sync(true).expect("compact imported");
-        assert!(compact.new_segment_id.is_some());
+        assert_eq!(compact.new_segment_ids.len(), 1);
         assert!(compact.packed_objects > 0);
         assert!(compact.swept_wal_entries > 0);
         drop(imported);

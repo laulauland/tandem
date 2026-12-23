@@ -36,9 +36,11 @@ const LANES: usize = 6;
 /// steps each come up on a few percent of rolls, so a pinned set that did not
 /// name them would exercise them only sometimes — and the deterministic cases below
 /// pin the invariants, not the schedules that reach them.
-/// The long one merges heads while the oracle reads.
-const PINNED_SEEDS: [u64; 16] = [
+/// The first long one merges heads while the oracle reads. The second one loses a
+/// disk that is behind the bucket.
+const PINNED_SEEDS: [u64; 17] = [
     5828140598485781460,
+    8255332426914935604,
     1,
     2,
     3,
@@ -330,7 +332,11 @@ fn abandoned_publish(index_write_failure: bool) -> anyhow::Result<()> {
 
 #[test]
 fn pinned_seeds() {
-    in_parallel(PINNED_SEEDS.to_vec(), run_seed);
+    // What was pinned, exactly, and the same with compactions.
+    in_parallel(PINNED_SEEDS.to_vec(), |seed| {
+        run_schedule(schedule::generate(seed));
+        run_schedule(schedule::with_compactions(schedule::generate(seed)));
+    });
 }
 
 #[test]
@@ -348,7 +354,9 @@ fn fresh_seeds() {
     let seeds: Vec<u64> = (0..count as u64)
         .map(|step| base.wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
         .collect();
-    in_parallel(seeds, run_seed);
+    in_parallel(seeds, |seed| {
+        run_schedule(schedule::with_compactions(schedule::generate(seed)));
+    });
 }
 
 #[test]
@@ -360,7 +368,7 @@ fn agents_that_publish_together() {
     in_parallel(
         (0..6).map(|step| base.wrapping_add(step)).collect(),
         |seed| {
-            let schedule = schedule::generate_together(seed);
+            let schedule = schedule::with_compactions(schedule::generate_together(seed));
             if let Err(error) = schedule::run(&schedule) {
                 panic!("reproduce with TANDEM_DST_SEED={seed}: {schedule:?}\n\n{error:#}");
             }
@@ -900,8 +908,8 @@ where
     assert!(!failed, "a simulation case failed; its panic is above");
 }
 
-fn run_seed(seed: u64) {
-    let schedule = schedule::generate(seed);
+fn run_schedule(schedule: schedule::Schedule) {
+    let seed = schedule.seed;
     if let Err(err) = schedule::run(&schedule) {
         let steps: Vec<String> = schedule
             .steps

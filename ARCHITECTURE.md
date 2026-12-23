@@ -142,8 +142,7 @@ result.
   which objects are incomplete. Objects of indexed operations can thus
   be missing: the next publish writes those that the local disk still has. For
   the others the server logs a warning, and refuses only new commits that need
-  them. A compaction fails while a commit below a head of a view needs one of
-  them, until a client uploads it.
+  them. A compaction goes on without them, and tries again for them each time.
 - Those releases also stored trees with old file modes, and some Git commits, in
   jj's form. jj can read such a record, but it does not replay to its ID.
   "Packed" is thus not enough: a checkpoint lists these objects, and a checkpoint
@@ -206,10 +205,48 @@ On a cold start with an empty disk, the forge installs the latest checkpoint
 and replays only newer entries (or full history without a checkpoint). It gives
 all operations of the checkpoint one common jj index, so that a later operation
 does not read history again that an old release may have lost.
-[Automatic maintenance](docs/operations.md#storage-administration) runs hourly
-by default. Like a manual `td repo compact --gc`, it packs reachable data into
-fresh segments and makes the checkpoint manifest durable before sweeping
-unreferenced entries.
+
+### Compaction
+
+A checkpoint is the manifest (`crates/repository/src/checkpoint.rs`): a list of
+immutable files. The segments hold the objects, the runs
+(`crates/storage/src/runs.rs`) say where each object is and which records do not
+replay, and the index files are jj's commit index. A new checkpoint names the
+files of the previous one again and adds what is new.
+
+- A compaction (`crates/repository/src/compaction.rs`) takes the repository lock
+  two times: to fix the heads that it covers, and to replace the manifest.
+  Between them it reads only the entries, operations and commits that the
+  previous checkpoint does not cover, and publishes go on.
+- A record goes into a segment only if its content gives its ID: the Git object
+  ID for a file, symlink, tree or commit (or the ID that jj gives it), and jj's
+  hash of the decoded content for a view or operation. In the place of a damaged
+  local copy, the compaction packs the copy of a WAL entry or an older segment,
+  and repairs the disk. If there is no good copy, the operation is marked as
+  unfinished: its entry stays, and each compaction tries again.
+  A compaction fails, and changes nothing, only if a head or a commit that jj's
+  index needs has no good copy at all.
+- The new run takes in all older runs up to the last one that is not larger than
+  what is newer than it. With n objects there are thus at most log2(n) + 1 runs,
+  and an object is written into a run at most log2(n) + 1 times. Segments are not
+  merged.
+- A segment is full at 16 MiB of contents or 50,000 objects. A compaction keeps
+  one segment and at most 4 decoded WAL entries in memory, and a small record for
+  each new object.
+- The manifest is replaced by compare-and-swap. If another host was first, the
+  compaction fails and changes nothing that a checkpoint names. The next one
+  continues from the new checkpoint. Without news, nothing is written.
+- GC deletes the entries of operations that the installed checkpoint holds, and
+  keeps those of its heads. An entry that no indexed operation reaches stays: its
+  publish can be in progress. Files that only the previous checkpoint needed are
+  named in the manifest and go at the next compaction with GC, so a host that
+  still opens the previous checkpoint finds them.
+- When 128 entries or 64 MiB are not compacted, the repository asks its host for
+  a compaction (`crates/repository/src/compaction_turns.rs`). The host does one
+  at a time, and a timer finds the rest.
+- The first compaction of a bucket that a release up to v0.5.0 wrote reads all
+  history once and writes the new form. After it, v0.5.0 refuses to open the
+  repository, before it changes anything.
 
 ## Security model
 

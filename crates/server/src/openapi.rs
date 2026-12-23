@@ -2329,6 +2329,7 @@ const OPENAPI_JSON: &str = r##"{
                     "type": "object",
                     "required": [
                         "checkpointId",
+                        "newSegmentIds",
                         "packedObjects",
                         "packedRawBytes",
                         "packedCompressedBytes",
@@ -2339,7 +2340,7 @@ const OPENAPI_JSON: &str = r##"{
                     ],
                     "properties": {
                         "checkpointId": {"type": "string"},
-                        "newSegmentId": {"type": ["string", "null"]},
+                        "newSegmentIds": {"type": "array", "items": {"type": "string"}},
                         "packedObjects": {"type": "integer", "minimum": 0},
                         "packedRawBytes": {"type": "integer", "minimum": 0},
                         "packedCompressedBytes": {"type": "integer", "minimum": 0},

@@ -13,7 +13,7 @@ disposable; the catalog and published history live in the bucket. See
 
 Create a dedicated bucket. Grant list access for the prefix and read, write,
 and delete access to its objects. Tandem runs compaction and garbage collection
-hourly by default. Set `TANDEM_COMPACT_INTERVAL_SECS=0` to disable the schedule.
+by itself. Set `TANDEM_COMPACT_INTERVAL_SECS=0` to disable that.
 Use [Tandem storage administration](operations.md#storage-administration) for
 manual cleanup. External lifecycle or expiration rules can delete live data.
 

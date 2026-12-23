@@ -38,10 +38,26 @@ pub enum CrashWindow {
     AfterLocalApply,
     /// Everything is recorded, and nobody has the answer yet.
     AfterMetadataWrite,
+    /// A compaction has written the new objects, and nothing says where.
+    AfterSegmentWrite,
+    /// A compaction has written all files that its manifest is to name.
+    BeforeManifestWrite,
+    /// The bucket has the new checkpoint; this host serves from the old one.
+    AfterManifestWrite,
+    /// A compaction has deleted one of the files that nobody needs now.
+    DuringSweep,
 }
 
 impl CrashWindow {
-    /// Every window, in publish order.
+    /// The windows of a compaction, in order.
+    pub const COMPACTION: [CrashWindow; 4] = [
+        CrashWindow::AfterSegmentWrite,
+        CrashWindow::BeforeManifestWrite,
+        CrashWindow::AfterManifestWrite,
+        CrashWindow::DuringSweep,
+    ];
+
+    /// The windows of a publish, in order.
     pub const ALL: [CrashWindow; 5] = [
         CrashWindow::BeforeWalWrite,
         CrashWindow::AfterWalWrite,
@@ -57,6 +73,10 @@ impl CrashWindow {
             CrashWindow::AfterIndexWrite => "after-index-write",
             CrashWindow::AfterLocalApply => "after-local-apply",
             CrashWindow::AfterMetadataWrite => "after-metadata-write",
+            CrashWindow::AfterSegmentWrite => "after-segment-write",
+            CrashWindow::BeforeManifestWrite => "before-manifest-write",
+            CrashWindow::AfterManifestWrite => "after-manifest-write",
+            CrashWindow::DuringSweep => "during-sweep",
         }
     }
 }
@@ -88,6 +108,8 @@ pub struct FaultPoints {
     index_write_failures: AtomicU64,
     /// Which index write from now gets no reply; 0 is none.
     lost_index_reply: AtomicU64,
+    /// Whether the next manifest write gets no reply.
+    lost_manifest_reply: AtomicBool,
     /// Head reconciles still to be answered by leaving the heads unmerged.
     reconcile_failures: AtomicU64,
     /// The step of a publish group after which the server panics, and how many
@@ -96,6 +118,7 @@ pub struct FaultPoints {
     wal_gate: (Mutex<WalGate>, Condvar),
     object_gate: (Mutex<WalGate>, Condvar),
     replay_apply_gate: (Mutex<WalGate>, Condvar),
+    compaction_gate: (Mutex<WalGate>, Condvar),
     replay_apply_failures: AtomicU64,
 }
 
@@ -228,6 +251,52 @@ impl FaultPoints {
         while !gate.released {
             gate = self.replay_apply_gate.1.wait(gate).unwrap();
         }
+    }
+
+    /// Pause a compaction between its cut and its swap.
+    pub fn hold_next_compaction(&self) {
+        let mut gate = self.compaction_gate.0.lock().unwrap();
+        *gate = WalGate {
+            armed: true,
+            entered: false,
+            released: false,
+        };
+    }
+
+    pub fn wait_for_held_compaction(&self) {
+        let mut gate = self.compaction_gate.0.lock().unwrap();
+        while !gate.entered {
+            gate = self.compaction_gate.1.wait(gate).unwrap();
+        }
+    }
+
+    pub fn release_compaction(&self) {
+        let mut gate = self.compaction_gate.0.lock().unwrap();
+        gate.released = true;
+        self.compaction_gate.1.notify_all();
+    }
+
+    pub(super) fn hold_compaction_if_armed(&self) {
+        let mut gate = self.compaction_gate.0.lock().unwrap();
+        if !gate.armed {
+            return;
+        }
+        gate.armed = false;
+        gate.entered = true;
+        self.compaction_gate.1.notify_all();
+        while !gate.released {
+            gate = self.compaction_gate.1.wait(gate).unwrap();
+        }
+    }
+
+    /// Lose the reply to the next manifest write: the bucket has the new
+    /// checkpoint, and the server sees only a broken connection.
+    pub fn lose_manifest_reply(&self) {
+        self.lost_manifest_reply.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_lost_manifest_reply(&self) -> bool {
+        self.lost_manifest_reply.swap(false, Ordering::Relaxed)
     }
 
     /// Fail recovery after applying a WAL entry but before adopting the index.

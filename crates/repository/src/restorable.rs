@@ -19,11 +19,14 @@ use jj_lib::repo_path::RepoPath;
 use jj_tandem_jj::ids::is_root_operation_hex;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_wal::{self as wal, RecordKind};
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLockReadGuard, RwLockWriteGuard};
 
 use super::bucket::{self, encoded_record_len, object_kind_for_record, StagingBudget};
+use super::checkpoint::Checkpoint;
 use super::closure::{CommitNode, Delta, ObjectGraph, ObjectKey, Walk};
+use super::compaction_turns::{Event, Tail};
+use super::parallel::read_all;
 use super::record::{git_parents, is_loss, missing};
 use super::storage_v2::{catalog_kind, KIND_OPERATION};
 use super::Repository;
@@ -44,7 +47,8 @@ const ENTRIES_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct RestorableHeads {
     heads: Vec<String>,
-    operations: Vec<OperationId>,
+    /// Each with the size of its entry.
+    operations: Vec<(OperationId, u64)>,
     objects: Vec<ObjectKey>,
     /// Objects that got a good record in the place of a lossy or missing one.
     repaired: HashSet<ObjectKey>,
@@ -58,21 +62,25 @@ impl RestorableHeads {
 }
 
 /// What the checkpoint proves.
+#[derive(Default)]
 enum CheckpointEvidence {
     /// It says for each of its objects if the bucket has all that it names.
+    #[default]
     Complete,
-    /// It is from an old release and does not say that. These are the
-    /// repositories at its heads.
-    Old(Vec<Arc<ReadonlyRepo>>),
+    /// It is from an old release and does not say that, or something below its
+    /// heads is lost. The commits that these heads show count as known, so that
+    /// work which does not touch a lost object can go on.
+    Gaps(Vec<Arc<ReadonlyRepo>>),
 }
 
 /// What the bucket is known to hold.
+#[derive(Default)]
 pub(super) struct Evidence {
-    /// The checkpoint this evidence starts from. A new checkpoint covers all
-    /// that the sets below hold, so the evidence starts again.
+    /// The checkpoint below the sets of this evidence.
     checkpoint_id: Option<String>,
     checkpoint: CheckpointEvidence,
-    operations: HashSet<OperationId>,
+    /// The operations after the checkpoint, with the size of each entry.
+    operations: HashMap<OperationId, u64>,
     /// Objects of these operations. The bucket has them with all that they
     /// name, so a commit that is written again costs only what changed.
     objects: HashSet<ObjectKey>,
@@ -82,6 +90,15 @@ pub(super) struct Evidence {
     /// Objects that indexed operations need, that the bucket does not have, and
     /// that this disk does. The next publish writes them.
     unwritten: Vec<ObjectKey>,
+}
+
+impl Evidence {
+    fn tail(&self) -> Tail {
+        Tail {
+            entries: self.operations.len(),
+            bytes: self.operations.values().sum(),
+        }
+    }
 }
 
 /// Host staging bytes held for as long as this value lives.
@@ -124,9 +141,8 @@ fn found_in_op_store<T>(
     })
 }
 
-/// Whether a head of the view has this commit below it. An old compaction packed
-/// these commits with all that they name, or failed. The index knows more: the
-/// predecessors, which it packed also when a part was missing.
+/// Whether a head of the view has this commit below it. The index knows more: the
+/// predecessors, and nobody may build on one of them that lacks a part.
 fn is_visible(repo: &ReadonlyRepo, id: &CommitId) -> jj_lib::index::IndexResult<bool> {
     let index = repo.index();
     if !pollster::block_on(index.has_id(id))? {
@@ -142,10 +158,13 @@ fn is_visible(repo: &ReadonlyRepo, id: &CommitId) -> jj_lib::index::IndexResult<
 
 impl ObjectGraph for Repository {
     fn commit(&self, id: &CommitId) -> Result<Option<CommitNode>> {
-        let commit = self.found(self.store.get_commit(id), id.as_bytes())?;
+        // Not from the store of jj, which remembers what a damaged file gave
+        // before its repair.
+        let commit = pollster::block_on(self.store.backend().read_commit(id));
+        let commit = self.found(commit, id.as_bytes())?;
         Ok(commit.map(|commit| CommitNode {
-            parents: commit.parent_ids().to_vec(),
-            trees: commit.tree_ids().iter().cloned().collect(),
+            parents: commit.parents,
+            trees: commit.root_tree.into_iter().collect(),
         }))
     }
 
@@ -206,21 +225,23 @@ impl Repository {
                 result.objects.extend(delta.objects);
                 result.repaired.extend(repairs);
                 entries.push(self.fill_entry(operation.id(), &mut queue)?);
-                result.operations.push(operation.id().clone());
                 let bytes: usize = entries.iter().map(|entry| entry.reservation.bytes).sum();
                 if entries.len() == ENTRY_WRITERS || bytes >= ENTRIES_BYTES {
-                    self.write_entries(std::mem::take(&mut entries), &mut queue)?;
+                    let entries = std::mem::take(&mut entries);
+                    let sizes = self.write_entries(entries, &mut queue)?;
+                    result.operations.extend(sizes);
                 }
             }
-            self.write_entries(entries, &mut queue)?;
+            let sizes = self.write_entries(entries, &mut queue)?;
+            result.operations.extend(sizes);
 
             let mut tip_id = head_id;
             while !queue.is_empty() {
                 let next = self.continue_operation(&self.operation(&tip_id)?)?;
                 tip_id = next.id().clone();
                 let entry = self.fill_entry(&tip_id, &mut queue)?;
-                self.write_entries(vec![entry], &mut queue)?;
-                result.operations.push(tip_id.clone());
+                let sizes = self.write_entries(vec![entry], &mut queue)?;
+                result.operations.extend(sizes);
             }
             result.heads.push(tip_id.hex());
         }
@@ -340,8 +361,15 @@ impl Repository {
                     evidence.unreplayable.remove(key);
                 }
             }
+            self.turn(Event::Measured(evidence.tail()))?;
         }
         Ok(())
+    }
+
+    /// The published entries that the checkpoint does not cover.
+    pub(super) fn uncompacted(&self) -> Result<Tail> {
+        let slot = self.current_evidence()?;
+        Ok(slot.as_ref().map(Evidence::tail).unwrap_or_default())
     }
 
     /// Whether the bucket already holds this operation below heads that the
@@ -372,7 +400,11 @@ impl Repository {
     }
 
     fn is_covered(&self, id: &OperationId, evidence: &Evidence) -> bool {
-        evidence.operations.contains(id) || self.catalog.contains(KIND_OPERATION, id.as_bytes())
+        evidence.operations.contains_key(id) || self.is_in_segments(id)
+    }
+
+    fn is_in_segments(&self, id: &OperationId) -> bool {
+        self.catalog.contains(KIND_OPERATION, id.as_bytes())
     }
 
     // ─── Evidence ─────────────────────────────────────────────────────────────
@@ -420,35 +452,87 @@ impl Repository {
         let checkpoint_id = self.catalog.checkpoint_id();
         let evidence = match slot.take_if(|old| old.checkpoint_id == checkpoint_id) {
             Some(evidence) => evidence,
-            None => self.checkpoint_evidence(checkpoint_id)?,
+            None => self.checkpoint_evidence(checkpoint_id, slot.take())?,
         };
         let evidence = slot.insert(evidence);
         for head in self.unverified_heads(evidence)? {
             self.verify_indexed(&head, evidence)
                 .with_context(|| format!("verify indexed op head {}", head.hex()))?;
         }
-        Ok(())
+        self.turn(Event::Measured(evidence.tail()))
     }
 
-    fn checkpoint_evidence(&self, checkpoint_id: Option<String>) -> Result<Evidence> {
-        let checkpoint = if checkpoint_id.is_none() || self.catalog.knows_completeness() {
-            CheckpointEvidence::Complete
-        } else {
-            let heads = self.catalog.op_heads();
-            let load = |head: &String| self.load_repo_at(&OperationId::new(from_hex(head)?));
-            let repos = heads.iter().map(load).collect::<Result<_>>();
-            CheckpointEvidence::Old(repos.context("load the heads of the checkpoint")?)
+    /// The evidence for a checkpoint that is new here. What `old` says about the
+    /// operations that this checkpoint does not cover stays true.
+    fn checkpoint_evidence(
+        &self,
+        checkpoint_id: Option<String>,
+        old: Option<Evidence>,
+    ) -> Result<Evidence> {
+        let checkpoint = self.catalog.checkpoint();
+        let mut unreplayable = HashSet::clone(&*self.lossy_objects()?);
+        let mut unwritten = self.repairable(&unreplayable, |record| self.fits_an_entry(record))?;
+        if old.is_none() {
+            unwritten.extend(self.absent_objects(&checkpoint)?);
+        }
+        let has_gaps =
+            !checkpoint.knows_completeness() || checkpoint.unfinished_operations().next().is_some();
+        let checkpoint = match checkpoint.manifest() {
+            Some(manifest) if has_gaps => {
+                let load = |head: &String| self.load_repo_at(&OperationId::new(from_hex(head)?));
+                let repos = manifest.op_heads.iter().map(load).collect::<Result<_>>();
+                CheckpointEvidence::Gaps(repos.context("load the heads of the checkpoint")?)
+            }
+            _ => CheckpointEvidence::Complete,
         };
-        let unreplayable = HashSet::clone(&*self.lossy_objects()?);
-        let unwritten = self.repairable(&unreplayable, |record| self.fits_an_entry(record))?;
+        let old = old.unwrap_or_default();
+        let is_unpacked = |key: &ObjectKey| !self.is_packed(key);
+        let mut operations = old.operations;
+        operations.retain(|id, _| !self.is_in_segments(id));
+        let mut objects = old.objects;
+        objects.retain(is_unpacked);
+        unreplayable.extend(old.unreplayable.into_iter().filter(is_unpacked));
+        unwritten.extend(old.unwritten.into_iter().filter(is_unpacked));
         Ok(Evidence {
             checkpoint_id,
             checkpoint,
-            operations: HashSet::new(),
-            objects: HashSet::new(),
+            operations,
+            objects,
             unreplayable,
             unwritten,
         })
+    }
+
+    /// The objects below the heads of `checkpoint` that are not in its segments,
+    /// but on this disk. The host that wrote it did not have them. It says only
+    /// what is incomplete, so this walks down from there; a process does that
+    /// once, and then keeps in mind what it found. The checkpoint of an old
+    /// release does not even say that: its first compaction walks everything.
+    fn absent_objects(&self, checkpoint: &Checkpoint) -> Result<Vec<ObjectKey>> {
+        let Some(manifest) = checkpoint.manifest() else {
+            return Ok(Vec::new());
+        };
+        if !checkpoint.knows_completeness() || checkpoint.unfinished_operations().next().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut commits = BTreeSet::new();
+        for head in &manifest.op_heads {
+            if !is_root_operation_hex(head) {
+                let operation = self.operation(&OperationId::new(from_hex(head)?))?;
+                commits.extend(self.commits_named_by(&operation)?);
+            }
+        }
+        let found = Walk::new(self, |key: &ObjectKey| Ok(self.is_complete(key))).extend(commits)?;
+        let mut absent = Vec::new();
+        for key in found.objects {
+            if !self.is_packed(&key) {
+                let record = self.usable_record(&key)?;
+                if record.is_some_and(|record| self.fits_an_entry(&record)) {
+                    absent.push(key);
+                }
+            }
+        }
+        Ok(absent)
     }
 
     /// Check the operations between the checkpoint and an indexed head: the
@@ -465,7 +549,7 @@ impl Repository {
             return Ok(());
         }
         let started = std::time::Instant::now();
-        let written = self.objects_in_entries(&operations)?;
+        let (sizes, written) = self.objects_in_entries(&operations)?;
         let mut objects = Vec::new();
         let mut unwritten = Vec::new();
         let mut lost = HashSet::new();
@@ -528,47 +612,44 @@ impl Repository {
         evidence.unreplayable.extend(lost);
         evidence.unwritten.retain(|key| !written.contains(key));
         evidence.unwritten.extend(unwritten);
-        evidence
-            .operations
-            .extend(operations.iter().map(|operation| operation.id().clone()));
+        evidence.operations.extend(sizes);
         Ok(())
     }
 
-    /// The objects that the WAL entries of indexed operations give back. A
-    /// record that does not replay is a gap like a record that is not there.
+    /// The sizes of the WAL entries of indexed operations, and the objects that
+    /// they give back. A record that does not replay is a gap like a record that
+    /// is not there.
     pub(super) fn objects_in_entries(
         &self,
         operations: &[Operation],
-    ) -> Result<HashSet<ObjectKey>> {
-        let read = |operation: &Operation| -> Result<Vec<ObjectKey>> {
-            let hex = operation.id().hex();
+    ) -> Result<(HashMap<OperationId, u64>, HashSet<ObjectKey>)> {
+        let read = |operation: &Operation| -> Result<(OperationId, u64, Vec<ObjectKey>)> {
+            let id = operation.id().clone();
+            let hex = id.hex();
             let Some(entry) = self.read_wal_entry(&wal::wal_key(&hex), &hex)? else {
+                // Another host may have compacted it and swept the entry.
+                self.load_new_checkpoint()?;
+                if self.is_in_segments(&id) {
+                    return Ok((id, 0, Vec::new()));
+                }
                 // The operation is indexed, so an entry has to be there.
                 tracing::warn!(op_id = %hex, "indexed operation has no WAL entry; writing it");
                 let mut queue = VecDeque::new();
-                let entry = self.fill_entry(operation.id(), &mut queue)?;
-                self.write_entries(vec![entry], &mut queue)?;
-                return Ok(Vec::new());
+                let entry = self.fill_entry(&id, &mut queue)?;
+                let written = self.write_entries(vec![entry], &mut queue)?;
+                let size = written.first().map_or(0, |(_, size)| *size);
+                return Ok((id, size, Vec::new()));
             };
-            self.replayable_objects(entry)
+            let size = entry.encoded_len()? as u64;
+            Ok((id, size, self.replayable_objects(entry)?))
         };
-        let share = operations.len().div_ceil(ENTRY_READERS);
-        std::thread::scope(|scope| {
-            let readers: Vec<_> = operations
-                .chunks(share)
-                .map(|chunk| {
-                    scope.spawn(move || chunk.iter().map(read).collect::<Result<Vec<_>>>())
-                })
-                .collect();
-            let mut keys = HashSet::new();
-            for reader in readers {
-                let entries = reader
-                    .join()
-                    .map_err(|_| anyhow!("a WAL entry reader panicked"))??;
-                keys.extend(entries.into_iter().flatten());
-            }
-            Ok(keys)
-        })
+        let mut sizes = HashMap::new();
+        let mut keys = HashSet::new();
+        for (id, size, objects) in read_all(operations, ENTRY_READERS, read)? {
+            sizes.insert(id, size);
+            keys.extend(objects);
+        }
+        Ok((sizes, keys))
     }
 
     /// The objects that a replay of `entry` gives back.
@@ -609,7 +690,7 @@ impl Repository {
         if evidence.objects.contains(key) || self.is_complete(key) {
             return Ok(true);
         }
-        let CheckpointEvidence::Old(repos) = &evidence.checkpoint else {
+        let CheckpointEvidence::Gaps(repos) = &evidence.checkpoint else {
             return Ok(false);
         };
         if key.0 != RecordKind::Commit || !self.is_packed(key) {
@@ -629,7 +710,7 @@ impl Repository {
     /// Whether the segments have this object with all that it names. The root
     /// commit is in no segment and needs none.
     pub(super) fn is_complete(&self, key: &ObjectKey) -> bool {
-        self.catalog.is_complete(key)
+        self.catalog.checkpoint().is_complete(key)
             || (key.0 == RecordKind::Commit && key.1 == self.store.root_commit_id().as_bytes())
     }
 
@@ -773,23 +854,32 @@ impl Repository {
         })
     }
 
-    /// Write all `entries`, at the same time. An attempt that never reached the
-    /// index may have written one of them before. It cannot change, so what it
-    /// does not hold goes back to `queue`.
-    fn write_entries(&self, entries: Vec<Entry>, queue: &mut VecDeque<ObjectKey>) -> Result<()> {
-        let write = |entry: Entry| -> Result<Vec<ObjectKey>> {
+    /// Write all `entries`, at the same time, and return the size of each. An
+    /// attempt that never reached the index may have written one of them before.
+    /// It cannot change, so what it does not hold goes back to `queue`.
+    fn write_entries(
+        &self,
+        entries: Vec<Entry>,
+        queue: &mut VecDeque<ObjectKey>,
+    ) -> Result<Vec<(OperationId, u64)>> {
+        type Written = ((OperationId, u64), Vec<ObjectKey>);
+        let write = |entry: Entry| -> Result<Written> {
+            let id = OperationId::new(entry.entry.op_id.clone());
+            let size = entry.entry.encoded_len()? as u64;
             let is_new = self.put_wal_entry(&entry.op_hex, &entry.entry)?;
             let (op_hex, mut keys) = (entry.op_hex, entry.keys);
             drop((entry.entry, entry.reservation));
             if is_new || keys.is_empty() {
-                return Ok(Vec::new());
+                return Ok(((id, size), Vec::new()));
             }
-            let held = self.replayable_objects(self.fetch_wal_entry(&op_hex)?)?;
+            let stored = self.fetch_wal_entry(&op_hex)?;
+            let size = stored.encoded_len()? as u64;
+            let held = self.replayable_objects(stored)?;
             let held: HashSet<ObjectKey> = held.into_iter().collect();
             keys.retain(|key| !held.contains(key));
-            Ok(keys)
+            Ok(((id, size), keys))
         };
-        let results: Vec<Result<Vec<ObjectKey>>> = std::thread::scope(|scope| {
+        let results: Vec<Result<Written>> = std::thread::scope(|scope| {
             let mut entries = entries.into_iter();
             // One entry is the usual case, and needs no thread.
             let first = entries.next();
@@ -804,11 +894,14 @@ impl Repository {
             });
             first.into_iter().chain(rest).collect()
         });
-        for keys in results.into_iter().rev() {
-            for key in keys?.into_iter().rev() {
+        let mut sizes = Vec::new();
+        for written in results.into_iter().rev() {
+            let (size, keys) = written?;
+            sizes.push(size);
+            for key in keys.into_iter().rev() {
                 queue.push_front(key);
             }
         }
-        Ok(())
+        Ok(sizes)
     }
 }

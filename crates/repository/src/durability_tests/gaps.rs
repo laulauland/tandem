@@ -61,6 +61,21 @@ fn the_next_publish_fills_a_gap_that_the_disk_can_fill() {
 
 #[test]
 fn a_lost_object_stops_only_the_work_that_names_it() {
+    lose_an_object(false);
+}
+
+/// The new checkpoint says what is lost, and no more than that is refused.
+#[test]
+fn a_compaction_goes_on_without_a_lost_object() {
+    lose_an_object(true);
+}
+
+fn lose_an_object(compacted: bool) {
+    let compact = |repo: &Repository| {
+        if compacted {
+            repo.compact_sync(true).unwrap();
+        }
+    };
     let host = Host::new();
     let repo = host.start();
     let lost = b"lost\x00\xff";
@@ -69,6 +84,7 @@ fn a_lost_object_stops_only_the_work_that_names_it() {
 
     // Work on top of the commit that has the gap.
     let repo = host.start_on_new_disk().unwrap();
+    compact(&repo);
     let kept = upload_file(&repo, b"kept");
     let new = upload_file(&repo, b"new");
     let files = [("kept", &kept[..]), ("lost", &file), ("new", &new)];
@@ -76,6 +92,8 @@ fn a_lost_object_stops_only_the_work_that_names_it() {
     let add_child = upload_operation(&repo, &base.id, &child);
     publish(&repo, &add_child);
     assert_eq!(land(&repo, &to_hex(&child)), to_hex(&child));
+
+    compact(&repo);
 
     // The lost object in another commit would be a new promise, at a new path
     // as well as in the same tree.
@@ -98,6 +116,12 @@ fn a_lost_object_stops_only_the_work_that_names_it() {
     // A client that has the object repairs the old commit too.
     upload_file(&repo, lost);
     publish(&repo, &add_copy);
+    compact(&repo);
+    if compacted {
+        let checkpoint = repo.catalog.checkpoint();
+        assert!(checkpoint.objects().all(|(_, _, at)| !at.incomplete));
+        assert_eq!(checkpoint.unfinished_operations().count(), 0);
+    }
     drop(repo);
     for (commit, path, bytes) in [
         (&child, "new", &b"new"[..]),
@@ -384,7 +408,7 @@ fn a_checkpoint_of_an_old_release_does_not_vouch_for_a_predecessor() {
         drop(repo);
 
         let repo = host.start_on_new_disk().unwrap();
-        assert!(!repo.catalog.knows_completeness());
+        assert!(!repo.catalog.checkpoint().knows_completeness());
         let version = index(&repo).version;
         let restore = upload_operation(&repo, &op.id, &predecessor);
         let error = publish_at(&repo, &restore, version).err();

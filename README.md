@@ -77,7 +77,7 @@ Run `tandem --help` for the full command reference.
 - **Git import and export:** `td repo import` loads local Git repos, bundles, or GitHub repos; `td repo export` writes revisions back to Git.
 - **One-way GitHub mirroring:** `td github setup` connects a private GitHub App in one click for Tandem → GitHub pushes via `td repo mirror`.
 - **OpenAPI and TypeScript SDK:** `/api/openapi.json` pairs with [packages/sdk-ts](packages/sdk-ts/README.md).
-- **Object storage:** [automatic compaction and garbage collection](docs/operations.md#storage-administration) run hourly by default. Checkpoints shorten cold recovery.
+- **Object storage:** [automatic compaction and garbage collection](docs/operations.md#storage-administration) run in the background while publishes go on. Checkpoints shorten cold recovery.
 
 ## Architecture
 

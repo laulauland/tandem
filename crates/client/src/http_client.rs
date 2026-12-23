@@ -3230,7 +3230,7 @@ mod tests {
     fn forge_compact_posts_gc_request_and_decodes_response() {
         let response = CompactResponse {
             checkpoint_id: "cp-2".to_string(),
-            new_segment_id: Some("seg-9".to_string()),
+            new_segment_ids: vec!["seg-9".to_string()],
             packed_objects: 30,
             packed_raw_bytes: 9000,
             packed_compressed_bytes: 3000,

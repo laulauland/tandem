@@ -5,9 +5,10 @@
 //! [`Repository::check_record`]. So a publish cannot acknowledge what a later
 //! start refuses, and the presence of an id alone proves nothing.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result};
 use jj_lib::backend::{BackendError, Commit, CommitId};
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::OperationId;
 use jj_tandem_jj::git_object::{self, Kind};
 use jj_tandem_jj::{ids, proto_convert, protos};
 use jj_tandem_protocol::hex::to_hex;
@@ -18,12 +19,20 @@ use std::sync::Arc;
 
 use super::bucket::{commit_parents, commits_parents_first, object_kind_for_record};
 use super::closure::ObjectKey;
-use super::storage_v2::local_git_object;
+use super::storage_v2::{catalog_kind, local_git_object, write_bytes_overwrite};
 use super::{InvalidRequest, MissingObject, NotFound, Repository};
+
+const TREES_AND_COMMITS: [RecordKind; 2] = [RecordKind::Tree, RecordKind::Commit];
+const CONTENTS_AND_METADATA: [RecordKind; 4] = [
+    RecordKind::File,
+    RecordKind::Symlink,
+    RecordKind::View,
+    RecordKind::Operation,
+];
 
 /// What a replay makes from a record.
 enum Replay {
-    /// The Git object with this id.
+    /// The Git object, operation or view with this id.
     Object(Vec<u8>),
     /// The commit that jj writes from this.
     Commit(Commit),
@@ -57,7 +66,8 @@ fn replay_of(kind: RecordKind, data: &[u8]) -> Result<Replay> {
             proto_convert::validate_git_commit(&commit)?;
             Ok(Replay::Commit(proto_convert::commit_from_proto(commit)))
         }
-        RecordKind::View | RecordKind::Operation => bail!("a view or an operation is no object"),
+        RecordKind::View => Ok(Replay::Object(ids::view_with_id(data)?.0)),
+        RecordKind::Operation => Ok(Replay::Object(ids::operation_with_id(data)?.0)),
     }
 }
 
@@ -133,11 +143,11 @@ impl Repository {
     /// the id of the original. An old checkpoint does not list them, so this
     /// reads its segments once.
     pub(super) fn lossy_objects(&self) -> Result<Arc<HashSet<ObjectKey>>> {
-        self.catalog.lossy_or_find(|| {
+        self.catalog.checkpoint().lossy_or_find(|| {
             let started = std::time::Instant::now();
             let mut checked = 0_usize;
             let mut lossy = HashSet::new();
-            self.catalog.visit_trees_and_commits(|record| {
+            self.catalog.visit(&TREES_AND_COMMITS, |record| {
                 checked += 1;
                 if !self.replays(&record)? {
                     lossy.insert((record.kind, record.id));
@@ -152,6 +162,119 @@ impl Repository {
             );
             Ok(lossy)
         })
+    }
+
+    /// The files, symlinks, views and operations of the checkpoint with contents
+    /// that do not give their id. v0.5.0 packed the views and operations of the
+    /// disk without a check. This brings the good ones to the disk, because the
+    /// first compaction needs them all.
+    pub(super) fn damaged_objects(&self) -> Result<HashSet<ObjectKey>> {
+        let mut damaged = HashSet::new();
+        self.catalog.visit(&CONTENTS_AND_METADATA, |record| {
+            if !self.replays(&record)? {
+                damaged.insert((record.kind, record.id));
+            } else if self.metadata_path(record.kind, &record.id).is_some() {
+                self.store_metadata(&record)?;
+            }
+            Ok(())
+        })?;
+        Ok(damaged)
+    }
+
+    /// Where the disk has a view or an operation.
+    fn metadata_path(&self, kind: RecordKind, id: &[u8]) -> Option<std::path::PathBuf> {
+        let directory = match kind {
+            RecordKind::View => "views",
+            RecordKind::Operation => "operations",
+            _ => return None,
+        };
+        Some(self.op_store_path.join(directory).join(to_hex(id)))
+    }
+
+    /// The view or operation on the disk, or `None` if there is none that gives
+    /// this id.
+    pub(super) fn local_metadata(&self, (kind, id): &ObjectKey) -> Result<Option<WalRecord>> {
+        let path = self.metadata_path(*kind, id).context("not metadata")?;
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", path.display()));
+            }
+        };
+        let (kind, id) = (*kind, id.clone());
+        let record = WalRecord { kind, id, data };
+        if self.replays(&record)? {
+            return Ok(Some(record));
+        }
+        tracing::warn!(file = %path.display(), "the local copy is damaged");
+        Ok(None)
+    }
+
+    /// Have a checked view or operation on the disk, also in the place of a
+    /// damaged file.
+    pub(super) fn store_metadata(&self, record: &WalRecord) -> Result<()> {
+        let key = (record.kind, record.id.clone());
+        if self.local_metadata(&key)?.is_none() {
+            let path = self.metadata_path(record.kind, &record.id);
+            write_bytes_overwrite(&path.context("not metadata")?, &record.data)?;
+        }
+        Ok(())
+    }
+
+    /// `operation` or its view, from the disk, a segment or the entry of the
+    /// operation, or `None` if none of them has a record that gives this id. The
+    /// disk has a good copy afterwards.
+    pub(super) fn metadata_record(
+        &self,
+        key: &ObjectKey,
+        operation: &OperationId,
+    ) -> Result<Option<WalRecord>> {
+        if let Some(record) = self.local_metadata(key)? {
+            return Ok(Some(record));
+        }
+        let (kind, id) = key;
+        let sound = |data: Vec<u8>| -> Result<Option<WalRecord>> {
+            let (kind, id) = key.clone();
+            let record = WalRecord { kind, id, data };
+            Ok(self.replays(&record)?.then_some(record))
+        };
+        let packed = self.catalog.fetch_from_segment(catalog_kind(*kind), id)?;
+        let mut found = packed.map(sound).transpose()?.flatten();
+        if found.is_none() {
+            if let Some(Ok(entry)) = self.unchecked_entry(operation)? {
+                let mut records = entry.records.into_iter();
+                let record = records.find(|record| (record.kind, &record.id) == (*kind, id));
+                found = record
+                    .map(|record| sound(record.data))
+                    .transpose()?
+                    .flatten();
+            }
+        }
+        if let Some(record) = &found {
+            self.store_metadata(record)?;
+        }
+        Ok(found)
+    }
+
+    /// Have the object of a record on the disk. Returns whether it was not
+    /// there, or damaged, and now is.
+    pub(super) fn restore_copy(&self, record: &WalRecord) -> Result<bool> {
+        let key = (record.kind, record.id.clone());
+        // A segment can have a good copy of an object that is damaged here.
+        let is_good = || -> Result<bool> {
+            Ok(!self.has_damaged_copy(&record.id) && self.usable_record(&key)?.is_some())
+        };
+        if is_good()? || !self.replays(record)? {
+            return Ok(false);
+        }
+        // Git does not write an object again that it seems to have.
+        if let Some(file) = self.local_file(&record.id).filter(|file| file.exists()) {
+            std::fs::remove_file(&file)
+                .with_context(|| format!("remove the damaged {}", file.display()))?;
+        }
+        self.replay_record(record)?;
+        is_good()
     }
 
     fn replays(&self, record: &WalRecord) -> Result<bool> {
@@ -199,6 +322,10 @@ impl Repository {
     pub(super) fn usable_form(&self, record: WalRecord) -> Result<Option<WalRecord>> {
         if self.replays(&record)? {
             return Ok(Some(record));
+        }
+        if object_kind_for_record(record.kind).is_none() {
+            // `metadata_record` finds the copies of views and operations.
+            return Ok(None);
         }
         self.usable_record(&(record.kind, record.id))
     }
@@ -287,7 +414,7 @@ impl Repository {
         is_readable && !self.has_sound_copy(id).unwrap_or(false)
     }
 
-    fn has_sound_copy(&self, id: &[u8]) -> Result<bool> {
+    pub(super) fn has_sound_copy(&self, id: &[u8]) -> Result<bool> {
         let git = self.git_backend()?.git_repo();
         let object = git.find_object(gix_hash::ObjectId::try_from(id)?)?;
         Ok(git_object::id(object.kind, &object.data)?.as_bytes() == id)

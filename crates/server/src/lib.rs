@@ -233,6 +233,7 @@ impl Server {
         let staging = self.repository.staging_budget();
         let mut repositories_behind = RepositoriesBehind::default();
         count_lag(&mut repositories_behind, self.repository.lag());
+        let uncompacted = self.repository.compaction_tail();
         HostSample {
             ready,
             resident_engines: 1,
@@ -242,6 +243,8 @@ impl Server {
             cache_used_bytes: self.repository.cache_used_bytes(),
             damaged_caches: 0,
             repositories_behind,
+            uncompacted_entries: uncompacted.entries,
+            uncompacted_bytes: uncompacted.bytes,
         }
     }
 
@@ -897,6 +900,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
         )
     };
     let compaction = compaction_actor(host.metrics());
+    let compaction_due = host.compaction_due();
     let ops = ops::Ops::new(host);
     let stopped = StoppedServer {
         cache_root,
@@ -980,34 +984,43 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
             interval.tick().await;
             loop {
                 compaction.set_state(COMPACTION_IDLE);
-                tokio::select! {
-                    _ = interval.tick() => {
-                        compaction.set_state(COMPACTION_RUNNING);
-                        if let Some(forge) = &forge_compactor {
-                            let compacted = forge.compact_due_repos(&compaction).await;
-                            tracing::debug!(compacted, "background forge compaction tick complete");
-                        } else if let Some(server) = &single_compactor {
-                            match server.compact_if_due(&compaction).await {
-                                Ok(Some(stats)) => {
-                                    tracing::info!(
-                                        checkpoint_id = %stats.checkpoint_id,
-                                        packed_objects = stats.packed_objects,
-                                        swept_wal_entries = stats.swept_wal_entries,
-                                        "background compaction completed"
-                                    );
-                                }
-                                Ok(None) => {
-                                    tracing::debug!("background compaction skipped; repository is up to date");
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "background compaction failed");
-                                }
-                            }
-                        }
-                    }
+                // One loop for both, so one compaction at a time on this host.
+                // What comes due during a pass gets the next one.
+                let is_timer = tokio::select! {
+                    _ = compaction_due.notified() => false,
+                    _ = interval.tick() => true,
                     changed = compact_stop_rx.changed() => {
                         if changed.is_err() || *compact_stop_rx.borrow() {
                             break;
+                        }
+                        continue;
+                    }
+                };
+                compaction.set_state(COMPACTION_RUNNING);
+                if let Some(forge) = &forge_compactor {
+                    let compacted = if is_timer {
+                        forge.compact_due_repos(&compaction).await
+                    } else {
+                        forge.compact_long_tails(&compaction).await
+                    };
+                    tracing::debug!(compacted, is_timer, "background compaction pass complete");
+                } else if let Some(server) = &single_compactor {
+                    match server.compact_if_due(&compaction).await {
+                        Ok(Some(stats)) => {
+                            tracing::info!(
+                                checkpoint_id = %stats.checkpoint_id,
+                                packed_objects = stats.packed_objects,
+                                swept_wal_entries = stats.swept_wal_entries,
+                                "background compaction completed"
+                            );
+                        }
+                        Ok(None) => {
+                            tracing::debug!(
+                                "background compaction skipped; repository is up to date"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "background compaction failed");
                         }
                     }
                 }

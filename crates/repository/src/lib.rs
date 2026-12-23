@@ -20,9 +20,13 @@ mod publish;
 pub use prepared::PreparedPublishError;
 mod authority;
 mod bucket;
+mod checkpoint;
 mod checks;
 mod closure;
 mod commit_metadata;
+mod compaction;
+mod compaction_delta;
+mod compaction_turns;
 pub mod compat_v0_5;
 #[cfg(test)]
 mod durability_tests;
@@ -41,12 +45,14 @@ mod land;
 mod lane;
 mod mirror;
 pub mod object_transfer;
+mod parallel;
 mod places;
 mod record;
 mod repair;
 mod restorable;
 mod scope;
 mod shards;
+mod shared_index;
 pub mod storage_v2;
 mod trees;
 
@@ -102,6 +108,9 @@ pub struct HostResources {
     pub publish_places: Arc<PublishPlaces>,
     pub metrics: Metrics,
     pub directory: Directory,
+    /// Woken when a repository has a compaction due. See
+    /// [`Repository::is_compaction_due`].
+    pub compaction_due: Arc<tokio::sync::Notify>,
 }
 
 /// What the directory of a repository on the host is.
@@ -124,6 +133,7 @@ impl HostResources {
             publish_places: Arc::default(),
             metrics: Metrics::default(),
             directory,
+            compaction_due: Arc::default(),
         }
     }
 }
@@ -143,6 +153,11 @@ pub struct Repository {
     tandem_dir: PathBuf,
     /// Demand-paged segment catalog for Storage v2 objects.
     catalog: Arc<storage_v2::SegmentCatalog>,
+    /// Held while another checkpoint is read or written and installed.
+    checkpoint_lock: Mutex<()>,
+    /// Held during a compaction, so that this host runs one at a time here.
+    compaction_lock: Mutex<()>,
+    compaction_turns: Mutex<compaction_turns::Turns>,
     /// Bounded local NVMe object cache.
     nvme: Arc<jj_tandem_storage::nvme_cache::NvmeCache>,
     /// Configured NVMe cache capacity in bytes.
@@ -866,6 +881,9 @@ impl Repository {
             repo_dir,
             tandem_dir,
             catalog,
+            checkpoint_lock: Mutex::new(()),
+            compaction_lock: Mutex::new(()),
+            compaction_turns: Mutex::default(),
             nvme,
             nvme_cache_max_bytes,
             bucket,
@@ -1597,11 +1615,8 @@ impl Repository {
                 }
             }
         }
-        for hex in self.catalog.operation_ids_with_prefix(hex_prefix) {
-            if hex.starts_with(hex_prefix) {
-                matches.insert(hex);
-            }
-        }
+        let packed = self.catalog.operation_ids_with_prefix(hex_prefix);
+        matches.extend(packed.iter().map(|id| to_hex(id)));
         let mut matches: Vec<String> = matches.into_iter().collect();
         matches.sort();
         match matches.len() {

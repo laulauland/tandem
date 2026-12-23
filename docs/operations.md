@@ -13,8 +13,8 @@ repository cache plus a bounded local NVMe object cache
 durability. Engines load independently with bounded recovery concurrency and
 stay resident up to a configurable cap, evicting idle engines as needed.
 
-The bucket holds compressed immutable segments, an active checkpoint and its
-manifest, and newer write-ahead entries. Cold boot loads the checkpoint and
+The bucket holds a checkpoint, which is a manifest and the immutable files that it
+names, and newer write-ahead entries. Cold boot loads the checkpoint and
 replays only the trailing delta.
 
 Back up S3 credentials, Tailscale config, and the systemd unit outside the host,
@@ -160,7 +160,10 @@ Metrics that matter, and when to alert:
 | `tandem_bucket_operation_duration_seconds{operation,outcome}` | `outcome="error"` increases, or p99 leaves its normal range. `conflict` is a lost compare-and-swap: some are normal. |
 | `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
 | `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
-| `tandem_compaction_duration_seconds`, `tandem_repository_lock_hold_seconds{operation="compact"}` | It approaches the publish wait that you accept: compaction blocks publishes. |
+| `tandem_uncompacted_entries`, `tandem_uncompacted_bytes` | More than 1,000 entries or 512 MiB for 15 minutes: compactions fail or are too slow, and each cold start reads all of these entries. A compaction is due at 128 entries or 64 MiB. |
+| `tandem_compaction_duration_seconds_count{outcome="error"}` | It increases for 3 intervals. The log names the repository and the error. One error is normal if another host compacted at the same time. |
+| `tandem_compaction_last_duration_seconds` | It is more than half of the compaction interval. |
+| `tandem_repository_lock_hold_seconds{operation="compact"}` | p99 is more than 0.1 seconds: publishes wait for this part of a compaction. |
 | `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: publishes and landings get `503` at 1. |
 | `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
 
@@ -204,6 +207,8 @@ Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
 - The cache metrics are about the cache of the host. The
   [client object cache](#client-object-cache) is in another process, on another
   machine, and reports only to the debug log of the client.
+- The `uncompacted` metrics show the open repository that has the most. A
+  repository counts from its first publish after it was opened.
 - Counters are per process. Use `rate()` or `increase()`.
 
 Other sources:
@@ -231,18 +236,19 @@ Check `td repo status` or `GET /api/storage` before and after maintenance. Tune
 the NVMe cache via `TANDEM_NVME_CACHE_MAX_BYTES` (bytes, default 2 GiB) in the
 service environment with headroom for other disk users.
 
-By default the forge checks hourly (3600 seconds) for repositories with new
-publishes, WAL entries, or unpacked shards and runs compaction with garbage
-collection (GC) where needed. Set `TANDEM_COMPACT_INTERVAL_SECS` or
+The forge compacts a repository, with garbage collection (GC), when 128 WAL
+entries or 64 MiB are not compacted. By default it also checks hourly (3600
+seconds) for repositories with new publishes, WAL entries, or unpacked shards.
+It runs one automatic compaction at a time. Set `TANDEM_COMPACT_INTERVAL_SECS` or
 `--compact-interval-secs` to change the interval in seconds. Set it to `0` to
-disable automatic maintenance. Restart the service after changing its environment.
+disable all automatic compaction. Restart the service after changing its environment.
 
 For manual maintenance, run `td repo compact` (admin) or `POST /api/compact`
-to pack reachable objects into a compressed segment, write a checkpoint, and
-update the checkpoint manifest. Add `--gc` (`{"gc": true}`) to sweep superseded
-checkpoints and covered WAL entries after the new manifest is durable.
-Compaction is safe while serving. Prefer a low-traffic window and verify
-`checkpointLoaded` and `replayedEntries` on the next cold restart.
+to pack new objects into a compressed segment and to replace the checkpoint.
+Add `--gc` (`{"gc": true}`) to sweep superseded checkpoint files and covered WAL
+entries after the new manifest is durable. Compaction is safe while serving, and
+publishes go on. Only the first compaction of a bucket that v0.5.0 or older wrote
+reads all history: do it at a time with few users. Verify `checkpointLoaded` and `replayedEntries` on the next cold restart.
 Never delete bucket objects or apply lifecycle rules outside this protocol.
 
 - `td repo import`: uploads a local Git bundle by default (`--server-local` for
@@ -318,8 +324,8 @@ files as jj does, and does not build it again.
 ## Backups
 
 Replicate or version the bucket. A consistent recovery point requires the head
-index, checkpoint manifest with its active checkpoint, live segments, newer WAL
-entries, and workspace shard metadata/bundles together. Because WAL writes
+index, checkpoint manifest, all files that it names (segments, runs, and commit
+index), newer WAL entries, and workspace shard metadata/bundles together. Because WAL writes
 precede index updates, prefer versioning or snapshots. For manual copies,
 stop the forge to pause publishes and automatic compaction. Mark-before-sweep
 GC removes stale objects only after publishing the new manifest, keeping older
@@ -356,7 +362,7 @@ the local materialization.
 
 - A missing index loses the authoritative head set even if WAL entries remain.
 - An index naming a missing or corrupt WAL entry cannot be safely replayed.
-- A manifest naming a missing/corrupt checkpoint or segment, or a workspace
+- A manifest naming a missing/corrupt run, index file, or segment, or a workspace
   pointer naming a missing shard bundle, cannot be safely replayed.
 - A local repo ahead of an empty bucket is not a supported backfill path.
 
@@ -364,13 +370,15 @@ A damaged file in the local materialization is not bucket damage. A publish that
 needs the object fails, and the error names the object, the file, and the repair:
 delete that file, and the server takes the object from the bucket again.
 
-Restore a mutually consistent index, manifest, checkpoint, segment, and WAL set
-into a new prefix, then run lost-disk recovery against it. Keep original
+Restore a mutually consistent set of the index, the manifest, the files that it
+names, and the WAL into a new prefix, then run lost-disk recovery against it. Keep original
 evidence until byte-level verification and upstream Git comparison pass.
 
 ## Routine upgrades and shutdown
 
-There is no way back to v0.5.0 for a repository that has trees with old file
+There is no way back to v0.5.0 after the first compaction of a repository:
+v0.5.0 refuses to open it, and changes nothing. There is also no way back for a
+repository that has trees with old file
 modes (`100664`), such as an import of old Git history: this version stores
 their original bytes, and v0.5.0 cannot read them. The first publish after the
 upgrade also writes the originals of the trees that v0.5.0 stored.

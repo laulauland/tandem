@@ -9,9 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Context, Result};
 use jj_lib::object_id::ObjectId as _;
-use jj_lib::op_store::OperationId;
-use jj_lib::repo::RepoLoader;
-use jj_tandem_protocol::hex::{from_hex, to_hex};
+use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_wal as wal;
 use pollster::FutureExt as _;
 
@@ -186,7 +184,7 @@ fn check_inner(cluster: &Cluster, agents: &[Agent]) -> Result<()> {
     // 3. No phantom heads: every head the API names resolves to an operation
     //    the server can actually load.
     for head in &api.heads {
-        assert_operation_stored(&loader, head, "the API")?;
+        assert_operation_stored(cluster, head, "the API")?;
     }
 
     // 4. Every head named by the durable index has a WAL entry behind it. A
@@ -234,7 +232,7 @@ fn check_inner(cluster: &Cluster, agents: &[Agent]) -> Result<()> {
     //    head — but every member of it must be a real, stored operation.
     for snapshot in &snapshots {
         for head in &snapshot.op_heads {
-            assert_operation_stored(&loader, head, &snapshot.name)?;
+            assert_operation_stored(cluster, head, &snapshot.name)?;
         }
     }
 
@@ -285,15 +283,18 @@ fn check_inner(cluster: &Cluster, agents: &[Agent]) -> Result<()> {
 
 /// A head must name an operation the server can load. Anything else is a
 /// phantom: a name with nothing behind it, which is what a client following it
-/// would discover the hard way. `owner` says who is holding the name.
-fn assert_operation_stored(loader: &RepoLoader, head: &str, owner: &str) -> Result<()> {
-    let id = OperationId::new(
-        from_hex(head).with_context(|| format!("{owner} holds head {head}, which is not hex"))?,
-    );
-    loader
-        .op_store()
-        .read_operation(&id)
-        .block_on()
+/// would discover the hard way. The server answers, because an operation of a
+/// checkpoint is in no file of the repository. `owner` says who is holding the name.
+fn assert_operation_stored(cluster: &Cluster, head: &str, owner: &str) -> Result<()> {
+    let data = http_client()?
+        .get(format!("{}/api/ops/{head}", cluster.base_url()))
+        .send()
+        .and_then(|response| response.error_for_status()?.bytes())
         .with_context(|| format!("{owner} holds head {head}, which is not stored"))?;
+    let (id, _) = jj_tandem_jj::ids::operation_with_id(&data)?;
+    let id = to_hex(&id);
+    if id != head {
+        bail!("the server answers head {head} of {owner} with operation {id}");
+    }
     Ok(())
 }

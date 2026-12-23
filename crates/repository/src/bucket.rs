@@ -21,10 +21,10 @@ use std::time::Instant;
 
 use super::closure::ObjectKey;
 use super::publish::LocalHeads;
-use super::record::is_loss;
+use super::record::{is_loss, missing};
 use super::storage_v2::KIND_OPERATION;
-use super::{from_hex, to_hex, write_bytes_if_missing, HeadsMetadata, Repository};
-use super::{HostBusy, NotFound};
+use super::HostBusy;
+use super::{from_hex, to_hex, HeadsMetadata, Repository};
 use jj_tandem_jj::git_object::{self, Kind};
 use jj_tandem_jj::ids::{self, is_root_operation_hex};
 use jj_tandem_storage::BucketUnavailable;
@@ -39,6 +39,10 @@ pub(super) fn object_kind_for_record(kind: wal::RecordKind) -> Option<&'static s
         wal::RecordKind::Symlink => Some("symlink"),
         wal::RecordKind::Operation | wal::RecordKind::View => None,
     }
+}
+
+pub(super) fn is_metadata(kind: wal::RecordKind) -> bool {
+    matches!(kind, wal::RecordKind::View | wal::RecordKind::Operation)
 }
 
 /// Check an entry before its write and before a replay trusts its ancestry. A
@@ -429,13 +433,9 @@ impl Repository {
     fn apply_wal_entry(&self, entry: &wal::WalEntry) -> Result<Vec<ObjectKey>> {
         let refused = self.replay_commits(&entry.records)?;
         for record in &entry.records {
-            let directory = match record.kind {
-                wal::RecordKind::Operation => "operations",
-                wal::RecordKind::View => "views",
-                _ => continue,
-            };
-            let path = self.op_store_path.join(directory).join(to_hex(&record.id));
-            write_bytes_if_missing(&path, &record.data)?;
+            if is_metadata(record.kind) {
+                self.store_metadata(record)?;
+            }
         }
         Ok(refused)
     }
@@ -464,13 +464,11 @@ impl Repository {
             {
                 continue;
             }
-            let data = match self.get_operation_sync(&id) {
-                Ok(data) => data,
-                // A damaged disk. The replay writes the file again.
-                Err(error) if error.is::<NotFound>() => continue,
-                Err(error) => return Err(error),
+            // A damaged disk. The replay writes the file again.
+            let Some(record) = self.local_metadata(&(wal::RecordKind::Operation, id))? else {
+                continue;
             };
-            let (_, operation) = ids::operation_with_id(&data)?;
+            let (_, operation) = ids::operation_with_id(&record.data)?;
             stack.extend(operation.parents.iter().map(|parent| parent.hex()));
             found.insert(hex);
         }
@@ -485,22 +483,15 @@ impl Repository {
         if !self.catalog.contains(KIND_OPERATION, &id) {
             return Ok(false);
         }
-        let bytes = self
-            .catalog
-            .fetch(KIND_OPERATION, &id)?
-            .with_context(|| format!("checkpoint is missing operation {op_hex}"))?;
-        let (actual, operation) = ids::operation_with_id(&bytes)
-            .with_context(|| format!("decode checkpoint operation {op_hex}"))?;
-        anyhow::ensure!(actual == id, "checkpoint operation does not match {op_hex}");
-        let view_id = operation.view_id.as_bytes();
-        if view_id.iter().any(|&byte| byte != 0) {
-            let (actual, _) = ids::view_with_id(&self.get_view_sync(view_id)?)
-                .with_context(|| format!("decode view for checkpoint operation {op_hex}"))?;
-            anyhow::ensure!(
-                actual == view_id,
-                "checkpoint view does not match operation {op_hex}"
-            );
-        }
+        let read = |kind, object: &[u8]| {
+            let key = (kind, object.to_vec());
+            self.metadata_record(&key, &OperationId::new(id.clone()))?
+                .ok_or_else(|| missing(&key))
+                .with_context(|| format!("read checkpoint operation {op_hex}"))
+        };
+        let record = read(wal::RecordKind::Operation, &id)?;
+        let (_, operation) = ids::operation_with_id(&record.data)?;
+        read(wal::RecordKind::View, operation.view_id.as_bytes())?;
         Ok(true)
     }
 
@@ -517,6 +508,18 @@ impl Repository {
             wal::WalEntry::decode(&bytes).with_context(|| format!("decode WAL entry {key}"))?;
         validate_wal_entry(op_hex, &entry).with_context(|| format!("validate WAL entry {key}"))?;
         Ok(Some(entry))
+    }
+
+    /// The entry of an operation as it is stored, for a caller that checks each
+    /// record that it uses. The inner error says that it cannot be decoded.
+    pub(super) fn unchecked_entry(
+        &self,
+        id: &OperationId,
+    ) -> Result<Option<Result<wal::WalEntry>>> {
+        let key = wal::wal_key(&id.hex());
+        let bytes = self.bucket.get(&key);
+        let bytes = bytes.with_context(|| format!("read WAL entry {key}"))?;
+        Ok(bytes.map(|bytes| wal::WalEntry::decode(&bytes)))
     }
 
     /// Read one operation's WAL entry out of the bucket.
@@ -825,17 +828,42 @@ impl Repository {
     /// the repo has not applied. Both are the same walk; a warm boot stops at
     /// the first ancestor it already has.
     pub(super) fn recover_from_bucket(&self) -> Result<()> {
+        self.with_newest_checkpoint(|| self.recover_above_checkpoint())
+    }
+
+    /// Run `read` with the checkpoint that the bucket names, and again if another
+    /// host put a newer one there while it ran: the entries that `read` needs may
+    /// be gone, and the newer checkpoint has what they held.
+    pub(super) fn with_newest_checkpoint<T>(&self, read: impl Fn() -> Result<T>) -> Result<T> {
+        self.load_new_checkpoint()?;
+        loop {
+            match read() {
+                Err(error) if self.load_new_checkpoint()? => tracing::info!(
+                    error = format!("{error:#}"),
+                    "the bucket was compacted while this host read it; reading it again"
+                ),
+                result => return result,
+            }
+        }
+    }
+
+    fn recover_above_checkpoint(&self) -> Result<()> {
         let started = Instant::now();
         let mut local = self.read_heads_metadata()?;
         let mut replay = BootReplay::default();
 
-        if let Some(payload) = self.load_new_checkpoint()? {
+        if let Some(manifest) = self.catalog.checkpoint().manifest() {
             replay.checkpoint_loaded = true;
             // A stale disk may be behind the oldest remaining WAL entry.
             // Never rewind a warm repo that already reached this checkpoint.
             let incomplete_bootstrap = self.bootstrapped || self.has_unretired_bootstrap_heads()?;
-            if incomplete_bootstrap || payload.version > local.version {
-                self.restore_from_checkpoint(&payload)?;
+            if incomplete_bootstrap || manifest.version > local.version {
+                self.set_op_heads_exact(&manifest.op_heads)?;
+                self.clear_bootstrap_heads()?;
+                self.write_heads_metadata(&HeadsMetadata {
+                    version: manifest.version,
+                    workspace_heads: manifest.workspace_heads.clone(),
+                })?;
                 local = self.read_heads_metadata()?;
             }
         }

@@ -204,3 +204,22 @@ fn a_damaged_shard_is_written_again() {
         Ok(b"fresh".to_vec())
     );
 }
+
+/// Each workspace starts on what the one before it landed, so each shard is
+/// below all later workspaces. An open still reads it once.
+#[test]
+fn an_open_reads_each_shard_once() {
+    let requests = |lands: usize| {
+        let host = Host::new();
+        let repo = host.start();
+        let mut landed = None;
+        for number in 0..lands {
+            let (name, bytes) = (format!("agent-{number}"), [number as u8]);
+            let saved = snapshot_on(&repo, &name, landed.as_deref(), "note", &bytes).unwrap();
+            landed = Some(land(&repo, &saved));
+        }
+        bucket_requests(&host.start_on_new_disk().unwrap())
+    };
+    let [first, second, third] = [5, 10, 15].map(requests);
+    assert_eq!(second - first, third - second);
+}

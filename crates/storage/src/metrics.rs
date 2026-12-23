@@ -91,6 +91,7 @@ struct Inner {
     compaction_duration: Histograms<1>,
     compaction_packed: Counter,
     untrusted_caches: Counter,
+    compaction_last: Gauge<f64, AtomicU64>,
     lock_wait: Histograms<1>,
     lock_hold: Histograms<1>,
 
@@ -115,6 +116,8 @@ struct SampledGauges {
     cache_used_bytes: Gauge,
     damaged_caches: Gauge,
     repositories_behind: Gauges<1>,
+    uncompacted_entries: Gauge,
+    uncompacted_bytes: Gauge,
 }
 
 /// Values that another part of the host already owns, read at scrape time
@@ -129,6 +132,10 @@ pub struct HostSample {
     pub cache_used_bytes: u64,
     pub damaged_caches: usize,
     pub repositories_behind: RepositoriesBehind,
+    /// Of the open repository that has the most.
+    pub uncompacted_entries: usize,
+    /// Also of the one that has the most, which can be another one.
+    pub uncompacted_bytes: u64,
 }
 
 /// How many open repositories take no writes, by the cause. Each can still
@@ -189,6 +196,16 @@ impl Default for Metrics {
                 "repositories_behind",
                 "Open repositories that have not applied the last index of the bucket",
                 Family::default(),
+            ),
+            uncompacted_entries: gauge(
+                r,
+                "uncompacted_entries",
+                "Published WAL entries after the last checkpoint, in the open repository with most",
+            ),
+            uncompacted_bytes: gauge(
+                r,
+                "uncompacted_bytes",
+                "Uncompressed bytes of such entries, in the open repository with most",
             ),
         };
 
@@ -323,6 +340,12 @@ impl Default for Metrics {
                 "compaction_duration_seconds",
                 "Compactions by outcome",
             ),
+            compaction_last: register(
+                r,
+                "compaction_last_duration_seconds",
+                "Time of the last compaction of this host that succeeded",
+                Gauge::default(),
+            ),
             compaction_packed: register(
                 r,
                 "compaction_packed_objects",
@@ -421,6 +444,12 @@ impl Metrics {
             .set(sample.staged_bytes_limit as i64);
         gauges.cache_used_bytes.set(sample.cache_used_bytes as i64);
         gauges.damaged_caches.set(sample.damaged_caches as i64);
+        gauges
+            .uncompacted_entries
+            .set(sample.uncompacted_entries as i64);
+        gauges
+            .uncompacted_bytes
+            .set(sample.uncompacted_bytes as i64);
         let RepositoriesBehind {
             behind,
             blocked,
@@ -549,6 +578,9 @@ impl Metrics {
 
     /// `packed_objects` is `None` when the compaction failed.
     pub fn compacted(&self, packed_objects: Option<usize>, elapsed: Duration) {
+        if packed_objects.is_some() {
+            self.0.compaction_last.set(elapsed.as_secs_f64());
+        }
         let outcome = if packed_objects.is_some() {
             "ok"
         } else {
@@ -870,6 +902,8 @@ mod tests {
                 blocked: 7,
                 poisoned: 8,
             },
+            uncompacted_entries: 10,
+            uncompacted_bytes: 11,
         });
         for line in [
             "tandem_ready 1",
@@ -879,6 +913,8 @@ mod tests {
             "tandem_staged_bytes_limit 4",
             "tandem_cache_used_bytes 5",
             "tandem_damaged_caches 9",
+            "tandem_uncompacted_entries 10",
+            "tandem_uncompacted_bytes 11",
             "tandem_repositories_behind{state=\"behind\"} 6",
             "tandem_repositories_behind{state=\"blocked\"} 7",
             "tandem_repositories_behind{state=\"poisoned\"} 8",
@@ -910,7 +946,7 @@ mod tests {
     #[test]
     fn compaction_reports_outcome_and_packed_objects() {
         let metrics = Metrics::default();
-        metrics.compacted(Some(7), MS);
+        metrics.compacted(Some(7), 2 * MS);
         metrics.compacted(None, MS);
         let page = page(&metrics);
         assert_line(
@@ -922,6 +958,7 @@ mod tests {
             "tandem_compaction_duration_seconds_count{outcome=\"error\"} 1",
         );
         assert_line(&page, "tandem_compaction_packed_objects_total 7");
+        assert_line(&page, "tandem_compaction_last_duration_seconds 0.002");
     }
 
     #[test]

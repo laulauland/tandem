@@ -18,8 +18,12 @@ use std::collections::{HashMap, HashSet};
 
 use super::closure::{objects_in_trees, ObjectGraph as _, ObjectKey};
 use super::forge_api::{SHARD_KEY_PREFIX, WORKSPACE_KEY_PREFIX};
+use super::parallel::read_all;
 use super::record::{is_loss, missing};
 use super::{Repository, WorkspaceShard};
+
+/// A pointer is small, so the distance to the bucket is what its read costs.
+const POINTER_READERS: usize = 16;
 
 /// What the bucket has under the key of a shard.
 enum Shard {
@@ -156,7 +160,14 @@ impl Repository {
     /// Bring the commits at and below `head_hex` to the local store. Fails
     /// with an error for which [`is_loss`] is true if one of them is lost. A bad
     /// shard of a commit that is still here is written again.
-    pub(super) fn recover_workspace_commit_chain(&self, head_hex: &str) -> Result<()> {
+    ///
+    /// Nothing happens for the commits in `recovered`, and this adds its own when
+    /// it succeeds: workspaces share most of what is below them.
+    pub(super) fn recover_workspace_commit_chain(
+        &self,
+        head_hex: &str,
+        recovered: &mut HashSet<String>,
+    ) -> Result<()> {
         enum Step {
             Visit(String),
             Apply(String),
@@ -168,7 +179,7 @@ impl Repository {
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(hex) => {
-                    if !seen.insert(hex.clone()) {
+                    if recovered.contains(&hex) || !seen.insert(hex.clone()) {
                         continue;
                     }
                     let id = CommitId::new(
@@ -227,6 +238,7 @@ impl Repository {
                 );
             }
         }
+        recovered.extend(seen);
         Ok(())
     }
 
@@ -235,11 +247,12 @@ impl Repository {
     /// A workspace whose commits are lost stays listed and its use fails, but the
     /// repository opens. An error of the bucket itself still stops the opening.
     pub(super) fn recover_workspace_shards(&self) -> Result<()> {
+        let mut recovered = HashSet::new();
         for shard in self.stored_pointers()? {
             for commit in [&shard.commit_id, &shard.base_commit_id] {
                 if !commit.is_empty() {
-                    let recovered = self.recover_workspace_commit_chain(commit);
-                    unless_missing(recovered, &shard)?;
+                    let result = self.recover_workspace_commit_chain(commit, &mut recovered);
+                    unless_missing(result, &shard)?;
                 }
             }
             self.workspace_shards
@@ -250,10 +263,13 @@ impl Repository {
         Ok(())
     }
 
-    /// The commits that the workspace pointers name.
+    /// The commits that the workspaces of this host point to.
+    ///
+    /// Another host may have saved others since this one opened. Their shards
+    /// keep them: a compaction packs a workspace only to open faster.
     pub(super) fn workspace_commits(&self) -> Result<Vec<CommitId>> {
         let mut commits = Vec::new();
-        for shard in self.all_pointers()? {
+        for shard in self.all_workspace_shards()?.values() {
             for commit in [&shard.commit_id, &shard.base_commit_id] {
                 if !commit.is_empty() {
                     commits.push(CommitId::new(from_hex(commit)?));
@@ -266,7 +282,7 @@ impl Repository {
     /// Whether a workspace commit that can be restored is in no segment. A
     /// compaction does not help the others.
     pub(super) fn has_unpacked_workspace(&self) -> Result<bool> {
-        for shard in self.all_pointers()? {
+        for shard in self.all_workspace_shards()?.values() {
             if !shard.commit_id.is_empty() {
                 let id = CommitId::new(from_hex(&shard.commit_id)?);
                 if !self.is_packed(&(RecordKind::Commit, id.to_bytes()))
@@ -279,33 +295,21 @@ impl Repository {
         Ok(false)
     }
 
-    /// The workspace pointers in the bucket and those that this host serves.
-    fn all_pointers(&self) -> Result<Vec<WorkspaceShard>> {
-        let mut pointers = self.stored_pointers()?;
-        let in_memory = self
-            .workspace_shards
-            .lock()
-            .map_err(|e| anyhow!("workspace shards lock: {e}"))?;
-        pointers.extend(in_memory.values().cloned());
-        Ok(pointers)
-    }
-
     /// The readable workspace pointers in the bucket.
     fn stored_pointers(&self) -> Result<Vec<WorkspaceShard>> {
-        let keys = self
+        let mut keys = self
             .bucket
             .list_prefix(WORKSPACE_KEY_PREFIX)
             .context("list workspace shards in bucket")?;
-        let mut pointers = Vec::new();
-        for key in keys {
-            if !key.ends_with(".json") {
-                continue;
-            }
-            let bytes = self
-                .bucket
-                .get(&key)
+        keys.retain(|key| key.ends_with(".json"));
+        let stored = read_all(&keys, POINTER_READERS, |key| {
+            self.bucket
+                .get(key)
                 .with_context(|| format!("read workspace shard metadata {key}"))?
-                .ok_or_else(|| anyhow!("workspace shard metadata {key} disappeared"))?;
+                .ok_or_else(|| anyhow!("workspace shard metadata {key} disappeared"))
+        })?;
+        let mut pointers = Vec::new();
+        for (key, bytes) in keys.iter().zip(stored) {
             let shard = serde_json::from_slice(&bytes)
                 .map_err(anyhow::Error::from)
                 .and_then(|shard: WorkspaceShard| {

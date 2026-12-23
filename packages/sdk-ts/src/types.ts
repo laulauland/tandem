@@ -283,7 +283,7 @@ export interface CompactRequest {
 
 export interface CompactResponse {
   checkpointId: string;
-  newSegmentId?: string;
+  newSegmentIds: string[];
   packedObjects: number;
   packedRawBytes: number;
   packedCompressedBytes: number;

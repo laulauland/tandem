@@ -13,6 +13,10 @@ const HEADER_LEN: usize = 44;
 const MAX_RAW_LEN: usize = 128 * 1024 * 1024;
 const MIN_INDEX_ENTRY_LEN: usize = 1 + 4 + 8 + 4 + 4 + 16;
 const ZSTD_LEVEL: i32 = 3;
+/// What a segment holds before its last object. A reader gets a segment as a
+/// whole, and a writer has it in memory.
+const FULL_RAW_LEN: u64 = 16 * 1024 * 1024;
+const FULL_COUNT: usize = 50_000;
 
 pub fn segment_key(segment_id: &str) -> String {
     format!("segments/{segment_id}.seg")
@@ -35,7 +39,7 @@ fn blake2b_128(data: &[u8]) -> [u8; 16] {
     out
 }
 
-fn blake2b_256_hex(data: &[u8]) -> String {
+pub(crate) fn blake2b_256_hex(data: &[u8]) -> String {
     use blake2::Digest as _;
     let mut hasher = blake2::Blake2b512::new();
     hasher.update(data);
@@ -50,6 +54,7 @@ fn blake2b_256_hex(data: &[u8]) -> String {
 #[derive(Default)]
 pub struct SegmentBuilder {
     entries: BTreeMap<(u8, Vec<u8>), Vec<u8>>,
+    raw_bytes: u64,
 }
 
 impl SegmentBuilder {
@@ -58,11 +63,19 @@ impl SegmentBuilder {
     }
 
     pub fn insert(&mut self, kind: u8, id: Vec<u8>, data: Vec<u8>) {
-        self.entries.insert((kind, id), data);
+        self.raw_bytes += data.len() as u64;
+        if let Some(old) = self.entries.insert((kind, id), data) {
+            self.raw_bytes -= old.len() as u64;
+        }
     }
 
     pub fn contains(&self, kind: u8, id: &[u8]) -> bool {
         self.entries.contains_key(&(kind, id.to_vec()))
+    }
+
+    /// The kind and the id of each object.
+    pub fn keys(&self) -> impl Iterator<Item = &(u8, Vec<u8>)> {
+        self.entries.keys()
     }
 
     pub fn len(&self) -> usize {
@@ -73,12 +86,13 @@ impl SegmentBuilder {
         self.entries.is_empty()
     }
 
-    pub fn raw_bytes(&self) -> u64 {
-        self.entries.values().map(|data| data.len() as u64).sum()
+    /// Whether further objects belong in another segment.
+    pub fn is_full(&self) -> bool {
+        self.raw_bytes >= FULL_RAW_LEN || self.entries.len() >= FULL_COUNT
     }
 
     pub fn finish(self) -> Result<(String, Vec<u8>, u64)> {
-        let raw_bytes = self.raw_bytes();
+        let raw_bytes = self.raw_bytes;
         let entry_count =
             u32::try_from(self.entries.len()).context("segment has too many entries")?;
         let mut bytes = vec![0u8; HEADER_LEN];
@@ -387,7 +401,7 @@ mod tests {
             builder.insert(*kind, id.clone(), data.clone());
         }
         assert_eq!(builder.len(), 4);
-        assert_eq!(builder.raw_bytes(), expected_raw);
+        assert_eq!(builder.raw_bytes, expected_raw);
 
         let (id, bytes, raw_bytes) = builder.finish().unwrap();
         assert_eq!(raw_bytes, expected_raw);
@@ -429,7 +443,7 @@ mod tests {
         builder.insert(2, b"z".to_vec(), b"new".to_vec());
         builder.insert(1, b"a".to_vec(), b"a-data".to_vec());
         assert_eq!(builder.len(), 3);
-        assert_eq!(builder.raw_bytes(), 6 + 6 + 3);
+        assert_eq!(builder.raw_bytes, 6 + 6 + 3);
 
         let (_id, bytes, _) = builder.finish().unwrap();
         let reader = SegmentReader::open(bytes).unwrap();
@@ -438,6 +452,28 @@ mod tests {
             vec![(1u8, b"a".as_slice()), (1, b"b"), (2, b"z")]
         );
         assert_eq!(reader.get(2, b"z").unwrap().unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_segment_is_full_by_size_or_by_count() {
+        let half = vec![7; FULL_RAW_LEN as usize / 2];
+        let mut builder = SegmentBuilder::new();
+        builder.insert(1, b"a".to_vec(), half.clone());
+        builder.insert(1, b"b".to_vec(), half[1..].to_vec());
+        assert!(!builder.is_full());
+        // The same object again takes no more room.
+        builder.insert(1, b"b".to_vec(), half[1..].to_vec());
+        assert!(!builder.is_full());
+        builder.insert(1, b"b".to_vec(), half);
+        assert!(builder.is_full());
+
+        let mut builder = SegmentBuilder::new();
+        for number in 1..FULL_COUNT {
+            builder.insert(1, number.to_le_bytes().to_vec(), Vec::new());
+        }
+        assert!(!builder.is_full());
+        builder.insert(2, Vec::new(), Vec::new());
+        assert!(builder.is_full());
     }
 
     #[test]

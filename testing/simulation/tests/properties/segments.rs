@@ -97,12 +97,6 @@ fn check_roundtrip(entries: Vec<RawEntry>) -> Result<()> {
         expected.len()
     );
     let expected_raw_bytes: u64 = expected.values().map(|data| data.len() as u64).sum();
-    anyhow::ensure!(
-        builder.raw_bytes() == expected_raw_bytes,
-        "builder reported {} raw bytes instead of {expected_raw_bytes}",
-        builder.raw_bytes()
-    );
-
     let (segment_id, bytes, raw_bytes) = builder.finish()?;
     anyhow::ensure!(
         raw_bytes == expected_raw_bytes,

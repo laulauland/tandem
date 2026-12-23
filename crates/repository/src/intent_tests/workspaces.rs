@@ -195,7 +195,7 @@ fn recovery_writes_the_files_of_a_shard_before_it_reads_the_next() {
     let (file, _) = repo.write_object_sync("file", b"2").unwrap();
     bucket.forget_shard(&one);
 
-    let recover = || cold.recover_workspace_commit_chain(&two);
+    let recover = || cold.recover_workspace_commit_chain(&two, &mut Default::default());
     assert!(cold.get_object_sync("file", &file).is_err());
     let error = format!("{:#}", recover().unwrap_err());
     assert!(error.contains(&one), "{error}");

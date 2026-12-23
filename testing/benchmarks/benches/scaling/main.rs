@@ -16,6 +16,7 @@
 //! | `TANDEM_BENCH_FLEET_RATE` | operations/s across all writers (0 = closed loop) |
 //! | `TANDEM_BENCH_FLEET_SEED` | workload seed (42) |
 //! | `TANDEM_BENCH_PUBLISH_SECS` | time per publisher count (default 10) |
+//! | `TANDEM_BENCH_COMPACTION_LANDS` | history sizes (`100,400,1200`) |
 //! | `TANDEM_TEST_S3_BUCKET` | real bucket for the `s3` backend |
 //! | `TANDEM_BENCH_OUTPUT_DIR` | absolute output directory |
 //!
@@ -134,6 +135,20 @@ struct Host {
     command: Command,
     child: Child,
     bucket: Bucket,
+    bucket_spec: String,
+}
+
+fn serve(addr: &str, disk: &Path, bucket_spec: &str) -> Result<Command> {
+    let home = isolated_home(disk)?;
+    let mut command = Command::new(tandem_bin_path());
+    command
+        .args(["serve", "--auth", "none", "--listen", addr, "--repo"])
+        .arg(disk.join("cache"))
+        .args(["--bucket", bucket_spec])
+        .args(["--mirror-interval-secs", "0"]);
+    isolate_env(&mut command, &home);
+    command.stdout(Stdio::null());
+    Ok(command)
 }
 
 impl Drop for Host {
@@ -167,25 +182,19 @@ impl Host {
             other => bail!("unknown backend {other}"),
         };
         let disk = root.path().join("disk");
-        let home = isolated_home(&disk)?;
         let addr = free_addr()?;
-        let mut command = Command::new(tandem_bin_path());
-        command
-            .args(["serve", "--auth", "none", "--listen", &addr, "--repo"])
-            .arg(disk.join("cache"))
-            .args(["--bucket", &spec])
-            // The scenario decides when compaction runs, not a timer.
-            .args(["--compact-interval-secs", "0"])
-            .args(["--mirror-interval-secs", "0"]);
-        isolate_env(&mut command, &home);
-        command.stdout(Stdio::null());
+        let mut command = serve(&addr, &disk, &spec)?;
         if fleet {
+            // Compactions run when they are due, as on a real host.
             command
                 .env("TANDEM_STATE_DIR", disk.join("state"))
                 .args(["--log-level", "debug", "--log-format", "json"])
                 .stderr(fs::File::create(root.path().join("server.log"))?);
         } else {
-            command.args(["--log-level", "error"]).stderr(Stdio::null());
+            // The scenario decides when a compaction runs, not the host.
+            command
+                .args(["--compact-interval-secs", "0", "--log-level", "error"])
+                .stderr(Stdio::null());
         }
         let child = command.spawn()?;
         let mut host = Self {
@@ -198,9 +207,43 @@ impl Host {
             command,
             child,
             bucket,
+            bucket_spec: spec,
         };
         wait_for_server(&addr, &mut host.child)?;
         Ok(host)
+    }
+
+    /// How long another server with an empty disk needs, from its start to its
+    /// first answer about `repository`. `None`: more than a minute.
+    fn cold_open_ms(&self, repository: &str) -> Result<Option<f64>> {
+        let disk = TempDir::new()?;
+        let addr = free_addr()?;
+        let mut command = serve(&addr, disk.path(), &self.bucket_spec)?;
+        command
+            .args(["--compact-interval-secs", "0", "--log-level", "error"])
+            .stderr(Stdio::null());
+        let open = |child: &mut Child| -> Result<bool> {
+            wait_for_server(&addr, child)?;
+            let answer = self
+                .http
+                .get(format!("http://{addr}/repos/{repository}/api/bookmarks"))
+                .timeout(Duration::from_secs(60))
+                .send();
+            let answer = match answer {
+                Err(error) if error.is_timeout() => return Ok(false),
+                answer => answer?.error_for_status()?,
+            };
+            let bookmarks = answer.text()?;
+            ensure!(bookmarks.contains("\"main\""), "no `main`: {bookmarks}");
+            Ok(true)
+        };
+        let started = Instant::now();
+        let mut child = command.spawn()?;
+        let opened = open(&mut child);
+        let elapsed = started.elapsed().as_secs_f64() * 1e3;
+        let _ = child.kill();
+        let _ = child.wait();
+        opened.map(|in_time| in_time.then_some(elapsed))
     }
 
     fn version(&self) -> Result<String> {
@@ -740,16 +783,22 @@ fn compaction(host: &Host) -> Result<Value> {
     const FILES: usize = 100;
     const PUBLISHES: usize = 30;
     const PUBLISH_TIME: Duration = Duration::from_secs(30);
-    // With a distant bucket one compaction takes many seconds: it reads the
-    // workspace pointers one after the other, and each land here has its own
-    // workspace, like one agent per change.
+    // With a distant bucket the first compaction takes many seconds.
     let repeats = if host.bucket_rtt().is_zero() { 5 } else { 2 };
     let enough = |started: Instant, published: &Outcomes| {
         let count = published.latencies_ms.len();
         count >= PUBLISHES || (count >= 3 && started.elapsed() >= PUBLISH_TIME)
     };
+    let sizes = std::env::var("TANDEM_BENCH_COMPACTION_LANDS")
+        .unwrap_or_else(|_| "100,400,1200".into())
+        .split(',')
+        .map(|size| Ok(size.trim().parse()?))
+        .collect::<Result<Vec<usize>>>()
+        .context("TANDEM_BENCH_COMPACTION_LANDS")?;
+    // How long a compaction held the lock that publishes need.
+    let locked = || host.metric_sum("tandem_repository_lock_hold_seconds_sum", "\"compact\"");
     let mut rows = Vec::new();
-    for lands in [100usize, 400, 1_200] {
+    for lands in sizes {
         host.set_distance(false);
         let repo = host.create_repository(&format!("compact-{lands}"))?;
         repo.seed(FILES)?;
@@ -764,10 +813,14 @@ fn compaction(host: &Host) -> Result<Value> {
         let cost = |what: &str| -> Result<(CompactResponse, Value)> {
             let (before, _) = host.bucket_written()?;
             let traffic = host.bucket_requests();
+            let locked_before = locked()?;
             let (stats, elapsed) = timed(|| repo.compact()).with_context(|| what.to_string())?;
             let (after, _) = host.bucket_written()?;
             let detail = json!({
                 "ms": elapsed,
+                "repository_lock_ms": locked_before
+                    .zip(locked()?)
+                    .map(|(before, after)| (after - before) * 1e3),
                 "packed_objects": stats.packed_objects,
                 "swept_wal_entries": stats.swept_wal_entries,
                 "bucket_bytes": before.zip(after).map(|(a, b)| b.saturating_sub(a)),
@@ -777,6 +830,7 @@ fn compaction(host: &Host) -> Result<Value> {
             });
             Ok((stats, detail))
         };
+        let cold_open_before = host.cold_open_ms(&repo.name)?;
         let (_, first) = cost("first compaction")?;
         let mut idle = Vec::new();
         for _ in 0..repeats {
@@ -793,6 +847,8 @@ fn compaction(host: &Host) -> Result<Value> {
             repo.land(&commit)?;
             small.push(cost("small compaction")?.1);
         }
+
+        let cold_open_after = host.cold_open_ms(&repo.name)?;
 
         let mut quiet = Outcomes::default();
         let started = Instant::now();
@@ -829,6 +885,7 @@ fn compaction(host: &Host) -> Result<Value> {
             "first": first,
             "no_op": idle,
             "small": small,
+            "cold_open_ms": { "nothing_compacted": cold_open_before, "compacted": cold_open_after },
             "publish_quiet": latency(&quiet.latencies_ms),
             "publish_during_compaction": latency(&contended.latencies_ms),
             "publish_during_compaction_outcomes": contended,

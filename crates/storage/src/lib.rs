@@ -23,6 +23,7 @@ mod disk;
 mod measured;
 pub mod metrics;
 pub mod nvme_cache;
+pub mod runs;
 pub mod segments;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -642,6 +643,21 @@ impl ObjectStore for S3ObjectStore {
             Err(err) => Err(anyhow!("delete {key}: {err}")),
         }
     }
+
+    /// With as few requests as S3 allows: 1,000 keys each.
+    fn delete_all(&self, keys: &[String]) -> Result<()> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let locations: Vec<_> = keys
+            .iter()
+            .map(|key| self.location(key).map(Ok))
+            .collect::<Result<_>>()?;
+        let inner = self.inner.clone();
+        self.block_on(async move {
+            let deleted = inner.delete_stream(futures::stream::iter(locations).boxed());
+            deleted.try_for_each(|_| async { Ok(()) }).await
+        })
+        .context("delete keys")
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -699,6 +715,57 @@ mod tests {
                 "bucket_write_failed"
             );
         });
+    }
+
+    /// A compaction deletes hundreds of entries. One request for each would be
+    /// slower than the publishes that write them.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn many_s3_keys_are_deleted_with_one_request() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let answer = |body: &str| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                while !request.ends_with("</Delete>") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0].into());
+                }
+                let length = body.len();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+                request
+            };
+            let deleted = "<Deleted><Key>prefix/wal/a</Key></Deleted>";
+            let error = "<Error><Key>prefix/wal/b</Key><Code>AccessDenied</Code>\
+                         <Message>no</Message></Error>";
+            [
+                answer(&format!(
+                    "<DeleteResult>{deleted}<Deleted><Key>prefix/wal/b</Key></Deleted></DeleteResult>"
+                )),
+                answer(&format!("<DeleteResult>{deleted}{error}</DeleteResult>")),
+            ]
+        });
+        with_http_trace(|| {
+            let spec = format!("test/prefix?endpoint=http://{address}&anonymous=true");
+            let store = S3ObjectStore::open(&spec).unwrap();
+            let keys = ["wal/a".to_string(), "wal/b".to_string()];
+            store.delete_all(&keys).unwrap();
+            let error = store.delete_all(&keys).unwrap_err();
+            assert!(format!("{error:#}").contains("wal/b"), "{error:#}");
+            store.delete_all(&[]).unwrap();
+        });
+        for request in server.join().unwrap() {
+            for key in ["prefix/wal/a", "prefix/wal/b"] {
+                assert!(request.contains(&format!("<Key>{key}</Key>")), "{request}");
+            }
+        }
     }
 
     #[cfg(feature = "s3")]

@@ -37,13 +37,15 @@ use jj_tandem_protocol::hex::to_hex;
 
 /// What jj keeps for an operation in `op_links`.
 #[derive(Clone, PartialEq, prost::Message)]
-struct Link {
+pub(super) struct Link {
     #[prost(bytes = "vec", tag = "1")]
-    segment: Vec<u8>,
+    pub(super) segment: Vec<u8>,
     /// Set if the index also has the paths that each commit changes. The server
-    /// never turns that on.
+    /// never turns that on, but a user can in a workspace.
     #[prost(uint32, optional, tag = "2")]
     changed_paths_start: Option<u32>,
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub(super) changed_paths: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -137,7 +139,7 @@ impl CacheIndexStore {
         };
         let link = Link {
             segment,
-            changed_paths_start: None,
+            ..Link::default()
         };
         // The link comes last: it says that the index is there.
         write_bytes_overwrite(&self.link_path(operation), &link.encode_to_vec())

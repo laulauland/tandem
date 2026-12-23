@@ -137,7 +137,7 @@ impl Repository {
             .cloned())
     }
 
-    fn all_workspace_shards(&self) -> Result<BTreeMap<String, WorkspaceShard>> {
+    pub(super) fn all_workspace_shards(&self) -> Result<BTreeMap<String, WorkspaceShard>> {
         Ok(self
             .workspace_shards
             .lock()
@@ -461,7 +461,7 @@ impl Repository {
     ) -> Result<SnapshotResponse> {
         let actual = stored.as_ref().map_or(0, |shard| shard.shard_version);
         if let Some(shard) = stored {
-            self.recover_workspace_commit_chain(&shard.commit_id)?;
+            self.recover_workspace_commit_chain(&shard.commit_id, &mut Default::default())?;
             self.workspace_shards
                 .lock()
                 .map_err(|e| anyhow!("workspace shards lock: {e}"))?

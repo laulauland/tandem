@@ -5,9 +5,11 @@
 //! bytes.
 
 mod compactions;
+mod damaged_copies;
 mod gaps;
 mod groups;
 mod hosts;
+mod incremental;
 mod interleavings;
 mod old_checkpoints;
 mod old_records;
@@ -230,14 +232,31 @@ fn snapshot_on(
     Ok(snapshot.commit_id)
 }
 
-fn land(repo: &Repository, source: &str) -> String {
-    let request = LandRequest {
+fn land_request(source: &str) -> LandRequest {
+    LandRequest {
         source: source.to_owned(),
         target_bookmark: None,
         allow_conflicts: None,
         message: None,
-    };
-    repo.land_sync(request, &ADMIN).unwrap().landed_commit_id
+    }
+}
+
+fn land(repo: &Repository, source: &str) -> String {
+    let landed = repo.land_sync(land_request(source), &ADMIN);
+    landed.unwrap().landed_commit_id
+}
+
+/// The requests to the bucket since `repo` opened, and those of the opening.
+fn bucket_requests(repo: &Repository) -> u64 {
+    let page = repo
+        .metrics()
+        .render(jj_tandem_storage::metrics::HostSample::default());
+    let counts = page
+        .lines()
+        .filter(|line| line.starts_with("tandem_bucket_operation_duration_seconds_count"));
+    counts
+        .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum()
 }
 
 // ─── 1. Split upload across a restart ─────────────────────────────────────────
