@@ -372,6 +372,7 @@ fn heads_body(version: u64, heads: Vec<String>, own: &str) -> wire::HeadsBody {
         version,
         heads,
         workspace_heads: BTreeMap::from([(WORKSPACE.to_string(), own.to_string())]),
+        unseen_workspaces: Vec::new(),
     }
 }
 
@@ -589,6 +590,7 @@ fn heads(ids: &[OperationKey]) -> HeadsState {
         heads: ids.iter().map(|id| id.to_vec()).collect(),
         version: 1,
         workspace_heads: BTreeMap::new(),
+        unseen_workspaces: Vec::new(),
     }
 }
 

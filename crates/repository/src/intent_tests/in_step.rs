@@ -3,7 +3,9 @@
 
 use super::heads::set_bookmark;
 use super::*;
+use crate::settle::HeadChange;
 use crate::{CrashWindow, HostBusy, Lag, UpdateResult};
+use jj_lib::object_id::ObjectId as _;
 use jj_tandem_wal::{IndexObject, INDEX_KEY};
 
 #[test]
@@ -266,7 +268,13 @@ fn heads_that_are_merged_here_do_not_come_back_from_the_bucket() {
     }
     let divergent = repo.get_heads_sync().unwrap();
     assert_eq!(divergent.heads.len(), 2);
-    let merged = repo.settle_heads(&divergent.heads, &divergent.workspace_heads, &[]);
+    let heads = repo.op_head_ids().unwrap();
+    let merged = repo.settle_heads(&HeadChange {
+        before: &heads,
+        after: &heads,
+        arriving: &[],
+    });
+    let merged: Vec<_> = merged.iter().map(|head| head.hex()).collect();
     assert_eq!(merged.len(), 1);
     repo.set_op_heads_exact(&merged).unwrap();
     drop(repo);

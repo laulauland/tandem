@@ -118,19 +118,14 @@ fn heads_of_the_same_millisecond_have_one_order() {
         .collect();
     let mut expected = ids.clone();
     expected.sort();
-    for arriving in [&[][..], &expected[..1]] {
-        for _ in 0..20 {
-            let operations = ids
-                .iter()
-                .map(|id| pollster::block_on(repo.repo_loader.load_operation(id)).unwrap())
-                .collect();
-            let order = crate::order_op_heads(operations, arriving).unwrap();
-            let mut order: Vec<_> = order.iter().map(|op| op.id().clone()).collect();
-            if !arriving.is_empty() {
-                order.rotate_right(1);
-            }
-            assert_eq!(order, expected);
-        }
+    for _ in 0..20 {
+        let operations = ids
+            .iter()
+            .map(|id| pollster::block_on(repo.repo_loader.load_operation(id)).unwrap())
+            .collect();
+        let order = crate::order_op_heads(operations).unwrap();
+        let order: Vec<_> = order.iter().map(|op| op.id().clone()).collect();
+        assert_eq!(order, expected);
     }
 }
 

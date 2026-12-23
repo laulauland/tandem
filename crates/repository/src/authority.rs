@@ -33,21 +33,22 @@ impl Repository {
     ///
     /// The walk goes down from the heads, because that is the direction the
     /// answer lies in — an honest stale parent is an *ancestor* of a head, so
-    /// walking up from the parent would go further away from it.
-    /// [`Self::MAX_HISTORY_WALK`] is its end.
+    /// walking up from the parent would go further away from it. It stops at
+    /// what the bucket has below its heads: that was accepted before, however
+    /// far the workspace is behind. So only the operations of the present group
+    /// are read, and [`Self::MAX_HISTORY_WALK`] is the end also for these.
     fn check_parents_are_served_history(
         &self,
         new_op: &jj_lib::op_store::Operation,
         head_ids: &[OperationId],
-    ) -> std::result::Result<(), ScopeDenied> {
+    ) -> Result<()> {
         let op_store = self.repo_loader.op_store();
-        let root_operation_id = op_store.root_operation_id().clone();
-
-        let mut wanted: BTreeSet<&OperationId> = new_op
-            .parents
-            .iter()
-            .filter(|parent| **parent != root_operation_id && !head_ids.contains(parent))
-            .collect();
+        let mut wanted: BTreeSet<&OperationId> = BTreeSet::new();
+        for parent in &new_op.parents {
+            if !head_ids.contains(parent) && !self.is_operation_published(parent)? {
+                wanted.insert(parent);
+            }
+        }
         if wanted.is_empty() {
             return Ok(());
         }
@@ -68,17 +69,17 @@ impl Repository {
                 if wanted.is_empty() {
                     return Ok(());
                 }
-                if parent != root_operation_id && seen.insert(parent.clone()) {
+                if seen.insert(parent.clone()) && !self.is_operation_published(&parent)? {
                     frontier.push(parent);
                 }
             }
         }
 
         let unreachable = wanted.iter().next().expect("a wanted parent").hex();
-        Err(ScopeDenied(format!(
+        Err(anyhow::Error::new(ScopeDenied(format!(
             "this token may not publish an operation built on {unreachable} — \
              that operation is not part of the history this server serves"
-        )))
+        ))))
     }
 
     /// The view of the closest operation every one of `parents` descends from.

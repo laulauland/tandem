@@ -17,7 +17,6 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 
 use super::Repository;
-use jj_tandem_protocol::hex::from_hex;
 
 impl Repository {
     /// Put back a working-copy pointer a merge settled on a fresh clone's
@@ -38,9 +37,9 @@ impl Repository {
     ///
     /// ── Why ordering alone is not the fix ──
     ///
-    /// `order_op_heads` pins the arriving operation last, which settles the
+    /// `reconcile_op_heads` merges the arriving operation last, which settles the
     /// case where this server is the one merging and the leftover is what just
-    /// arrived. It cannot settle the other two. `reconcile_op_heads` is
+    /// arrived. It cannot settle the other two. It is
     /// best-effort and documented to leave heads unmerged when it cannot order
     /// or merge them; the leftover then survives as a sibling head, and the
     /// next merge — this server's, with some *other* operation arriving, or a
@@ -76,21 +75,8 @@ impl Repository {
 
         let settled_view = read_view(settled)?;
 
-        // The parents, and — for a parent that carries the settled view
-        // unchanged — that parent's parents too. `record_merged_parents` wraps
-        // a merge in an operation whose view is the merge's own, so the merged
-        // sides sit one step further back; without this the wrapper would be
-        // examined against a set of views that no longer holds the answer.
         let mut parent_views = Vec::new();
         for parent in pollster::block_on(settled.parents()).context("read parent operations")? {
-            if parent.view_id() == settled.view_id() {
-                for grandparent in
-                    pollster::block_on(parent.parents()).context("read grandparent operations")?
-                {
-                    let view = read_view(&grandparent)?;
-                    parent_views.push((grandparent, view));
-                }
-            }
             let view = read_view(&parent)?;
             parent_views.push((parent, view));
         }
@@ -237,33 +223,20 @@ impl Repository {
     /// Best effort, and deliberately so: it runs past the point of no return,
     /// where nothing may fail the publish. A head it cannot repair is served
     /// as it is, exactly as it would have been without this.
-    pub(super) fn repair_placeholder_merges(&self, heads: &[String]) -> Vec<String> {
-        let op_store = self.repo_loader.op_store().clone();
-        let mut settled: Vec<String> = heads.to_vec();
-        for (head_hex, settled) in heads.iter().zip(&mut settled) {
-            let Ok(bytes) = from_hex(head_hex) else {
-                continue;
-            };
-            let op_id = OperationId::new(bytes);
-            let head = match pollster::block_on(op_store.read_operation(&op_id)) {
-                Ok(data) => {
-                    jj_lib::operation::Operation::new(op_store.clone(), op_id.clone(), data)
-                }
-                Err(err) => {
-                    tracing::warn!(op_id = %head_hex, error = %err, "cannot read a head to check it for a lost workspace");
-                    continue;
-                }
-            };
-            let repaired = match self.repair_merged_workspace_pointers(&head) {
-                Ok(Some(repaired)) => repaired,
-                Ok(None) => continue,
-                Err(err) => {
-                    tracing::warn!(op_id = %head_hex, error = %err, "could not restore a workspace a merge lost; serving the merge as it is");
-                    continue;
-                }
-            };
-            *settled = repaired.id().hex();
-        }
-        settled
+    pub(super) fn repair_placeholder_merges(&self, heads: &[OperationId]) -> Vec<OperationId> {
+        let repaired = |id: &OperationId| -> Result<Option<OperationId>> {
+            let head = pollster::block_on(self.repo_loader.load_operation(id))
+                .with_context(|| format!("read operation {}", id.hex()))?;
+            let repaired = self.repair_merged_workspace_pointers(&head)?;
+            Ok(repaired.map(|operation| operation.id().clone()))
+        };
+        let serve = |id: &OperationId| match repaired(id) {
+            Ok(repaired) => repaired.unwrap_or_else(|| id.clone()),
+            Err(error) => {
+                tracing::warn!(op_id = %id.hex(), error = %format!("{error:#}"), "could not look for a workspace that a merge lost; serving the head as it is");
+                id.clone()
+            }
+        };
+        heads.iter().map(serve).collect()
     }
 }

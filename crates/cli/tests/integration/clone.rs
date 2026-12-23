@@ -347,11 +347,11 @@ fn a_client_merging_a_leftover_in_cannot_hand_it_the_workspace() {
 /// The leftover survives the reconcile, and then the *server* merges it in, on
 /// somebody else's publish.
 ///
-/// `order_op_heads` pins the arriving operation last, so a leftover can never
-/// be the base of the merge its own publish triggers. That is the only merge
-/// the pin covers. Here the leftover is already sitting there when an unrelated
-/// workspace publishes: the arriving operation is that workspace's, the pin
-/// spends itself on it, and the leftover — oldest by a clock nobody checked —
+/// The server merges an arriving operation onto the settled heads, so a leftover
+/// can never be the base of the merge its own publish triggers. That is the only
+/// merge this order covers. Here the leftover is already a settled head when an
+/// unrelated workspace publishes: the settled heads are merged first, in the
+/// order of their clocks, and the leftover — oldest by a clock nobody checked —
 /// takes the base seat after all.
 #[test]
 fn a_leftover_merged_in_by_somebody_elses_publish_cannot_take_the_workspace() {

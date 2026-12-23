@@ -22,6 +22,7 @@ use super::lane::{
 };
 use super::places::PublishPlace;
 use super::restorable::RestorableHeads;
+use super::settle::HeadChange;
 use super::{CrashWindow, HeadsMetadata, HeadsState, HostBusy, Repository, RepositoryLockGuard};
 use jj_tandem_storage::metrics::PublishMetrics;
 use jj_tandem_storage::BucketUnavailable;
@@ -45,7 +46,9 @@ const SLOW_STEP: Duration = Duration::from_secs(10);
 pub(super) struct Draft {
     /// The version that the bucket has. The group commits the next one.
     pub version: u64,
-    /// Sorted.
+    /// The heads before the group.
+    before: Vec<OperationId>,
+    /// Sorted. At first `before`, and what only a workspace record names.
     heads: Vec<OperationId>,
     pub workspace_heads: BTreeMap<String, String>,
     /// The operations of this group, in the order of their plans.
@@ -72,6 +75,14 @@ impl Draft {
         self.heads.sort();
         self.heads.dedup();
         self.arriving.push(new);
+        self.repo = None;
+    }
+
+    /// Take in a head that only a workspace record names.
+    pub(super) fn add_lost(&mut self, lost: OperationId) {
+        self.heads.push(lost);
+        self.heads.sort();
+        self.heads.dedup();
         self.repo = None;
     }
 
@@ -373,6 +384,7 @@ impl Run<'_> {
                         version: draft.version,
                         heads: draft.heads.iter().map(|head| head.hex()).collect(),
                         workspace_heads: draft.workspace_heads,
+                        unseen_workspaces: Vec::new(),
                     })),
                 };
                 Ok(Event::Planned { changed })
@@ -382,7 +394,14 @@ impl Run<'_> {
                 let Progress::Planned(draft) = self.take_progress() else {
                     bail!("a group stores what it planned");
                 };
-                self.progress = Progress::Stored(self.repository.store_draft(draft)?);
+                let stored = self.repository.store_draft(draft);
+                if stored.is_err() {
+                    // A lost head may have become bad since the server read it.
+                    self.repository
+                        .lock_heads()?
+                        .take_if(|unseen| !unseen.lost.is_empty());
+                }
+                self.progress = Progress::Stored(stored?);
                 faults.stop_at(CrashWindow::AfterWalWrite)?;
                 Ok(Event::Stored)
             }
@@ -432,6 +451,7 @@ impl Run<'_> {
                     version: next.version,
                     heads: published.heads().to_vec(),
                     workspace_heads: next.workspace_heads,
+                    unseen_workspaces: Vec::new(),
                 }));
                 Ok(Event::Applied)
             }
@@ -462,9 +482,17 @@ impl Run<'_> {
             self.guard = Some(repository.begin_publish("publish")?);
         }
         let metadata = repository.read_heads_metadata()?;
+        let before = repository.op_head_ids()?;
+        let mut slot = repository.lock_heads()?;
+        let unseen = repository.unseen(&mut slot, &before, &metadata.workspace_heads)?;
+        let mut heads = [&before[..], &unseen.lost].concat();
+        drop(slot);
+        heads.sort();
+        heads.dedup();
         let mut draft = Draft {
             version: metadata.version,
-            heads: repository.op_head_ids()?,
+            before,
+            heads,
             workspace_heads: metadata.workspace_heads,
             arriving: Vec::new(),
             repo: None,
@@ -617,8 +645,13 @@ impl Repository {
                 .context("heads version exhausted")?,
             workspace_heads: draft.workspace_heads,
         };
-        let heads: Vec<String> = draft.heads.iter().map(|head| head.hex()).collect();
-        let settled = self.settle_heads(&heads, &next.workspace_heads, &draft.arriving);
+        let settled = self.settle_heads(&HeadChange {
+            before: &draft.before,
+            after: &draft.heads,
+            arriving: &draft.arriving,
+        });
+        let hex = |heads: &[OperationId]| heads.iter().map(|head| head.hex()).collect();
+        let (heads, settled): (Vec<String>, Vec<String>) = (hex(&draft.heads), hex(&settled));
         let stored = match self.faults.derived_head_wal_fault() {
             Some(error) if settled != heads => Err(error),
             _ => self.make_restorable(&settled),

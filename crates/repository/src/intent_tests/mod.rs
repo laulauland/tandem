@@ -2,10 +2,12 @@
 //! file holds the short names for the calls that build commits.
 
 mod concurrency;
+mod concurrent_saves;
 mod entries;
 mod heads;
 mod in_step;
 mod land;
+mod merge_differential;
 mod properties;
 mod workspace_properties;
 mod workspaces;
@@ -56,6 +58,13 @@ impl Bucket {
     /// Lose the commit `id` of a workspace.
     pub(super) fn forget_shard(&self, id: &str) {
         std::fs::remove_file(self.root.path().join("bucket/shards").join(id)).unwrap();
+    }
+
+    /// With 0, nobody can read the bucket.
+    pub(super) fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(self.root.path().join("bucket"), mode).unwrap();
     }
 
     pub(super) fn open(&self) -> TestRepo {

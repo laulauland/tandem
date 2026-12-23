@@ -865,6 +865,7 @@ async fn get_heads(State(server): State<Arc<Server>>) -> ApiResult<Response> {
             version: state.version,
             heads: state.heads,
             workspace_heads: state.workspace_heads,
+            unseen_workspaces: state.unseen_workspaces,
         },
     ))
 }
@@ -995,6 +996,7 @@ async fn update_heads(
             version: result.version,
             heads: result.heads.iter().map(|id| to_hex(id)).collect(),
             workspace_heads: result.workspace_heads,
+            unseen_workspaces: Vec::new(),
         },
     ))
 }

@@ -1,7 +1,6 @@
 //! TandemOpHeadsStore — jj-lib OpHeadsStore impl that routes head
 //! management to a remote tandem server over HTTP.
 
-use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,11 +13,9 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::*;
 use jj_lib::op_store::OperationId;
 use jj_lib::settings::UserSettings;
-use jj_tandem_jj::protos::simple_op_store::Operation;
-use prost::Message as _;
 
 use crate::env::env_flag_enabled;
-use crate::http_client::TandemClient;
+use crate::http_client::{HeadsState, TandemClient};
 use crate::repo_link;
 use crate::version_hint::VersionHint;
 
@@ -27,9 +24,6 @@ const CAS_BACKOFF_BASE_MS: u64 = 2;
 const CAS_BACKOFF_MAX_MS: u64 = 256;
 const BENCH_DISABLE_OPTIMISTIC_VERSION_ENV: &str =
     "TANDEM_BENCH_DISABLE_OPTIMISTIC_OP_HEAD_VERSION_CACHE";
-/// How far a head of a workspace is looked for behind the global one. Past it jj
-/// does the walk, and pays for it with a publish.
-const MAX_ANCESTOR_READS: usize = 1024;
 const VERSION_CACHE_FILE: &str = "heads_version_cache";
 
 /// OpHeadsStore implementation that proxies all reads/writes to a tandem server.
@@ -127,60 +121,21 @@ impl TandemOpHeadsStore {
             pending_updates: AtomicUsize::new(0),
         })
     }
-
-    /// Mostly from the local cache, where the history that others wrote is
-    /// already.
-    fn operation(&self, id: &[u8]) -> Option<Operation> {
-        let data = self.client.get_operation(id).ok()?;
-        Operation::decode(&*data).ok()
-    }
 }
 
 /// The heads that jj resolves when it loads the repository for a workspace.
 ///
-/// The head of the workspace is one of them, or else a command could load the
-/// repository at an operation that its working copy has not seen. It is left out
-/// only if the global head has seen it. jj would find that too: with two heads
-/// it asks for the heads again, walks their ancestors, and publishes the result.
-/// So a walk here costs no more reads than the one that it replaces, also for a
-/// client without a cache.
-fn heads_for_workspace(
-    mut heads: Vec<Vec<u8>>,
-    workspace_head: Option<&Vec<u8>>,
-    read: impl Fn(&[u8]) -> Option<Operation>,
-) -> Vec<OperationId> {
-    if let Some(workspace_head) = workspace_head.filter(|head| !heads.contains(head)) {
-        let is_seen = matches!(&heads[..], [only] if has_ancestor(only, workspace_head, read));
-        if !is_seen {
-            heads.push(workspace_head.clone());
-        }
-    }
+/// They have to have seen the head of the workspace, or else a command could
+/// load the repository at an operation that its working copy has not seen. The
+/// server says when they have not. In all other cases that head is left out: jj
+/// would find that too, but with two heads it asks for the heads again, walks
+/// their ancestors, and publishes the result.
+fn heads_for_workspace(state: HeadsState, workspace_id: &str) -> Vec<OperationId> {
+    let is_unseen = state.unseen_workspaces.iter().any(|id| id == workspace_id);
+    let own_head = state.workspace_heads.get(workspace_id);
+    let mut heads = state.heads;
+    heads.extend(own_head.filter(|_| is_unseen).cloned());
     heads.into_iter().map(OperationId::new).collect()
-}
-
-/// Whether `ancestor` is found behind the operation `id`. `false` can also mean
-/// that the search met its limit or an operation that it cannot read. It does
-/// not go on after that: a server that does not answer must not be asked for
-/// each sibling.
-///
-/// The search is by breadth, because the server names the heads of all
-/// workspaces as parents each time it merges.
-fn has_ancestor(id: &[u8], ancestor: &Vec<u8>, read: impl Fn(&[u8]) -> Option<Operation>) -> bool {
-    let mut seen = HashSet::new();
-    let mut pending = VecDeque::from([id.to_vec()]);
-    for _ in 0..MAX_ANCESTOR_READS {
-        let Some(id) = pending.pop_front() else { break };
-        let Some(operation) = read(&id) else { break };
-        if operation.parents.contains(ancestor) {
-            return true;
-        }
-        for parent in operation.parents {
-            if seen.insert(parent.clone()) {
-                pending.push_back(parent);
-            }
-        }
-    }
-    false
 }
 
 #[async_trait]
@@ -327,21 +282,16 @@ impl OpHeadsStore for TandemOpHeadsStore {
         self.version.observe(state.version);
         self.client.prefetch_history(&state, &self.workspace_id);
         let workspace_head_present = state.workspace_heads.contains_key(&self.workspace_id);
-        let effective_heads = heads_for_workspace(
-            state.heads.clone(),
-            state.workspace_heads.get(&self.workspace_id),
-            |id| self.operation(id),
-        );
         tracing::debug!(
             rpc_method = "getHeads",
             workspace_id = %self.workspace_id,
             server_heads = state.heads.len(),
             workspace_heads = state.workspace_heads.len(),
             workspace_head_present,
-            effective_heads = effective_heads.len(),
+            unseen_workspaces = state.unseen_workspaces.len(),
             "loaded op heads for workspace"
         );
-        Ok(effective_heads)
+        Ok(heads_for_workspace(state, &self.workspace_id))
     }
 
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {

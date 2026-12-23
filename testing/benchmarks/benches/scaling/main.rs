@@ -12,6 +12,7 @@
 //! | `TANDEM_BENCH_BUCKET_RTT_MS` | delay per bucket request for `latency` (default 20) |
 //! | `TANDEM_BENCH_FLEET_AGENTS` | writers (100) |
 //! | `TANDEM_BENCH_FLEET_DAEMONS` | writers that are `tandem daemon` processes (4); the others use HTTP |
+//! | `TANDEM_BENCH_FLEET_DAEMON_DIR` | place for the files of the daemons, on another disk than the server (beside the server) |
 //! | `TANDEM_BENCH_FLEET_IDLE_SECS` | time to measure connected daemons without work (20) |
 //! | `TANDEM_BENCH_FLEET_REPOS` | repositories sharing the host (1) |
 //! | `TANDEM_BENCH_FLEET_SECS` | measurement time (60) after one warm-up save per writer |

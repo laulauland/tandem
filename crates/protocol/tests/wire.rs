@@ -145,11 +145,13 @@ proptest! {
         version in any::<u64>(),
         heads in proptest::collection::vec("[0-9a-f]{0,32}", 0..8),
         workspaces in proptest::collection::vec(("[a-z]{1,8}", "[0-9a-f]{0,32}"), 0..8),
+        unseen_workspaces in proptest::collection::vec("[a-z]{1,8}", 0..4),
     ) {
         let body = HeadsBody {
             version,
             heads,
             workspace_heads: workspaces.into_iter().collect(),
+            unseen_workspaces,
         };
         let json = serde_json::to_vec(&body).unwrap();
         prop_assert_eq!(serde_json::from_slice::<HeadsBody>(&json).unwrap(), body);

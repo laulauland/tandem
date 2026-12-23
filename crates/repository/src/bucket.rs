@@ -733,7 +733,7 @@ impl Repository {
                     .map_err(|e| anyhow!("load operation head {head}: {e}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let heads: Vec<String> = super::order_op_heads(operations, &[])?
+        let heads: Vec<String> = super::order_op_heads(operations)?
             .iter()
             .map(|operation| operation.id().hex())
             .collect();

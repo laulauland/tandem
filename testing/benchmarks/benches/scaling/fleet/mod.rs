@@ -114,14 +114,14 @@ impl Agent {
         Ok(())
     }
 
-    fn start(host: &Host, cfg: Config, proxy: &str, agent: u64) -> Result<Self> {
+    fn start(host: &Host, cfg: Config, proxy: &str, places: &Path, agent: u64) -> Result<Self> {
         let repo = format!("fleet-{}", agent % cfg.repos);
         let name = format!("agent-{agent}");
         // Daemons repeat a refused request on their own. The proxy does it for
         // the HTTP agents.
         let daemon = if agent < cfg.daemons {
             let url = format!("{}/{repo}", host.origin);
-            Some(Daemon::start(&host.root.path().join(&name), &url, &name)?)
+            Some(Daemon::start(&places.join(&name), &url, &name)?)
         } else {
             None
         };
@@ -221,7 +221,12 @@ fn run_seed(host: &mut Host, cfg: Config) -> Result<Value> {
         // Dropping it would delete it from a real bucket.
         ManuallyDrop::new(host.create_repository(&format!("fleet-{repo}"))?).seed(1)?;
     }
-    let mut agents = start_agents(host, cfg, &proxy.origin)?;
+    // On a real fleet, the daemons do not write to the disk of the server.
+    let places = match std::env::var_os("TANDEM_BENCH_FLEET_DAEMON_DIR") {
+        Some(dir) => TempDir::new_in(dir)?,
+        None => TempDir::new_in(host.root.path())?,
+    };
+    let mut agents = start_agents(host, cfg, &proxy.origin, places.path())?;
     eprintln!("   {} agents, {} daemons", cfg.agents, cfg.daemons);
 
     host.set_distance(true);
@@ -276,14 +281,14 @@ fn run_seed(host: &mut Host, cfg: Config) -> Result<Value> {
     Ok(report)
 }
 
-fn start_agents(host: &Host, cfg: Config, proxy: &str) -> Result<Vec<Agent>> {
+fn start_agents(host: &Host, cfg: Config, proxy: &str, places: &Path) -> Result<Vec<Agent>> {
     let ids: Vec<_> = (0..cfg.agents).collect();
     let mut agents = Vec::new();
     for ids in ids.chunks(START_TOGETHER) {
         agents.extend(thread::scope(|scope| {
             let starts: Vec<_> = ids
                 .iter()
-                .map(|id| scope.spawn(move || Agent::start(host, cfg, proxy, *id)))
+                .map(|id| scope.spawn(move || Agent::start(host, cfg, proxy, places, *id)))
                 .collect();
             starts
                 .into_iter()

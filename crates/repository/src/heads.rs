@@ -51,7 +51,7 @@ impl Repository {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| anyhow!("load operation head: {e}"))?;
         let (repo, _) = pollster::block_on(self.repo_loader.merge_operations(
-            super::order_op_heads(operations, &[])?,
+            super::order_op_heads(operations)?,
             None,
             Some("reconcile divergent operations"),
             [],

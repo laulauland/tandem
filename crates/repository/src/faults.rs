@@ -402,8 +402,8 @@ impl FaultPoints {
     /// back as they are.
     ///
     /// This is not a hypothetical path. `settle_heads` returns the unmerged set
-    /// whenever it cannot read an operation, cannot walk the operation parents,
-    /// or cannot write the merge.
+    /// whenever it cannot read an operation, cannot merge the views, or cannot
+    /// write the merge.
     /// What the fault buys is the state that leaves behind: two sibling heads
     /// that outlive the publish that made them, and the next merge of them,
     /// wherever it happens, deciding a workspace's fate.

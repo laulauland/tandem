@@ -73,6 +73,8 @@ pub const STATUS_FILE: &str = "tandem-daemon.json";
 /// How often the writer role is renewed, as a fraction of its lifetime. Three
 /// renewals per lifetime means two may be lost before the role is.
 const RENEWALS_PER_TTL: u32 = 3;
+/// How many operations [`unchanged_tree_ancestor`] looks at.
+const MAX_ANCESTOR_READS: usize = 1024;
 
 /// How long to wait before subscribing again after the event stream drops.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
@@ -261,9 +263,13 @@ pub struct Daemon {
     status_path: PathBuf,
 }
 
-// Carried from 45b65022: a shortest shared ancestor is not an ancestry proof
-// when merges have shortcut parents. Only unchanged trees can use this
-// metadata-only fallback.
+/// Whether the working copy is only behind the repository, with nothing to
+/// update: `head` has seen the operation `checkout`, and the trees are equal.
+/// This is what `WorkingCopyFreshness::check_stale` calls fresh. But that one
+/// looks for the common ancestor, and while other workspaces save, its search
+/// ends at the root operation. This one ends at the checkout, which is near. A
+/// checkout that it does not find soon is left to the other one: it can be on
+/// a branch that `head` has not seen.
 fn unchanged_tree_ancestor(
     head: &jj_lib::operation::Operation,
     checkout: &jj_lib::op_store::OperationId,
@@ -272,17 +278,29 @@ fn unchanged_tree_ancestor(
     if !same_tree {
         return Ok(false);
     }
+    if head.id() == checkout {
+        return Ok(true);
+    }
     let mut frontier = std::collections::VecDeque::from([head.clone()]);
     let mut seen = BTreeSet::new();
-    while let Some(operation) = frontier.pop_front() {
-        if operation.id() == checkout {
+    for _ in 0..MAX_ANCESTOR_READS {
+        let Some(operation) = frontier.pop_front() else {
+            break;
+        };
+        if operation.parent_ids().contains(checkout) {
             return Ok(true);
         }
-        if !seen.insert(operation.id().clone()) {
-            continue;
-        }
-        for parent in operation.parents().block_on()? {
-            frontier.push_back(parent);
+        for parent in operation.parent_ids() {
+            if seen.insert(parent.clone()) {
+                let store = operation.op_store();
+                let data = store.read_operation(parent).block_on()?;
+                let parent = parent.clone();
+                frontier.push_back(jj_lib::operation::Operation::new(
+                    store.clone(),
+                    parent,
+                    data,
+                ));
+            }
         }
     }
     Ok(false)
@@ -543,23 +561,19 @@ impl Daemon {
             .get_commit(&wc_commit_id)
             .context("cannot load the working-copy commit")?;
 
-        let mut freshness =
-            WorkingCopyFreshness::check_stale(locked_ws.locked_wc(), &wc_commit, &repo)
+        let locked_wc = locked_ws.locked_wc();
+        let is_behind_only = unchanged_tree_ancestor(
+            repo.operation(),
+            locked_wc.old_operation_id(),
+            locked_wc.old_tree().tree_ids_and_labels() == wc_commit.tree().tree_ids_and_labels(),
+        )
+        .context("cannot verify the working copy's operation ancestry")?;
+        let freshness = match is_behind_only {
+            true => WorkingCopyFreshness::Fresh,
+            false => WorkingCopyFreshness::check_stale(locked_wc, &wc_commit, &repo)
                 .block_on()
-                .context("cannot tell whether the working copy is up to date")?;
-        if matches!(freshness, WorkingCopyFreshness::SiblingOperation) {
-            let locked_wc = locked_ws.locked_wc();
-            if unchanged_tree_ancestor(
-                repo.operation(),
-                locked_wc.old_operation_id(),
-                locked_wc.old_tree().tree_ids_and_labels()
-                    == wc_commit.tree().tree_ids_and_labels(),
-            )
-            .context("cannot verify the working copy's operation ancestry")?
-            {
-                freshness = WorkingCopyFreshness::Fresh;
-            }
-        }
+                .context("cannot tell whether the working copy is up to date")?,
+        };
         match freshness {
             WorkingCopyFreshness::Fresh => {}
             WorkingCopyFreshness::Updated(wc_operation) => {
@@ -1490,6 +1504,15 @@ mod tests {
         assert!(unchanged_tree_ancestor(&head, checkout.id(), true).unwrap());
         assert!(!unchanged_tree_ancestor(&head, checkout.id(), false).unwrap());
         assert!(!unchanged_tree_ancestor(&head, sibling.id(), true).unwrap());
+
+        // The last operation that the search reads is the limit.
+        let mut far = checkout.clone();
+        for _ in 0..MAX_ANCESTOR_READS {
+            far = write("save", vec![far.id().clone()]);
+        }
+        assert!(unchanged_tree_ancestor(&far, checkout.id(), true).unwrap());
+        let farther = write("save", vec![far.id().clone()]);
+        assert!(!unchanged_tree_ancestor(&farther, checkout.id(), true).unwrap());
     }
 
     #[test]

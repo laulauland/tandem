@@ -164,6 +164,12 @@ pub struct HeadsBody {
     /// Workspace name → hex-encoded operation id.
     #[serde(default)]
     pub workspace_heads: BTreeMap<String, String>,
+    /// Workspaces whose head `heads` have not seen, because the server cannot
+    /// read, merge or store it. Each has to add its own head itself. The heads of all other
+    /// workspaces are below `heads`. Only the answer to a read says this, not
+    /// the one to a publish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseen_workspaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

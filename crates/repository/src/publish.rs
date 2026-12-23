@@ -17,7 +17,6 @@
 
 use anyhow::{anyhow, bail, ensure, Result};
 use jj_lib::op_store::OperationId;
-use std::collections::BTreeMap;
 use std::sync::{MutexGuard, TryLockError};
 
 use super::lane::{Index, MAX_PLANS};
@@ -178,6 +177,8 @@ impl Repository {
             &index.op_heads,
             LocalHeads::InStep,
         )?;
+        // Another host wrote these records.
+        *self.lock_heads()? = None;
         self.read_heads_metadata()
     }
 
@@ -187,8 +188,12 @@ impl Repository {
     /// caller has held the lock from [`Self::begin_publish`] since before it.
     pub(super) fn apply_commit(&self, heads: &[String], next: &HeadsMetadata) -> Result<()> {
         self.faults.stop_at(CrashWindow::AfterIndexWrite)?;
-        let _reads = self.lock_heads()?;
+        let mut reads = self.lock_heads()?;
         self.set_op_heads_exact(heads)?;
+        // The plan had put them below the new heads.
+        if let Some(unseen) = reads.as_mut() {
+            unseen.lost.clear();
+        }
         self.faults.stop_at(CrashWindow::AfterLocalApply)?;
         // From here on an error would make the client repeat an operation that
         // has landed, and rewrite the same change: that is how a change ID
@@ -203,34 +208,6 @@ impl Repository {
         }
         self.set_local(LocalHeads::InStep)?;
         self.faults.stop_at(CrashWindow::AfterMetadataWrite)
-    }
-
-    /// The heads without divergence, as far as jj can merge them. Nothing is
-    /// published: the caller does that, with the operations that they replace.
-    pub(super) fn settle_heads(
-        &self,
-        heads: &[String],
-        workspace_heads: &BTreeMap<String, String>,
-        arriving: &[OperationId],
-    ) -> Vec<String> {
-        match self.reconcile_op_heads(heads, workspace_heads, arriving) {
-            // Whoever made the merge, a head that settled a workspace on the
-            // empty commit of an interrupted clone is repaired before it is
-            // served. See `repair_merged_workspace_pointers`.
-            Ok(settled) => self.repair_placeholder_merges(&settled),
-            // Several op heads are a state that every jj client resolves on its
-            // own. Some pairs cannot be merged at all: a workspace whose commits
-            // differ, one of them the root commit, needs a merge commit that the
-            // git backend refuses to write.
-            Err(error) => {
-                tracing::warn!(
-                    heads = heads.len(),
-                    error = %format!("{error:#}"),
-                    "could not merge divergent operation heads; leaving them unmerged"
-                );
-                heads.to_vec()
-            }
-        }
     }
 
     /// What the index holds after a write that gave no clear result. If it

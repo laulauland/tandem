@@ -9,7 +9,7 @@
 //! WAL entries below heads that the index named. An object on the local disk,
 //! or in an entry that no indexed operation reaches, proves nothing.
 
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use jj_lib::backend::{BackendError, CommitId, Tree, TreeId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::{OpStoreError, OperationId, OperationMetadata};
@@ -256,6 +256,28 @@ impl Repository {
         result.heads.sort();
         result.heads.dedup();
         Ok(result)
+    }
+
+    /// Fail if [`Self::make_restorable`] would not find all that `head` needs.
+    /// This writes nothing. It reads each new object, so it is for few operations.
+    pub(super) fn check_publishable(&self, head: &OperationId) -> Result<()> {
+        let slot = self.current_evidence()?;
+        let evidence = slot.as_ref().context("evidence was just built")?;
+        let repaired = evidence.unwritten.iter().cloned().collect();
+        let operations = self.operations_below(head, |id| self.is_covered(id, evidence))?;
+        for (operation, delta) in self.deltas(&operations, evidence)? {
+            if let Some(key) = delta.missing.first() {
+                return Err(self.why_missing(key));
+            }
+            self.checked_entry(operation.id(), Vec::new())?;
+            self.repairs_for(&delta.objects, evidence, &repaired)?;
+            // The walk above does not read files.
+            for key in delta.objects.iter().filter(|key| !self.is_packed(key)) {
+                let record = self.read_record(key)?.ok_or_else(|| missing(key))?;
+                ensure!(self.fits_an_entry(&record), "an object is too large");
+            }
+        }
+        Ok(())
     }
 
     /// What each of `operations`, which come parents first, adds to its
@@ -887,6 +909,21 @@ impl Repository {
             .iter()
             .map(|record| (record.kind, record.id.clone()))
             .collect();
+        let entry = self.checked_entry(id, objects)?;
+        Ok(Entry {
+            op_hex: hex,
+            entry,
+            keys,
+            reservation,
+        })
+    }
+
+    fn checked_entry(
+        &self,
+        id: &OperationId,
+        mut objects: Vec<wal::WalRecord>,
+    ) -> Result<wal::WalEntry> {
+        let hex = id.hex();
         let (tail, parents) = self.operation_records(&hex)?;
         objects.extend(tail);
         let entry = wal::WalEntry {
@@ -895,12 +932,7 @@ impl Repository {
             records: objects,
         };
         bucket::validate_wal_entry(&hex, &entry).context("check a WAL entry before its write")?;
-        Ok(Entry {
-            op_hex: hex,
-            entry,
-            keys,
-            reservation,
-        })
+        Ok(entry)
     }
 
     /// Write all `entries`, at the same time, and return the size of each. An

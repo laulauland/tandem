@@ -138,6 +138,8 @@ pub struct HeadsState {
     pub heads: Vec<Vec<u8>>,
     pub version: u64,
     pub workspace_heads: BTreeMap<String, Vec<u8>>,
+    /// See [`wire::HeadsBody::unseen_workspaces`].
+    pub unseen_workspaces: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1641,6 +1643,7 @@ fn heads_state_from_body(body: wire::HeadsBody) -> Result<HeadsState> {
         heads,
         version: body.version,
         workspace_heads,
+        unseen_workspaces: body.unseen_workspaces,
     })
 }
 
