@@ -24,6 +24,7 @@ mod measured;
 pub mod metrics;
 pub mod nvme_cache;
 pub mod runs;
+pub mod segment_cache;
 pub mod segments;
 
 use anyhow::{anyhow, bail, Context, Result};

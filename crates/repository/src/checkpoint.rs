@@ -461,8 +461,8 @@ impl Repository {
         let read = |kind: RecordKind, id: &[u8]| {
             let location = checkpoint.find(catalog_kind(kind), id);
             let location = location.with_context(|| format!("no segment has {}", to_hex(id)))?;
-            let segment = self.catalog.read_segment(location.segment)?;
-            let data = segment.get(catalog_kind(kind), id)?;
+            let segment = location.segment;
+            let data = self.catalog.fetch_from(segment, catalog_kind(kind), id)?;
             Ok::<_, anyhow::Error>(wal::WalRecord {
                 kind,
                 id: id.to_vec(),

@@ -365,7 +365,15 @@ fn storage_v2_compaction_gc_bounded_nvme_cache_and_o1_cold_recovery() {
         search.matches
     );
 
-    // The bounded 64 KiB NVMe cache must stay within its cap and evict.
+    // The bounded 64 KiB NVMe cache must stay within its cap and evict. What the
+    // host gets as an upload is in its cache of single objects.
+    let uploader =
+        TandemClient::connect_with_cache(&format!("http://{addr}/repos/monorepo"), &[], None, None)
+            .expect("connect to the cold server");
+    for file in 0..8 {
+        let bytes = [&landed_file_bytes(9, file)[..], b"more"].concat();
+        upsert_change(&uploader, "unused", &bytes);
+    }
     let after_reads_value = parse_json(
         &common::run_tandem_in(
             tmp.path(),
@@ -390,7 +398,7 @@ fn storage_v2_compaction_gc_bounded_nvme_cache_and_o1_cold_recovery() {
     );
     assert!(
         after_reads.nvme_cache_evictions > 0,
-        "expected bounded NVMe cache evictions after reading >64 KiB: {after_reads:?}"
+        "expected bounded NVMe cache evictions after writing >64 KiB: {after_reads:?}"
     );
 
     // Compaction is admin-only.

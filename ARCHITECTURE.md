@@ -24,7 +24,7 @@ disposable; a replacement fences the previous host and rebuilds from the bucket.
 | Repositories & history | S3-compatible bucket | Catalog, commits, workspace saves, checkpoints, and CI checks |
 | Local working files | Workspace disk | Owned by one active agent writer; saved snapshots are recoverable |
 | Client object cache | Disposable client disk | Shared by all workspaces of one OS user; see [client object cache](docs/operations.md#client-object-cache) |
-| Host cache | Disposable local disk | Per-repository cache plus bounded NVMe LRU object cache |
+| Host cache | Disposable local disk | Per-repository cache plus bounded NVMe LRU caches of objects and segments |
 | Host secrets & GitHub App key | `/etc/tandem` and `/var/lib/tandem` | Mode `0600` on host; never stored in the bucket |
 | Optional GitHub mirror | Tandem server | One-way push using host-side credentials |
 
@@ -241,6 +241,15 @@ files of the previous one again and adds what is new.
   publish can be in progress. Files that only the previous checkpoint needed are
   named in the manifest and go at the next compaction with GC, so a host that
   still opens the previous checkpoint finds them.
+- A host downloads a segment as a whole, one time for all readers, and reads
+  single objects from its local copy (`crates/storage/src/segment_cache.rs`).
+  Nobody syncs the copy, so its hash must give the segment ID when it arrives and
+  when a later process opens it, and the checksum of an object must be right at
+  each read. A copy that fails is deleted and downloaded again. For each
+  repository, at most 8 segments load at the same time, and the open indexes name
+  at most 250,000 objects (about 25 MB). The newest index stays open whatever its
+  size, and a segment that the disk limit has no room for stays in memory until
+  the next one like it.
 - When 128 entries or 64 MiB are not compacted, the repository asks its host for
   a compaction (`crates/repository/src/compaction_turns.rs`). The host does one
   at a time, and a timer finds the rest.

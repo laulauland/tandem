@@ -15,6 +15,7 @@ mod old_checkpoints;
 mod old_records;
 mod raw_objects;
 mod requests;
+mod segment_reads;
 mod uploads;
 mod workspaces;
 

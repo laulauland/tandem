@@ -617,9 +617,9 @@ impl Repository {
         object_store::check_access(self.bucket.as_ref())
     }
 
-    /// Local disk that the object cache of this repository uses.
+    /// Local disk that the caches of this repository use.
     pub fn cache_used_bytes(&self) -> u64 {
-        self.nvme.used_bytes()
+        self.nvme.used_bytes() + self.catalog.segments().used_bytes()
     }
 
     /// Make a newly provisioned repository recoverable before its catalog
@@ -853,20 +853,25 @@ impl Repository {
             );
         }
 
-        // The NVMe cache lives inside the disposable repo cache directory so
-        // wiping the local repo wipes the cache cleanly too.
+        // The caches live inside the disposable repo cache directory so
+        // wiping the local repo wipes them cleanly too. Each has a half of the
+        // limit.
         let nvme = Arc::new(
             jj_tandem_storage::nvme_cache::NvmeCache::open(
                 tandem_dir.join("nvme-cache"),
-                nvme_cache_max_bytes,
+                nvme_cache_max_bytes / 2,
                 host.metrics.cache(),
             )
             .context("open NVMe cache")?,
         );
-        let catalog = Arc::new(storage_v2::SegmentCatalog::new(
+        let segments = jj_tandem_storage::segment_cache::SegmentCache::open(
             bucket.clone(),
-            nvme.clone(),
-        ));
+            tandem_dir.join("segment-cache"),
+            nvme_cache_max_bytes / 2,
+            host.metrics.cache(),
+        )
+        .context("open segment cache")?;
+        let catalog = Arc::new(storage_v2::SegmentCatalog::new(segments, nvme.clone()));
         let factories = storage_v2::store_factories(catalog.clone(), host.directory);
         let loader = factories
             .load_repo(settings, &repo_dir)

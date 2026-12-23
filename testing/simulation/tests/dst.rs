@@ -801,6 +801,10 @@ fn storage_v2_compaction_gc_and_cold_recovery_preserve_all_reachable_bytes() -> 
         }
     }
 
+    // What this host writes itself is in the cache of single objects.
+    for seed in 90..94 {
+        cold.put_object_sync("file", &pseudo_random(16 * 1024, seed))?;
+    }
     let final_stats = cold.storage_stats_sync()?;
     assert!(
         final_stats.nvme_cache_used_bytes <= CACHE_LIMIT,
@@ -809,7 +813,7 @@ fn storage_v2_compaction_gc_and_cold_recovery_preserve_all_reachable_bytes() -> 
     );
     assert!(
         final_stats.nvme_cache_evictions > 0,
-        "reading all historical bytes through a 64 KiB cache must evict: {final_stats:?}"
+        "writing 64 KiB through a 64 KiB cache must evict: {final_stats:?}"
     );
     Ok(())
 }

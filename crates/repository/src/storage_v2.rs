@@ -2,7 +2,7 @@
 //!
 //! The newest checkpoint says in which segment each object is. A cold boot reads
 //! only that, and single objects come from the segments when something needs
-//! them, through a bounded cache on the disk.
+//! them, through a bounded cache of segments on the disk.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -34,8 +34,7 @@ use jj_tandem_jj::git_object::{self, Kind};
 use jj_tandem_jj::{proto_convert, protos};
 use jj_tandem_protocol::forge::StorageStatsResponse;
 use jj_tandem_storage::nvme_cache::NvmeCache;
-use jj_tandem_storage::segments::{segment_key, SegmentReader};
-use jj_tandem_storage::ObjectStore;
+use jj_tandem_storage::segment_cache::SegmentCache;
 use jj_tandem_wal as wal;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -151,7 +150,8 @@ pub(super) fn catalog_kind(kind: wal::RecordKind) -> u8 {
 
 /// Finds the objects of the installed checkpoint.
 pub struct SegmentCatalog {
-    bucket: Arc<dyn ObjectStore>,
+    segments: SegmentCache,
+    /// Objects that this host wrote. Packed ones come from `segments`.
     nvme: Arc<NvmeCache>,
     checkpoint: RwLock<Arc<Checkpoint>>,
 }
@@ -166,9 +166,9 @@ impl fmt::Debug for SegmentCatalog {
 }
 
 impl SegmentCatalog {
-    pub fn new(bucket: Arc<dyn ObjectStore>, nvme: Arc<NvmeCache>) -> Self {
+    pub fn new(segments: SegmentCache, nvme: Arc<NvmeCache>) -> Self {
         Self {
-            bucket,
+            segments,
             nvme,
             checkpoint: RwLock::default(),
         }
@@ -208,7 +208,7 @@ impl SegmentCatalog {
         self.checkpoint().id().map(str::to_owned)
     }
 
-    /// Give `visit` each packed object of these kinds, and read each segment once.
+    /// Give `visit` each packed object of these kinds, segment by segment.
     pub(super) fn visit(
         &self,
         kinds: &[wal::RecordKind],
@@ -224,53 +224,35 @@ impl SegmentCatalog {
             }
         }
         for (segment, objects) in by_segment {
-            let reader = self.read_segment(segment)?;
             for (kind, id) in objects {
-                let data = reader.get(catalog_kind(kind), &id)?.with_context(|| {
-                    format!("segment {segment} does not hold object {}", to_hex(&id))
-                })?;
+                let data = self
+                    .segments
+                    .get(segment, catalog_kind(kind), &id)?
+                    .with_context(|| {
+                        format!("segment {segment} does not hold object {}", to_hex(&id))
+                    })?;
                 visit(wal::WalRecord { kind, id, data })?;
             }
         }
         Ok(())
     }
 
+    /// The packed object, or `None` if no segment has it.
     pub fn fetch(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        match self.nvme.get(kind, id) {
-            Some(bytes) => Ok(Some(bytes)),
-            None => self.fetch_from_segment(kind, id),
+        match self.checkpoint().find(kind, id) {
+            Some(location) => self.fetch_from(location.segment, kind, id),
+            None => Ok(None),
         }
     }
 
-    pub(super) fn fetch_from_segment(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        let checkpoint = self.checkpoint();
-        let Some(location) = checkpoint.find(kind, id) else {
-            return Ok(None);
-        };
-        let segment_id = location.segment;
-        let data = self
-            .read_segment(segment_id)?
-            .get(kind, id)
-            .with_context(|| format!("read object kind={kind} from segment {segment_id}"))?;
-        if let Some(bytes) = &data {
-            self.nvme.put(kind, id, bytes);
-        }
-        Ok(data)
+    pub(super) fn fetch_from(&self, segment: &str, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.segments
+            .get(segment, kind, id)
+            .with_context(|| format!("read object kind={kind} from segment {segment}"))
     }
 
-    pub(super) fn read_segment(&self, id: &str) -> Result<SegmentReader> {
-        let key = segment_key(id);
-        let bytes = self
-            .bucket
-            .get(&key)
-            .with_context(|| format!("read segment {key}"))?
-            .ok_or_else(|| anyhow!("segment {key} is missing from the bucket"))?;
-        let reader = SegmentReader::open(bytes).with_context(|| format!("open segment {key}"))?;
-        anyhow::ensure!(
-            reader.segment_id() == id,
-            "segment content does not match {key}"
-        );
-        Ok(reader)
+    pub(super) fn segments(&self) -> &SegmentCache {
+        &self.segments
     }
 
     pub fn resolve_operation_prefix(&self, prefix: &HexPrefix) -> PrefixResolution<OperationId> {
@@ -476,11 +458,10 @@ impl DemandPagedBackend {
         if is_there() || self.inner.write_tree(RepoPath::root(), &tree).await? == *side {
             return Ok(());
         }
-        // The cache can have the record of an old segment, and a newer segment
-        // the original.
+        // The cache can have the tree as jj writes it, and a segment the original.
         let packed = self
             .catalog
-            .fetch_from_segment(KIND_TREE, side.as_bytes())
+            .fetch(KIND_TREE, side.as_bytes())
             .map_err(|err| Self::read_error("tree", side.hex(), err))?;
         if let Some(bytes) = packed {
             self.decode_tree_payload(side, &bytes).await?;
@@ -1088,7 +1069,8 @@ impl Repository {
 
     pub fn storage_stats_sync(&self) -> Result<StorageStatsResponse> {
         let replay = self.boot_replay();
-        let stats = self.nvme.stats();
+        let objects = self.nvme.stats();
+        let segments = self.catalog.segments().stats();
         Ok(StorageStatsResponse {
             backend: self.bucket.backend_name().to_string(),
             location: self.bucket.describe(),
@@ -1097,12 +1079,12 @@ impl Repository {
             segment_count: self.catalog.segment_count(),
             indexed_objects: self.catalog.indexed_objects(),
             replayed_entries: replay.entries,
-            nvme_cache_used_bytes: stats.used_bytes,
+            nvme_cache_used_bytes: objects.used_bytes + segments.used_bytes,
             nvme_cache_max_bytes: self.nvme_cache_max_bytes,
-            nvme_cache_entries: stats.entries,
-            nvme_cache_hits: stats.hits,
-            nvme_cache_misses: stats.misses,
-            nvme_cache_evictions: stats.evictions,
+            nvme_cache_entries: objects.entries + segments.entries,
+            nvme_cache_hits: objects.hits + segments.hits,
+            nvme_cache_misses: objects.misses + segments.misses,
+            nvme_cache_evictions: objects.evictions + segments.evictions,
         })
     }
 }
@@ -1119,7 +1101,7 @@ mod tests {
         DiffFileStatus, FileChange, FileChangeAction, NewCommitRequest, SnapshotRequest,
         TreeEntryKind,
     };
-    use jj_tandem_storage::segments::SegmentBuilder;
+    use jj_tandem_storage::segments::{segment_key, SegmentBuilder};
     use std::path::PathBuf;
 
     struct TestTempDir {
@@ -1441,8 +1423,7 @@ mod tests {
             .unwrap_or_default()
             .contains("+needle two"));
 
-        // Read a small object twice back-to-back to guarantee a cache hit, and
-        // touch enough large blobs to force bounded-cache eviction.
+        // Read a small object twice back-to-back to guarantee a cache hit.
         let _ = cold
             .read_file_sync(&third.commit_id, "src/note.txt")
             .expect("repeat note read one");
@@ -1453,6 +1434,11 @@ mod tests {
             .search_sync("workspace:ws", "needle", None, false, 10)
             .expect("second search");
 
+        // What this host writes itself is in the cache of single objects.
+        for seed in 200..204 {
+            cold.put_object_sync("file", &pseudo_random(16 * 1024, seed))
+                .expect("upload");
+        }
         let after = cold.storage_stats_sync().expect("stats after reads");
         assert!(
             after.nvme_cache_used_bytes <= cache_limit,

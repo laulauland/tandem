@@ -146,7 +146,7 @@ impl SegmentBuilder {
 }
 
 #[derive(Debug, Clone)]
-struct IndexEntry {
+pub(crate) struct IndexEntry {
     kind: u8,
     id: Vec<u8>,
     offset: u64,
@@ -155,9 +155,63 @@ struct IndexEntry {
     checksum: [u8; 16],
 }
 
+impl IndexEntry {
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub(crate) fn compressed_len(&self) -> usize {
+        self.compressed_len as usize
+    }
+
+    /// The object, from the contents of the whole segment.
+    pub(crate) fn read_from(&self, segment: &[u8]) -> Result<Vec<u8>> {
+        let offset = usize::try_from(self.offset).context("segment offset overflow")?;
+        let end = offset
+            .checked_add(self.compressed_len())
+            .context("segment entry bounds overflow")?;
+        let compressed = segment.get(offset..end);
+        self.decode(compressed.context("segment entry bounds outside file")?)
+    }
+
+    pub(crate) fn decode(&self, compressed: &[u8]) -> Result<Vec<u8>> {
+        let kind = self.kind;
+        let raw = zstd::bulk::decompress(compressed, self.raw_len as usize)
+            .with_context(|| format!("decompress segment entry kind={kind}"))?;
+        if raw.len() != self.raw_len as usize {
+            bail!(
+                "segment entry decompressed to {} bytes, expected {}",
+                raw.len(),
+                self.raw_len
+            );
+        }
+        if blake2b_128(&raw) != self.checksum {
+            bail!("segment entry checksum mismatch for kind={kind}");
+        }
+        Ok(raw)
+    }
+}
+
+/// Where each object of a segment is.
+pub(crate) struct SegmentIndex(Vec<IndexEntry>);
+
+impl SegmentIndex {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn find(&self, kind: u8, id: &[u8]) -> Option<&IndexEntry> {
+        let wanted = (kind, id);
+        let position = self
+            .0
+            .binary_search_by(|entry| (entry.kind, entry.id.as_slice()).cmp(&wanted));
+        Some(&self.0[position.ok()?])
+    }
+}
+
 pub struct SegmentReader {
     bytes: Vec<u8>,
-    entries: Vec<IndexEntry>,
+    index: SegmentIndex,
     segment_id: String,
 }
 
@@ -279,17 +333,21 @@ impl SegmentReader {
         let segment_id = blake2b_256_hex(&bytes);
         Ok(Self {
             bytes,
-            entries,
+            index: SegmentIndex(entries),
             segment_id,
         })
     }
 
+    pub(crate) fn into_parts(self) -> (Vec<u8>, SegmentIndex) {
+        (self.bytes, self.index)
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.index.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.0.is_empty()
     }
 
     pub fn segment_id(&self) -> &str {
@@ -297,45 +355,20 @@ impl SegmentReader {
     }
 
     pub fn get(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        let position = self
-            .entries
-            .binary_search_by(|entry| (entry.kind, entry.id.as_slice()).cmp(&(kind, id)));
-        let Ok(index) = position else {
-            return Ok(None);
-        };
-        let entry = &self.entries[index];
-        let offset = usize::try_from(entry.offset).context("segment offset overflow")?;
-        let end = offset
-            .checked_add(entry.compressed_len as usize)
-            .ok_or_else(|| anyhow::anyhow!("segment entry bounds overflow"))?;
-        let compressed = self
-            .bytes
-            .get(offset..end)
-            .ok_or_else(|| anyhow::anyhow!("segment entry bounds outside file"))?;
-        let raw = zstd::bulk::decompress(compressed, entry.raw_len as usize)
-            .with_context(|| format!("decompress segment entry kind={kind}"))?;
-        if raw.len() != entry.raw_len as usize {
-            bail!(
-                "segment entry decompressed to {} bytes, expected {}",
-                raw.len(),
-                entry.raw_len
-            );
-        }
-        if blake2b_128(&raw) != entry.checksum {
-            bail!("segment entry checksum mismatch for kind={kind}");
-        }
-        Ok(Some(raw))
+        let entry = self.index.find(kind, id);
+        entry.map(|entry| entry.read_from(&self.bytes)).transpose()
     }
 
     pub fn iter_keys(&self) -> impl Iterator<Item = (u8, &[u8])> {
-        self.entries
+        self.index
+            .0
             .iter()
             .map(|entry| (entry.kind, entry.id.as_slice()))
     }
 
     pub fn iter_entries(&self) -> Result<Vec<SegmentEntry>> {
-        let mut out = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
+        let mut out = Vec::with_capacity(self.index.0.len());
+        for entry in &self.index.0 {
             let data = self
                 .get(entry.kind, &entry.id)?
                 .ok_or_else(|| anyhow::anyhow!("segment index entry missing during iteration"))?;
@@ -433,6 +466,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
+        assert_eq!(reader.into_parts().1.len(), 4);
     }
 
     #[test]

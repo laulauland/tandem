@@ -239,7 +239,7 @@ impl Repository {
             let record = WalRecord { kind, id, data };
             Ok(self.replays(&record)?.then_some(record))
         };
-        let packed = self.catalog.fetch_from_segment(catalog_kind(*kind), id)?;
+        let packed = self.catalog.fetch(catalog_kind(*kind), id)?;
         let mut found = packed.map(sound).transpose()?.flatten();
         if found.is_none() {
             if let Some(Ok(entry)) = self.unchecked_entry(operation)? {

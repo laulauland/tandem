@@ -8,8 +8,9 @@ see the [self-hosting guide](self-hosting.md).
 
 Run one active native host under a service manager. The forge stores its catalog
 and published history in the bucket. Each repository has a disposable local
-repository cache plus a bounded local NVMe object cache
-(`TANDEM_NVME_CACHE_MAX_BYTES`, default 2 GiB); wiping it costs re-fetches, not
+repository cache plus bounded local NVMe caches
+(`TANDEM_NVME_CACHE_MAX_BYTES`, default 2 GiB: one half for objects that the host
+wrote, one half for segments of the bucket); wiping them costs re-fetches, not
 durability. Engines load independently with bounded recovery concurrency and
 stay resident up to a configurable cap, evicting idle engines as needed.
 
