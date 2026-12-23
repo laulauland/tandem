@@ -355,11 +355,14 @@ pub struct SetBookmarkRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LandRequest {
+    /// Every commit of this revision that the target lacks lands with it.
     pub source: String,
     #[serde(default)]
     pub target_bookmark: Option<String>,
+    /// Land even if the landed tip has conflicts.
     #[serde(default)]
     pub allow_conflicts: Option<bool>,
+    /// Description for the landed tip only.
     #[serde(default)]
     pub message: Option<String>,
 }

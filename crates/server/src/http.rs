@@ -3266,7 +3266,7 @@ mod forge_v2_tests {
             "first land failed: {}",
             String::from_utf8_lossy(&bytes)
         );
-        let landed: LandResponse = serde_json::from_slice(&bytes).unwrap();
+        let mut landed: LandResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(landed.target_bookmark, "main");
         assert!(!landed.has_conflict);
         assert!(landed.conflicted_paths.is_empty());
@@ -3296,6 +3296,37 @@ mod forge_v2_tests {
         let second_snapshot: SnapshotResponse = serde_json::from_slice(&bytes).unwrap();
         assert_ne!(second_snapshot.commit_id, first_snapshot.commit_id);
 
+        // Somebody else changes the file on main in the meantime.
+        for (path, body) in [
+            (
+                "/api/workspaces/agent-b/snapshot",
+                serde_json::json!({
+                    "baseRev": "main",
+                    "description": "other",
+                    "changes": [{
+                        "path": "hello.txt",
+                        "action": "upsert",
+                        "contentBase64": "b3RoZXIK"
+                    }]
+                }),
+            ),
+            (
+                "/api/land",
+                serde_json::json!({"source": "workspace:agent-b"}),
+            ),
+        ] {
+            let (status, _, bytes) = call(&app, Method::POST, path, json_body(body), None).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            if path == "/api/land" {
+                landed = serde_json::from_slice(&bytes).unwrap();
+            }
+        }
+
         let (status, _, bytes) = call(
             &app,
             Method::POST,
@@ -3322,7 +3353,7 @@ mod forge_v2_tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(&bytes[..], b"hello\n");
+        assert_eq!(&bytes[..], b"other\n");
         assert_eq!(headers[header::CONTENT_TYPE], wire::CONTENT_TYPE_OCTETS);
         assert_eq!(
             headers[wire::HEADER_COMMIT_ID],
@@ -3330,5 +3361,98 @@ mod forge_v2_tests {
         );
         assert!(headers.contains_key(wire::HEADER_FILE_ID));
         assert_eq!(headers[wire::HEADER_EXECUTABLE], "false");
+    }
+
+    async fn post(app: &Router, path: &str, body: serde_json::Value) -> serde_json::Value {
+        let (status, _, bytes) = call(app, Method::POST, path, json_body(body), None).await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Give each file these bytes, or delete it.
+    async fn save(
+        app: &Router,
+        workspace: &str,
+        files: &[(&str, Option<&str>)],
+    ) -> serde_json::Value {
+        use base64::Engine as _;
+        let change = |(path, bytes): &(&str, Option<&str>)| match bytes {
+            Some(bytes) => {
+                let content = base64::engine::general_purpose::STANDARD.encode(bytes);
+                serde_json::json!({"path": path, "action": "upsert", "contentBase64": content})
+            }
+            None => serde_json::json!({"path": path, "action": "delete"}),
+        };
+        let changes: Vec<_> = files.iter().map(change).collect();
+        let path = format!("/api/workspaces/{workspace}/snapshot");
+        post(app, &path, serde_json::json!({"changes": changes})).await
+    }
+
+    async fn land(app: &Router, workspace: &str) -> serde_json::Value {
+        let source = format!("workspace:{workspace}");
+        post(app, "/api/land", serde_json::json!({"source": source})).await
+    }
+
+    /// The bytes of a file on main, or nothing if it is not there.
+    async fn on_main(app: &Router, path: &str) -> Option<String> {
+        let uri = format!("/api/files/{path}?rev=main");
+        let (status, _, bytes) = call(app, Method::GET, &uri, Body::empty(), None).await;
+        match status {
+            StatusCode::NOT_FOUND => None,
+            _ => {
+                assert_eq!(status, StatusCode::OK, "{path}");
+                Some(String::from_utf8(bytes.to_vec()).unwrap())
+            }
+        }
+    }
+
+    /// The most frequent work of an agent: save, land, save, land, from one
+    /// workspace that stays where it is while others land too. Each round edits
+    /// one line again, undoes the edit of the round before, and deletes a file
+    /// that the round before added.
+    #[tokio::test]
+    async fn a_workspace_lands_again_after_each_save() {
+        let (_directory, app) = test_app();
+        let base = [("kept", Some("kept\n")), ("undone", Some("0\n"))];
+        save(&app, "base", &base).await;
+        land(&app, "base").await;
+        let on_base = serde_json::json!({"baseRev": "main", "changes": []});
+        post(&app, "/api/workspaces/agent/snapshot", on_base).await;
+
+        let mut change_ids = std::collections::HashSet::new();
+        for round in 1..=5 {
+            let other = format!("other-{round}");
+            save(&app, &other, &[(&other, Some(&other))]).await;
+            let edited = format!("round {round}\n\0");
+            let undone = if round % 2 == 0 { "0\n" } else { "1\n" };
+            let [own, last] = [round, round - 1].map(|round| format!("own-{round}"));
+            let mut files = vec![
+                ("edited", Some(&edited[..])),
+                ("undone", Some(undone)),
+                (&own, Some(&own)),
+            ];
+            if round > 1 {
+                files.push((&last, None));
+            }
+            let saved = save(&app, "agent", &files).await;
+            assert!(change_ids.insert(saved["changeId"].to_string()));
+            land(&app, &other).await;
+            let landed = land(&app, "agent").await;
+            assert_eq!(landed["hasConflict"], false);
+            assert_eq!(landed["changeId"], saved["changeId"]);
+            assert_ne!(landed["landedCommitId"], landed["previousCommitId"]);
+            let again = land(&app, "agent").await;
+            assert_eq!(again["landedCommitId"], landed["landedCommitId"]);
+            assert_eq!(again["headVersion"], landed["headVersion"]);
+
+            files.push(("kept", Some("kept\n")));
+            let others: Vec<_> = (1..=round).map(|round| format!("other-{round}")).collect();
+            files.extend(others.iter().map(|other| (&other[..], Some(&other[..]))));
+            for (path, expected) in files {
+                let actual = on_main(&app, path).await;
+                assert_eq!(actual.as_deref(), expected, "{path} after round {round}");
+            }
+        }
     }
 }

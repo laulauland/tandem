@@ -147,12 +147,12 @@ impl Default for Metrics {
             staged_bytes: gauge(
                 r,
                 "staged_bytes",
-                "Uploaded bytes that no publish has made durable",
+                "Uploaded or landing bytes that no publish has made durable",
             ),
             staged_bytes_limit: gauge(
                 r,
                 "staged_bytes_limit",
-                "Staged bytes at which uploads are refused",
+                "Staged bytes at which uploads and landings are refused",
             ),
             cache_used_bytes: gauge(
                 r,

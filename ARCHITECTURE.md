@@ -74,15 +74,25 @@ observe the bucket through a wrapper around the object store.
 
 Tree, log, diff, and search queries run server-side for sparse, read-only, and
 CI clients. Workspace saves stay isolated from shared bookmarks; `td land`
-merges onto a target bookmark with conflict and scope checks. CI checks survive
-commit rewrites, and optional GitHub mirroring pushes configured bookmarks one
-way from the server.
+rebases every commit that the target bookmark lacks onto it as `jj rebase` does,
+with conflict and scope checks on the result. A rebased commit names the commit
+it came from as a predecessor, so landing that one again changes nothing. The ID
+is only a record: the commit behind it may be gone. A workspace save over HTTP
+amends the commit of the workspace. If that commit is published, the save starts
+a new change on top of it, so the next land adds only what is new. A commit is
+published when an operation shows it, the commit that it landed as, or anything
+on top of it. CI checks survive commit rewrites, and optional GitHub mirroring
+pushes configured bookmarks one way from the server.
 
 ## Object storage and recovery
 
 The bucket stores compressed history segments, periodic checkpoints, and
 trailing write-ahead entries. Changes are persisted to the bucket before being
 acknowledged; the bounded local NVMe cache only accelerates reads.
+
+An operation that the server makes itself, such as a land, publishes only the
+objects it collected; a failed one leaves nothing behind. Client uploads wait in
+a separate buffer for their publish.
 
 On a cold start with an empty disk, the forge installs the latest checkpoint
 and replays only newer entries (or full history without a checkpoint).

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::storage_v2::KIND_OPERATION;
+use super::storage_v2::{raw_git_commit_parents, KIND_OPERATION};
 use super::{
     from_hex, head_ids_for_wire, to_hex, write_bytes_if_missing, HeadsMetadata, Repository,
     UpdateResult, RAW_GIT_COMMIT_MAGIC,
@@ -28,6 +28,7 @@ use super::{
 use jj_tandem_jj::ids::{self, is_root_operation_hex};
 use jj_tandem_storage::CasError;
 use jj_tandem_wal as wal;
+use prost::Message as _;
 
 pub(super) fn record_kind_for_object(kind: &str) -> Option<wal::RecordKind> {
     match kind {
@@ -39,7 +40,7 @@ pub(super) fn record_kind_for_object(kind: &str) -> Option<wal::RecordKind> {
     }
 }
 
-fn object_kind_for_record(kind: wal::RecordKind) -> Option<&'static str> {
+pub(super) fn object_kind_for_record(kind: wal::RecordKind) -> Option<&'static str> {
     match kind {
         wal::RecordKind::File => Some("file"),
         wal::RecordKind::Tree => Some("tree"),
@@ -108,12 +109,54 @@ pub(super) struct BootReplay {
 }
 
 /// How much decoded WAL the replay may hold between reading an entry and
-/// applying it. A WAL entry carries content, not just ids, so an unbounded
-/// cache means a cold boot holds the whole repository history in memory.
+/// applying it. Commits and views add up over a long history, so an unbounded
+/// cache means a cold boot holds all of them in memory.
 const REPLAY_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Entry bodies held between the read that discovers an operation's parents and
-/// the write that applies them.
+/// Files, symlinks and trees: what replay writes before any commit.
+fn is_content_record(kind: wal::RecordKind) -> bool {
+    kind != wal::RecordKind::Commit && object_kind_for_record(kind).is_some()
+}
+
+/// An entry without its contents, and without the room they took.
+fn without_contents(mut entry: wal::WalEntry) -> wal::WalEntry {
+    entry
+        .records
+        .retain(|record| !is_content_record(record.kind));
+    entry.records.shrink_to_fit();
+    entry
+}
+
+/// The commits among `records`, parents first. Entries are ordered by object
+/// ID or by time of upload, so a child may come before its parent.
+fn commits_parents_first(records: &[wal::WalRecord]) -> Result<Vec<&wal::WalRecord>> {
+    let mut commits = HashMap::new();
+    for record in records {
+        if record.kind == wal::RecordKind::Commit {
+            commits.insert(&record.id[..], (record, commit_parents(record)?));
+        }
+    }
+    jj_lib::dag_walk::topo_order_forward(
+        commits.values(),
+        |(record, _)| &record.id[..],
+        |(_, parents)| parents.iter().filter_map(|id| commits.get(&id[..])),
+        |(record, _)| anyhow!("commit {} is its own ancestor", to_hex(&record.id)),
+    )
+    .map(|commits| commits.into_iter().map(|(record, _)| *record).collect())
+}
+
+fn commit_parents(record: &wal::WalRecord) -> Result<Vec<Vec<u8>>> {
+    if let Some(raw) = record.data.strip_prefix(RAW_GIT_COMMIT_MAGIC) {
+        let parents = raw_git_commit_parents(raw);
+        return Ok(parents.into_iter().map(|id| id.to_bytes()).collect());
+    }
+    jj_tandem_jj::protos::simple_store::Commit::decode(&record.data[..])
+        .map(|commit| commit.parents)
+        .with_context(|| format!("decode commit {}", to_hex(&record.id)))
+}
+
+/// Entries held between the read that discovers an operation's parents and the
+/// write that applies it.
 ///
 /// The replay reads a child to learn its parents and applies it only after
 /// them, so every entry is read some time before it is needed. The deepest
@@ -129,7 +172,11 @@ struct ReplayCache {
 
 impl ReplayCache {
     fn size_of(entry: &wal::WalEntry) -> usize {
-        entry.records.iter().map(|record| record.data.len()).sum()
+        entry
+            .records
+            .iter()
+            .map(|record| std::mem::size_of_val(record) + record.id.len() + record.data.len())
+            .sum()
     }
 
     fn insert(&mut self, op_hex: String, entry: wal::WalEntry) {
@@ -144,13 +191,6 @@ impl ReplayCache {
                 self.bytes -= Self::size_of(&entry);
             }
         }
-    }
-
-    fn take(&mut self, op_hex: &str) -> Option<wal::WalEntry> {
-        let entry = self.entries.remove(op_hex)?;
-        self.bytes -= Self::size_of(&entry);
-        self.order.retain(|hex| hex != op_hex);
-        Some(entry)
     }
 }
 
@@ -228,7 +268,7 @@ impl Default for StagingBudget {
 }
 
 impl StagingBudget {
-    fn reserve(&self, bytes: usize) -> Result<()> {
+    pub(super) fn reserve(&self, bytes: usize) -> Result<()> {
         self.bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current
@@ -244,11 +284,12 @@ impl StagingBudget {
             })
     }
 
-    fn release(&self, bytes: usize) {
+    pub(super) fn release(&self, bytes: usize) {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    /// Bytes that uploads have staged on this host and no publish has stored.
+    /// Bytes on this host that no publish has stored yet: from uploads, and from
+    /// a land or bookmark change while it runs.
     pub fn used(&self) -> usize {
         self.bytes.load(Ordering::Acquire)
     }
@@ -309,6 +350,12 @@ const WAL_MAX_BYTES: usize = 64 * 1024 * 1024;
 const WAL_METADATA_RESERVE_BYTES: usize = 8 * 1024 * 1024;
 const PENDING_BLOBS_MAX_BYTES: usize = WAL_MAX_BYTES - WAL_METADATA_RESERVE_BYTES;
 
+/// What a record adds to a WAL entry: a kind byte, then the ID and the data,
+/// each behind a four-byte length.
+pub(super) fn encoded_record_len(record: &wal::WalRecord) -> usize {
+    1 + 4 + record.id.len() + 4 + record.data.len()
+}
+
 fn checked_wal_size(entry: &wal::WalEntry) -> Result<usize> {
     let encoded_len = entry.encoded_len()?;
     if encoded_len > WAL_MAX_BYTES {
@@ -323,8 +370,22 @@ impl PendingBlobs {
     #[cfg(test)]
     fn with_encoded_limit(host_budget: Arc<StagingBudget>, encoded_limit: usize) -> Self {
         let mut pending = Self::new(host_budget);
-        pending.encoded_limit = encoded_limit;
+        pending.set_encoded_limit(encoded_limit);
         pending
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_encoded_limit(&mut self, encoded_limit: usize) {
+        self.encoded_limit = encoded_limit;
+    }
+
+    pub(super) fn host_budget(&self) -> Arc<StagingBudget> {
+        self.host_budget.clone()
+    }
+
+    /// How many encoded bytes of objects one publish may carry.
+    pub(super) fn encoded_limit(&self) -> usize {
+        self.encoded_limit
     }
 
     /// Accept a newly written object. Fails once the buffer is over its cap.
@@ -333,10 +394,7 @@ impl PendingBlobs {
         if self.staged.contains(&key) {
             return Ok(());
         }
-        let encoded_bytes = 1usize
-            .checked_add(4 + record.id.len())
-            .and_then(|bytes| bytes.checked_add(4 + record.data.len()))
-            .context("staged WAL record size overflow")?;
+        let encoded_bytes = encoded_record_len(&record);
         if self
             .encoded_bytes
             .checked_add(encoded_bytes)
@@ -394,7 +452,7 @@ impl PendingBlobs {
             let key = (record_kind_key(record.kind), record.id.clone());
             if object_kind_for_record(record.kind).is_some() && self.staged.remove(&key) {
                 self.bytes -= record.data.len();
-                self.encoded_bytes -= 1 + 4 + record.id.len() + 4 + record.data.len();
+                self.encoded_bytes -= encoded_record_len(record);
                 self.host_budget.release(record.data.len());
             }
         }
@@ -641,6 +699,36 @@ impl Repository {
             return Ok(None);
         }
         Ok(Some(publish))
+    }
+
+    /// Write the WAL entry for an operation whose objects are all in `blobs`.
+    /// Objects that clients have staged are not touched.
+    pub(super) fn write_batch_wal_entry(
+        &self,
+        op_hex: &str,
+        blobs: Vec<wal::WalRecord>,
+    ) -> Result<()> {
+        for parent in self.operation_parent_hexes(op_hex)? {
+            self.ensure_wal_entry(&parent)
+                .with_context(|| format!("make parent of {op_hex} durable"))?;
+        }
+        let (tail, parents) = self.operation_records(op_hex)?;
+        let mut records = blobs;
+        records.extend(tail);
+        let entry = wal::WalEntry {
+            op_id: from_hex(op_hex)?,
+            parents,
+            records,
+        };
+        if !self.put_wal_entry(op_hex, &entry)? {
+            // The bucket client may have retried a put that did succeed. Any
+            // other entry under this key cannot be trusted to hold the blobs.
+            anyhow::ensure!(
+                self.fetch_wal_entry(op_hex)? == entry,
+                "the bucket already holds a different WAL entry for operation {op_hex}; retry"
+            );
+        }
+        Ok(())
     }
 
     /// Ancestor entries contain their view and operation, without staged blobs.
@@ -953,37 +1041,68 @@ impl Repository {
         }
     }
 
-    /// Write a WAL entry's contents into the local repo and make its operation
-    /// a head. Idempotent — everything it writes is content-addressed.
-    fn apply_wal_entry(&self, entry: &wal::WalEntry) -> Result<()> {
-        for record in &entry.records {
-            match record.kind {
-                wal::RecordKind::Operation => {
-                    let path = self
-                        .op_store_path
-                        .join("operations")
-                        .join(to_hex(&record.id));
-                    write_bytes_if_missing(&path, &record.data)?;
-                }
-                wal::RecordKind::View => {
-                    let path = self.op_store_path.join("views").join(to_hex(&record.id));
-                    write_bytes_if_missing(&path, &record.data)?;
-                }
-                other => {
-                    let kind = object_kind_for_record(other)
-                        .ok_or_else(|| anyhow!("WAL record kind has no object kind"))?;
-                    let (id, _) = self
-                        .write_object_sync(kind, &record.data)
-                        .with_context(|| format!("replay {kind} object"))?;
-                    if id != record.id {
-                        bail!(
-                            "replayed {kind} object hashed to {} but WAL recorded {}",
-                            to_hex(&id),
-                            to_hex(&record.id)
-                        );
-                    }
-                }
+    /// Write the files, symlinks and trees of a WAL entry or workspace shard
+    /// into the local store. They may go in any order, before anything else.
+    pub(super) fn replay_contents(&self, records: &[wal::WalRecord]) -> Result<()> {
+        self.replay_objects(
+            records
+                .iter()
+                .filter(|record| is_content_record(record.kind)),
+        )
+    }
+
+    /// Write the contents of `entry`, and give back what is left to apply. One
+    /// entry can hold every file of the repository, so a caller that waits for
+    /// the parents of many entries must not hold them whole.
+    pub(super) fn replay_and_drop_contents(&self, entry: wal::WalEntry) -> Result<wal::WalEntry> {
+        self.replay_contents(&entry.records)?;
+        Ok(without_contents(entry))
+    }
+
+    /// Write the commits of a WAL entry or workspace shard.
+    ///
+    /// Writing a conflicted commit reads its trees. They may be in another
+    /// entry, even one of an operation that is no ancestor, so the contents of
+    /// everything in the same replay go first.
+    pub(super) fn replay_commits(&self, records: &[wal::WalRecord]) -> Result<()> {
+        self.replay_objects(commits_parents_first(records)?)
+    }
+
+    fn replay_objects<'a>(
+        &self,
+        records: impl IntoIterator<Item = &'a wal::WalRecord>,
+    ) -> Result<()> {
+        for record in records {
+            let Some(kind) = object_kind_for_record(record.kind) else {
+                continue;
+            };
+            let (id, _) = self
+                .write_object_sync(kind, &record.data)
+                .with_context(|| format!("replay {kind} object"))?;
+            if id != record.id {
+                bail!(
+                    "replayed {kind} object hashed to {} but WAL recorded {}",
+                    to_hex(&id),
+                    to_hex(&record.id)
+                );
             }
+        }
+        Ok(())
+    }
+
+    /// Write a WAL entry's commits, view and operation into the local repo and
+    /// make the operation a head. Its contents are there already. Idempotent —
+    /// everything it writes is content-addressed.
+    fn apply_wal_entry(&self, entry: &wal::WalEntry) -> Result<()> {
+        self.replay_commits(&entry.records)?;
+        for record in &entry.records {
+            let directory = match record.kind {
+                wal::RecordKind::Operation => "operations",
+                wal::RecordKind::View => "views",
+                _ => continue,
+            };
+            let path = self.op_store_path.join(directory).join(to_hex(&record.id));
+            write_bytes_if_missing(&path, &record.data)?;
         }
 
         let op_id = OperationId::new(entry.op_id.clone());
@@ -1066,99 +1185,111 @@ impl Repository {
         Ok(entry)
     }
 
-    /// Replay one op head and every ancestor the local repo is missing, parents
-    /// before children. Returns how many WAL entries it applied.
+    /// Replay `heads` and every ancestor the local repo is missing. Returns how
+    /// many WAL entries it applied.
     ///
     /// This is the mirror image of `ensure_wal_entry`: that walk makes an
-    /// operation's ancestry durable in the bucket, this one brings it back. The
-    /// ordering is not a nicety. A WAL entry carries only the blobs staged
-    /// since the previous publish, so the objects an operation makes reachable
-    /// are spread across its whole ancestry, and jj-lib walks the operation DAG
-    /// to the root the first time it builds an index over a repo with no index
-    /// segment. Applying a head without its ancestors gives a repo that answers
-    /// `getHeads` and fails everything else.
+    /// operation's ancestry durable in the bucket, this one brings it back. A
+    /// WAL entry carries only the blobs staged since the previous publish, so
+    /// the objects an operation makes reachable are spread across its whole
+    /// ancestry, and jj-lib walks the operation DAG to the root the first time
+    /// it builds an index over a repo with no index segment. Applying a head
+    /// without its ancestors gives a repo that answers `getHeads` and fails
+    /// everything else.
     ///
-    /// The head itself is always applied, even when its operation is already on
-    /// disk: that is exactly the crash window recovery exists for — the client
-    /// wrote the operation before asking for the head update, and only the head
-    /// pointer is missing.
-    fn replay_ancestry(&self, head_hex: &str) -> Result<usize> {
+    /// There are two passes, because a commit may need a tree that arrived with
+    /// a sibling operation. The walk writes the contents of each entry as it
+    /// finds it. Only then are commits and operations applied, parents before
+    /// children, so an operation on disk still means that everything below it
+    /// is there. Between the passes the cache holds entries without contents;
+    /// one that it evicted is read again.
+    ///
+    /// The heads themselves are always applied, even when their operation is
+    /// already on disk: that is exactly the crash window recovery exists for —
+    /// the client wrote the operation before asking for the head update, and
+    /// only the head pointer is missing.
+    fn replay_ancestry(&self, heads: &[&String]) -> Result<usize> {
         enum Step {
             Visit(String),
-            Apply(String),
+            Leave(String),
         }
 
         let mut seen: HashSet<String> = HashSet::new();
         let mut cache = ReplayCache::default();
-        let mut stack = vec![Step::Visit(head_hex.to_string())];
-        let mut applied = 0usize;
-
+        let mut parents_first: Vec<String> = Vec::new();
+        let mut stack: Vec<Step> = heads
+            .iter()
+            .rev()
+            .map(|head| Step::Visit(head.to_string()))
+            .collect();
         while let Some(step) = stack.pop() {
             match step {
                 Step::Visit(hex) => {
                     if is_root_operation_hex(&hex) || !seen.insert(hex.clone()) {
                         continue;
                     }
-                    if hex != head_hex && self.operation_is_replay_boundary(&hex)? {
+                    if !heads.contains(&&hex) && self.operation_is_replay_boundary(&hex)? {
                         continue;
                     }
                     let entry = self
-                        .fetch_wal_entry(&hex)
-                        .with_context(|| format!("replay the ancestry of op head {head_hex}"))?;
+                        .replay_and_drop_contents(self.fetch_wal_entry(&hex)?)
+                        .with_context(|| format!("replay the contents of WAL entry {hex}"))?;
                     let parents: Vec<String> = entry.parents.iter().map(|id| to_hex(id)).collect();
                     cache.insert(hex.clone(), entry);
-                    stack.push(Step::Apply(hex));
+                    stack.push(Step::Leave(hex));
                     for parent in parents {
                         stack.push(Step::Visit(parent));
                     }
                 }
-                Step::Apply(hex) => {
-                    let entry = match cache.take(&hex) {
-                        Some(entry) => entry,
-                        // Evicted while the walk was deeper in the history.
-                        None => self.fetch_wal_entry(&hex)?,
-                    };
-                    self.apply_wal_entry(&entry)
-                        .with_context(|| format!("apply WAL entry {hex}"))?;
-                    self.faults.hold_replay_apply_if_armed();
-                    if self.faults.take_replay_apply_failure() {
-                        anyhow::bail!("injected failure after applying replay entry {hex}");
-                    }
-                    applied += 1;
-                }
+                Step::Leave(hex) => parents_first.push(hex),
             }
         }
-        Ok(applied)
+
+        // Nothing is added from here on, so the order of eviction is no longer
+        // of use.
+        let mut entries = cache.entries;
+        for hex in &parents_first {
+            let entry = match entries.remove(hex) {
+                Some(entry) => entry,
+                None => self.fetch_wal_entry(hex)?,
+            };
+            self.apply_wal_entry(&entry)
+                .with_context(|| format!("apply WAL entry {hex}"))?;
+            self.faults.hold_replay_apply_if_armed();
+            if self.faults.take_replay_apply_failure() {
+                anyhow::bail!("injected failure after applying replay entry {hex}");
+            }
+        }
+        Ok(parents_first.len())
     }
 
     /// Rebuild every op head the index names that the local repo does not have,
-    /// with the ancestry behind it. Returns how many WAL entries were applied.
+    /// with the ancestry behind it. Returns how many heads were missing and how
+    /// many WAL entries were applied.
     ///
     /// Idempotent: everything a WAL entry carries is content-addressed, and
     /// making an operation a head twice is a no-op.
     fn replay_index_heads(&self, index: &wal::IndexObject) -> Result<(usize, usize)> {
         let local_heads: HashSet<String> = self.read_jj_op_heads()?.into_iter().collect();
-        let mut heads = 0usize;
-        let mut entries = 0usize;
-        for head in &index.op_heads {
-            if local_heads.contains(head) {
-                continue;
-            }
-            if is_root_operation_hex(head) {
-                // Synthetic roots need a head marker, but no operation/view
-                // files or WAL. This also anchors retirement of the boot's
-                // temporary init head when the indexed repository is empty.
-                pollster::block_on(
-                    self.op_heads_store
-                        .update_op_heads(&[], self.repo_loader.op_store().root_operation_id()),
-                )
-                .map_err(|e| anyhow!("materialize the indexed root operation: {e}"))?;
-            } else {
-                entries += self.replay_ancestry(head)?;
-            }
-            heads += 1;
+        let missing: Vec<&String> = index
+            .op_heads
+            .iter()
+            .filter(|head| !local_heads.contains(*head))
+            .collect();
+        if missing.iter().any(|head| is_root_operation_hex(head)) {
+            // Synthetic roots need a head marker, but no operation/view files
+            // or WAL. This also anchors retirement of the boot's temporary init
+            // head when the indexed repository is empty.
+            pollster::block_on(
+                self.op_heads_store
+                    .update_op_heads(&[], self.repo_loader.op_store().root_operation_id()),
+            )
+            .map_err(|e| anyhow!("materialize the indexed root operation: {e}"))?;
         }
-        Ok((heads, entries))
+        let entries = self
+            .replay_ancestry(&missing)
+            .context("replay the ancestry of the indexed op heads")?;
+        Ok((missing.len(), entries))
     }
 
     /// Take the bucket's index as local state: replay every op head it names,
@@ -1720,7 +1851,6 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message as _;
 
     fn valid_wal_entry() -> wal::WalEntry {
         let view = jj_tandem_jj::protos::simple_op_store::View::default().encode_to_vec();
@@ -1951,6 +2081,7 @@ mod tests {
 
         pending.committed(&published);
         assert_eq!(pending.bytes, 5);
+        assert_eq!(pending.encoded_bytes, 15);
         assert_eq!(pending.records, vec![blob(2, 5)]);
         assert_eq!(
             pending.staged,
@@ -1965,21 +2096,33 @@ mod tests {
     #[test]
     fn the_replay_cache_evicts_the_entry_it_needs_last() {
         let mut cache = ReplayCache::default();
-        let chunk = REPLAY_CACHE_MAX_BYTES / 2;
+        let half = REPLAY_CACHE_MAX_BYTES / 2 - ReplayCache::size_of(&entry(0, 0));
 
-        cache.insert("oldest".to_string(), entry(1, chunk));
-        cache.insert("middle".to_string(), entry(2, chunk));
-        cache.insert("newest".to_string(), entry(3, chunk));
+        cache.insert("oldest".to_string(), entry(1, half));
+        cache.insert("middle".to_string(), entry(2, half));
+        assert_eq!(cache.bytes, REPLAY_CACHE_MAX_BYTES);
+        assert_eq!(cache.entries.len(), 2, "two halves fit");
+        for (name, tag) in [("newer", 3), ("newest", 4)] {
+            cache.insert(name.to_string(), entry(tag, half));
+        }
 
-        assert!(
-            cache.take("oldest").is_none(),
-            "the entry applied last is the one to drop"
+        let mut kept: Vec<_> = cache.entries.keys().collect();
+        kept.sort();
+        assert_eq!(kept, ["newer", "newest"], "the oldest are applied last");
+        assert_eq!(
+            cache.bytes, REPLAY_CACHE_MAX_BYTES,
+            "an evicted entry must not still be charged"
         );
-        assert!(
-            cache.take("newest").is_some(),
-            "the entry applied next must survive"
+    }
+
+    #[test]
+    fn a_cached_entry_is_charged_for_records_ids_and_data() {
+        let mut entry = entry(0, 0);
+        entry.records = vec![blob(1, 10), blob(2, 20)];
+        assert_eq!(
+            ReplayCache::size_of(&entry),
+            2 * std::mem::size_of::<wal::WalRecord>() + 2 + 30
         );
-        assert!(cache.take("middle").is_some());
     }
 
     /// One entry larger than the whole budget must still be kept: dropping it
@@ -1988,27 +2131,64 @@ mod tests {
     fn the_replay_cache_keeps_an_oversized_entry() {
         let mut cache = ReplayCache::default();
         cache.insert("huge".to_string(), entry(1, REPLAY_CACHE_MAX_BYTES * 2));
-        assert!(cache.take("huge").is_some());
+        assert!(cache.entries.contains_key("huge"));
     }
 
-    /// Taking an entry has to give its bytes back, or a long replay slowly
-    /// evicts everything it is still holding.
+    /// The cache is charged for what it keeps, so what it drops must be free.
     #[test]
-    fn taking_an_entry_frees_its_budget() {
-        let mut cache = ReplayCache::default();
-        let chunk = REPLAY_CACHE_MAX_BYTES / 2;
+    fn an_entry_without_contents_holds_only_its_history() {
+        let mut full = entry(0, 10);
+        for tag in 1..=200 {
+            full.records.push(blob(tag, 10));
+        }
+        let mut commit = blob(201, 10);
+        commit.kind = wal::RecordKind::Commit;
+        full.records.push(commit.clone());
 
-        cache.insert("first".to_string(), entry(1, chunk));
-        assert!(cache.take("first").is_some());
-        assert_eq!(cache.bytes, 0, "a taken entry must not still be charged");
-        assert!(cache.order.is_empty(), "a taken entry must leave the queue");
+        let kept = without_contents(full);
+        assert_eq!(kept.records, vec![commit]);
+        assert!(kept.records.capacity() < 10, "{}", kept.records.capacity());
+    }
 
-        cache.insert("second".to_string(), entry(2, chunk));
-        cache.insert("third".to_string(), entry(3, chunk));
-        assert!(
-            cache.take("second").is_some(),
-            "two half-budget entries must both fit"
-        );
+    #[test]
+    fn commits_of_one_entry_replay_parents_first() {
+        let commit = |id: u8, parents: &[u8]| wal::WalRecord {
+            kind: wal::RecordKind::Commit,
+            id: vec![id],
+            data: jj_tandem_jj::protos::simple_store::Commit {
+                parents: parents.iter().map(|id| vec![*id]).collect(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        };
+        // Imported history is stored as Git has it.
+        let mut raw = commit(7, &[]);
+        raw.data = [
+            RAW_GIT_COMMIT_MAGIC,
+            b"tree 00\nparent 05\nauthor a\n\nparent 99\n",
+        ]
+        .concat();
+        // 9 is in no record: it came with an earlier entry.
+        let mut records = vec![
+            raw,
+            commit(5, &[3, 4]),
+            blob(8, 1),
+            commit(3, &[2]),
+            commit(4, &[2]),
+            commit(2, &[9]),
+        ];
+        for _ in 0..2 {
+            let order: Vec<_> = commits_parents_first(&records)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.id[0])
+                .collect();
+            assert_eq!(order.len(), 5);
+            assert_eq!((order[0], &order[3..]), (2, &[5, 7][..]), "{order:?}");
+            records.reverse();
+        }
+
+        commits_parents_first(&[commit(1, &[2]), commit(2, &[1])]).unwrap_err();
     }
 
     /// Restaging is not a new write. The objects were accepted already and the

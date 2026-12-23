@@ -40,7 +40,7 @@ const MAX_UNCOMPRESSED_WAL_BYTES: usize = 128 * 1024 * 1024;
 const CHECKSUM_LEN: usize = 16;
 const V2_HEADER_LEN: usize = MAGIC_V2.len() + CHECKSUM_LEN + 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecordKind {
     Operation,
     View,

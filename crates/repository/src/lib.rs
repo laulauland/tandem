@@ -6,12 +6,13 @@
 //! op-heads store; `.jj/repo/tandem/heads.json` stores tandem metadata only
 //! (CAS version + workspace head attribution).
 //!
-//! This file holds the state, the object and operation stores, and the heads
-//! logic. Siblings hold the rest: `bucket`
-//! is the durability half — WAL entries, the index object, and the recovery
+//! This file holds the state, the object and operation stores, and the update
+//! of the heads. Siblings hold the rest: `heads` reads the heads, `bucket` is
+//! the durability half — WAL entries, the index object, and the recovery
 //! that replays them — `repair` puts back a workspace a merge
-//! settled on an interrupted clone's placeholder, and `authority` enforces
-//! publish scope using the caller's already-authenticated identity.
+//! settled on an interrupted clone's placeholder, `intent` publishes the
+//! operations the server makes itself, `land` is one of them, and `authority`
+//! enforces publish scope using the caller's already-authenticated identity.
 
 mod prepared;
 pub use prepared::PreparedPublishError;
@@ -22,11 +23,17 @@ pub mod compat_v0_5;
 mod faults;
 mod forge_api;
 mod git_bundle;
+mod heads;
+mod intent;
+#[cfg(test)]
+mod intent_tests;
+mod land;
 mod mirror;
 pub mod object_transfer;
 mod repair;
 mod scope;
 pub mod storage_v2;
+mod trees;
 
 pub use faults::{CrashWindow, FaultPoints};
 pub use forge_api::WorkspaceShard;
@@ -124,6 +131,9 @@ pub struct Repository {
     faults: Arc<FaultPoints>,
     host: HostResources,
     lock: Mutex<()>,
+    /// Several op heads and the operation that merges them for readers. It is
+    /// never a head itself: see `load_head_repo`.
+    merged_heads: Mutex<Option<(Vec<OperationId>, OperationId)>>,
     /// Per-workspace locks so sharded workspace mutations never serialize on
     /// the global repository lock.
     workspace_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -689,6 +699,7 @@ impl Repository {
             faults,
             host,
             lock: Mutex::new(()),
+            merged_heads: Mutex::new(None),
             workspace_locks: Mutex::new(HashMap::new()),
             workspace_shards: Mutex::new(BTreeMap::new()),
             checks_lock: Mutex::new(()),
@@ -1904,6 +1915,9 @@ fn order_op_heads(
         (
             arriving.is_some_and(|id| op.id() == id),
             op.metadata().time.end.timestamp,
+            // The heads come out of a hash set. Without a last word, operations
+            // of one millisecond would merge in another order at every open.
+            op.id().clone(),
         )
     });
     Ok(heads)

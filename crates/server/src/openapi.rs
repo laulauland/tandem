@@ -1117,6 +1117,7 @@ const OPENAPI_JSON: &str = r##"{
                 "post": {
                     "operationId": "snapshotWorkspace",
                     "summary": "Snapshot files into a workspace",
+                    "description": "Amends the commit of the workspace. If that commit is published (it landed, or somebody published it or a commit on top of it), the snapshot becomes a new change on top of it, with a new change ID and the description of the request. A snapshot that changes nothing then keeps the commit.",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -1371,7 +1372,8 @@ const OPENAPI_JSON: &str = r##"{
             "/api/land": {
                 "post": {
                     "operationId": "landChange",
-                    "summary": "Land a workspace change onto a bookmark",
+                    "summary": "Land a revision, with every commit the bookmark lacks, onto a bookmark",
+                    "description": "Rebases each commit and keeps change IDs, authors and descriptions. A commit that landed before is left out, also when it was reverted since, and so is one that has nothing left to add. Every other commit is rebased whole, as jj rebase does it. Landing a revision the bookmark already contains succeeds and changes nothing. A conflicted bookmark is refused: set it to one commit first.",
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -2147,8 +2149,14 @@ const OPENAPI_JSON: &str = r##"{
                     "properties": {
                         "source": {"type": "string"},
                         "targetBookmark": {"type": ["string", "null"]},
-                        "allowConflicts": {"type": ["boolean", "null"]},
-                        "message": {"type": ["string", "null"]}
+                        "allowConflicts": {
+                            "type": ["boolean", "null"],
+                            "description": "Land even if the landed tip has conflicts. A conflict that a later commit of the stack resolves needs no permission."
+                        },
+                        "message": {
+                            "type": ["string", "null"],
+                            "description": "Description for the landed tip only."
+                        }
                     }
                 },
                 "LandResponse": {

@@ -293,8 +293,7 @@ impl Repository {
         &self,
         bookmarks: &[String],
     ) -> Result<BTreeMap<String, String>> {
-        let loaded = pollster::block_on(self.repo_loader.load_at_head(None))
-            .map_err(|e| anyhow!("load repository at head for mirror: {e}"))?;
+        let loaded = self.load_head_repo()?;
         let root_commit_id = self.store.root_commit_id().clone();
         let match_all = bookmarks.iter().any(|b| b == "*");
         let wanted: HashSet<&str> = bookmarks.iter().map(String::as_str).collect();

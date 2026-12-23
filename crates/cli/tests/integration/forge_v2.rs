@@ -575,16 +575,30 @@ fn sharded_workspace_concurrency_cold_recovery_and_land() {
         "scope refusal should name 403 and main:\n{denied_stderr}"
     );
 
-    // Admin lands agent-1 onto main.
-    let landed = harness.run(&[
-        "land",
-        "workspace:agent-1",
-        "--into",
-        "main",
-        "--server",
-        &harness.repo_url,
-    ]);
-    common::assert_ok(&landed, "admin land workspace:agent-1 onto main");
+    // Admin lands agent-1 onto main. To do it again changes nothing.
+    let land = || {
+        let landed = harness.run(&[
+            "land",
+            "workspace:agent-1",
+            "--into",
+            "main",
+            "--server",
+            &harness.repo_url,
+        ]);
+        common::assert_ok(&landed, "admin land workspace:agent-1 onto main");
+        let hint = common::stderr_str(&landed);
+        assert!(
+            hint.contains("hint: before you edit workspace agent-1 with td again, run `td new`"),
+            "{hint}"
+        );
+        common::stdout_str(&landed)
+    };
+    let landed = land();
+    let id = landed
+        .strip_prefix("landed ")
+        .and_then(|text| text.strip_suffix(" onto main\n"))
+        .expect(&landed);
+    assert_eq!(land(), format!("already landed: main stays at {id}\n"));
 
     let landed_dir = harness.tmp.path().join("landed-main");
     let checkout = harness.run(&[

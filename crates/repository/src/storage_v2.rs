@@ -414,7 +414,7 @@ impl DemandPagedBackend {
     }
 }
 
-fn raw_git_commit_parents(raw: &[u8]) -> Vec<CommitId> {
+pub(super) fn raw_git_commit_parents(raw: &[u8]) -> Vec<CommitId> {
     raw.split(|&byte| byte == b'\n')
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.strip_prefix(b"parent "))
@@ -600,6 +600,14 @@ impl Backend for DemandPagedBackend {
         contents: Commit,
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
+        if !contents.root_tree.is_resolved() {
+            // Git stores a conflicted commit under a tree that copies the
+            // entries of the first side, and the inner backend looks for that
+            // side only on local disk. It may still be only in the bucket.
+            let side = contents.root_tree.first();
+            let tree = self.read_tree(RepoPath::root(), side).await?;
+            self.inner.write_tree(RepoPath::root(), &tree).await?;
+        }
         let (id, stored) = self.inner.write_commit(contents, sign_with).await?;
         let encoded = proto_convert::commit_to_proto(&stored).encode_to_vec();
         self.catalog.nvme.put(KIND_COMMIT, id.as_bytes(), &encoded);
@@ -1274,8 +1282,7 @@ impl Repository {
             new_segment_id = Some(segment_id);
         }
 
-        pollster::block_on(self.repo_loader.load_at_head(None))
-            .map_err(|e| anyhow!("load repository at head for compaction: {e}"))?;
+        self.load_head_repo()?;
         let jj_index_files = collect_index_files(&self.repo_dir.join("index"))?;
 
         let mut segment_object_map: BTreeMap<(u8, Vec<u8>), String> = BTreeMap::new();

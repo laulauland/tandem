@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use futures::StreamExt as _;
 use jj_lib::backend::{
-    ChangeId, CommitId, CopyId, FileId, Signature, SymlinkId, TreeId, TreeValue,
+    self, ChangeId, CommitId, CopyId, FileId, Signature, SymlinkId, TreeId, TreeValue,
 };
 use jj_lib::commit::Commit;
 use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
@@ -27,20 +27,19 @@ use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{RefName, WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
-use jj_lib::transaction::Transaction;
 use jj_tandem_protocol::forge::{
     validate_workspace_name, CommitSummary, DescribeRequest, DiffFileEntry, DiffFileStatus,
-    DiffResponse, FileChange, FileChangeAction, ForgeEvent, LandRequest, LandResponse,
-    ListBookmarksResponse, ListWorkspacesResponse, LogResponse, NewCommitRequest, RebaseRequest,
-    SearchMatch, SearchResponse, SnapshotRequest, SnapshotResponse, SquashRequest, TreeEntry,
-    TreeEntryKind, TreeListResponse, WorkspaceSummary,
+    DiffResponse, FileChange, FileChangeAction, ForgeEvent, ListBookmarksResponse,
+    ListWorkspacesResponse, LogResponse, NewCommitRequest, RebaseRequest, SearchMatch,
+    SearchResponse, SnapshotRequest, SnapshotResponse, SquashRequest, TreeEntry, TreeEntryKind,
+    TreeListResponse, WorkspaceSummary,
 };
 use jj_tandem_wal as wal;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    from_hex, to_hex, HeadsMetadata, InvalidRequest, LandConflict, NotFound, PublishAuthority,
-    Repository, ScopeDenied, ShardConflict,
+    from_hex, to_hex, InvalidRequest, NotFound, PublishAuthority, Repository, ScopeDenied,
+    ShardConflict,
 };
 
 const WORKSPACE_KEY_PREFIX: &str = "workspaces/";
@@ -87,9 +86,18 @@ impl Repository {
         format!("{SHARD_KEY_PREFIX}{commit_hex}")
     }
 
-    fn load_head_repo(&self) -> Result<Arc<ReadonlyRepo>> {
-        pollster::block_on(self.repo_loader.load_at_head(None))
-            .map_err(|e| anyhow!("load repository at head: {e}"))
+    /// The merged files of `parents`, any of which may exist only in a
+    /// workspace shard.
+    fn merged_parent_tree(&self, parents: &[Commit]) -> Result<MergedTree> {
+        // A scratch transaction, never written: a merge needs common ancestors,
+        // and the index has no trace of a commit in a shard.
+        let mut scratch = self.load_head_repo()?.start_transaction();
+        pollster::block_on(async {
+            let repo = scratch.repo_mut();
+            repo.add_heads(parents).await?;
+            jj_lib::rewrite::merge_commit_trees(repo, parents).await
+        })
+        .map_err(|e| anyhow!("merge parent trees: {e}"))
     }
 
     fn root_commit(&self) -> Commit {
@@ -105,14 +113,17 @@ impl Repository {
         )
     }
 
-    fn commit_by_hex(&self, hex: &str) -> Result<Commit> {
+    pub(super) fn commit_by_hex(&self, hex: &str) -> Result<Commit> {
         let id = CommitId::new(from_hex(hex).with_context(|| format!("decode commit id `{hex}`"))?);
         self.store
             .get_commit(&id)
             .map_err(|e| anyhow!("read commit {}: {e}", id.hex()))
     }
 
-    fn workspace_lock_arc(&self, workspace: &str) -> Result<Arc<Mutex<()>>> {
+    /// Lock order: the lock of one workspace, then the repository lock. Only a
+    /// land holds both, so no two calls can wait for each other. In this order
+    /// a land that waits for a save does not stop the other writers.
+    pub(super) fn workspace_lock_arc(&self, workspace: &str) -> Result<Arc<Mutex<()>>> {
         let mut locks = self
             .workspace_locks
             .lock()
@@ -150,7 +161,10 @@ impl Repository {
         }
     }
 
-    fn ensure_bookmark_authority(authority: &PublishAuthority, name: &str) -> Result<()> {
+    pub(super) fn ensure_bookmark_authority(
+        authority: &PublishAuthority,
+        name: &str,
+    ) -> Result<()> {
         match authority {
             PublishAuthority::Admin => Ok(()),
             PublishAuthority::Workspace(own) if name.starts_with(&format!("{own}/")) => Ok(()),
@@ -182,17 +196,16 @@ impl Repository {
         Ok(parsed)
     }
 
-    fn parse_workspace_selector(rev: &str) -> Option<&str> {
-        if let Some(name) = rev.strip_prefix("workspace:") {
-            if !name.is_empty() {
-                return Some(name);
-            }
-        } else if let Some(name) = rev.strip_prefix('@') {
-            if !name.is_empty() {
-                return Some(name);
-            }
+    /// The workspace whose commit `rev` stands for: `workspace:<name>`,
+    /// `@<name>`, or `@` for the default one.
+    pub(super) fn workspace_named_by(rev: &str) -> Option<&str> {
+        let rev = rev.trim();
+        if rev == "@" {
+            return Some(WorkspaceName::DEFAULT.as_str());
         }
-        None
+        rev.strip_prefix("workspace:")
+            .or_else(|| rev.strip_prefix('@'))
+            .filter(|name| !name.is_empty())
     }
 
     fn check_expected_shard_version(
@@ -233,52 +246,47 @@ impl Repository {
         self.repo_loader.settings().signature()
     }
 
-    fn write_backend_commit(
+    /// `old` again, for the caller to change. As with every jj rewrite, `old`
+    /// becomes the predecessor.
+    fn new_version(&self, old: &Commit) -> backend::Commit {
+        let mut commit = old.store_commit().as_ref().clone();
+        if commit.parents.is_empty() {
+            // Only the root commit has no parent, and this is no longer it.
+            commit.parents = vec![self.store.root_commit_id().clone()];
+        }
+        commit.predecessors = vec![old.id().clone()];
+        commit.committer = self.default_signature();
+        commit.secure_sig = None;
+        commit
+    }
+
+    fn new_change(
         &self,
         parents: Vec<CommitId>,
         tree: MergedTree,
-        change_id: ChangeId,
-        description: String,
-        author: Signature,
-        committer: Signature,
-    ) -> Result<Commit> {
-        let parents = if parents.is_empty() {
-            vec![self.store.root_commit_id().clone()]
-        } else {
-            parents
-        };
+        description: Option<&str>,
+    ) -> backend::Commit {
+        let signature = self.default_signature();
         let (root_tree, labels) = tree.into_tree_ids_and_labels();
-        let backend_commit = jj_lib::backend::Commit {
+        backend::Commit {
             parents,
-            predecessors: Vec::new(),
+            predecessors: vec![],
             root_tree,
             conflict_labels: labels.into_merge(),
-            change_id,
-            description,
-            author,
-            committer,
+            change_id: self.new_change_id(),
+            description: description.unwrap_or_default().to_string(),
+            author: signature.clone(),
+            committer: signature,
             secure_sig: None,
-        };
-        let (id, _stored) =
-            pollster::block_on(self.store.backend().write_commit(backend_commit, None))
-                .map_err(|e| anyhow!("write commit: {e}"))?;
+        }
+    }
+
+    fn write_backend_commit(&self, commit: backend::Commit) -> Result<Commit> {
+        let (id, _stored) = pollster::block_on(self.store.backend().write_commit(commit, None))
+            .map_err(|e| anyhow!("write commit: {e}"))?;
         self.store
             .get_commit(&id)
             .map_err(|e| anyhow!("read written commit {}: {e}", id.hex()))
-    }
-
-    fn merge_trees_three_way(
-        &self,
-        destination: MergedTree,
-        base: MergedTree,
-        source: MergedTree,
-    ) -> Result<MergedTree> {
-        let merge = Merge::from_vec(vec![
-            (destination, "land destination".to_string()),
-            (base, "source parents".to_string()),
-            (source, "source".to_string()),
-        ]);
-        pollster::block_on(MergedTree::merge(merge)).map_err(|e| anyhow!("merge trees: {e}"))
     }
 
     fn empty_tree(&self) -> MergedTree {
@@ -454,7 +462,7 @@ impl Repository {
         Ok(())
     }
 
-    fn persist_workspace_commit(
+    pub(super) fn persist_workspace_commit(
         &self,
         workspace: &str,
         commit: &Commit,
@@ -602,7 +610,7 @@ impl Repository {
         Ok(Some(entry))
     }
 
-    fn recover_workspace_commit_chain(
+    pub(super) fn recover_workspace_commit_chain(
         &self,
         head_hex: &str,
         seen: &mut HashSet<String>,
@@ -632,6 +640,10 @@ impl Repository {
                             Self::shard_key(&hex)
                         )
                     })?;
+                    // A shard holds the complete trees of its commit.
+                    let entry = self
+                        .replay_and_drop_contents(entry)
+                        .with_context(|| format!("replay the contents of shard {hex}"))?;
                     let parents: Vec<String> =
                         entry.parents.iter().map(|parent| to_hex(parent)).collect();
                     entries.insert(hex.clone(), entry);
@@ -644,28 +656,8 @@ impl Repository {
                     let entry = entries.remove(&hex).ok_or_else(|| {
                         anyhow!("internal error: missing cached workspace shard {hex}")
                     })?;
-                    for record in &entry.records {
-                        let kind = match record.kind {
-                            wal::RecordKind::File => "file",
-                            wal::RecordKind::Tree => "tree",
-                            wal::RecordKind::Commit => "commit",
-                            wal::RecordKind::Symlink => "symlink",
-                            other => {
-                                return Err(anyhow!(
-                                    "workspace shard {hex} has unsupported record kind {other:?}"
-                                ))
-                            }
-                        };
-                        let (id, _) = self
-                            .write_object_sync(kind, &record.data)
-                            .with_context(|| format!("replay shard object {kind}"))?;
-                        anyhow::ensure!(
-                            id == record.id,
-                            "replayed shard {kind} object hashed to {} but recorded {}",
-                            to_hex(&id),
-                            to_hex(&record.id)
-                        );
-                    }
+                    self.replay_commits(&entry.records)
+                        .with_context(|| format!("replay workspace shard {hex}"))?;
                     let id = CommitId::new(from_hex(&hex)?);
                     self.store
                         .get_commit(&id)
@@ -722,7 +714,7 @@ impl Repository {
             return Err(Self::invalid_request("revision is empty"));
         }
         let head_repo = self.load_head_repo()?;
-        if let Some(name) = Self::parse_workspace_selector(trimmed) {
+        if let Some(name) = Self::workspace_named_by(trimmed) {
             if let Some(shard) = self.current_workspace_shard(name)? {
                 return self.commit_by_hex(&shard.commit_id);
             }
@@ -733,20 +725,6 @@ impl Repository {
                 return Err(anyhow::Error::new(NotFound(format!(
                     "workspace `{name}` has no working-copy commit"
                 ))));
-            };
-            return self
-                .store
-                .get_commit(id)
-                .map_err(|e| anyhow!("read commit {}: {e}", id.hex()));
-        }
-        if trimmed == "@" {
-            if let Some(shard) = self.current_workspace_shard("default")? {
-                return self.commit_by_hex(&shard.commit_id);
-            }
-            let Some(id) = head_repo.view().get_wc_commit_id(WorkspaceName::DEFAULT) else {
-                return Err(anyhow::Error::new(NotFound(
-                    "workspace `default` has no working-copy commit".to_string(),
-                )));
             };
             return self
                 .store
@@ -764,28 +742,8 @@ impl Repository {
         }
 
         // Local bookmarks win over hex prefixes and general revsets.
-        if let Some((_, target)) = head_repo
-            .view()
-            .local_bookmarks()
-            .find(|(name, _)| name.as_str() == trimmed)
-        {
-            if let Some(id) = target.as_normal() {
-                return self
-                    .store
-                    .get_commit(id)
-                    .map_err(|e| anyhow!("read commit {}: {e}", id.hex()));
-            }
-            if target.is_present() {
-                if let Some(id) = target.present_adds().next() {
-                    return self
-                        .store
-                        .get_commit(id)
-                        .map_err(|e| anyhow!("read commit {}: {e}", id.hex()));
-                }
-            }
-            return Err(anyhow::Error::new(NotFound(format!(
-                "bookmark `{trimmed}` is absent"
-            ))));
+        if let Some(commit) = self.bookmark_commit(&head_repo, trimmed)? {
+            return Ok(commit);
         }
 
         // Commit ID prefixes that name a sharded workspace commit are not in
@@ -821,14 +779,24 @@ impl Repository {
             }
         }
 
-        let ids = self.evaluate_revset_ids(&head_repo, trimmed, Some(1))?;
-        let Some(id) = ids.into_iter().next() else {
-            return Err(anyhow::Error::new(NotFound(format!(
-                "revision `{trimmed}` matched no commits"
-            ))));
+        let ids = self.evaluate_revset_ids(&head_repo, trimmed, Some(2))?;
+        let id = match &ids[..] {
+            [id] => id,
+            [] => {
+                return Err(anyhow::Error::new(NotFound(format!(
+                    "revision `{trimmed}` matched no commits"
+                ))))
+            }
+            [one, other, ..] => {
+                return Err(Self::invalid_request(format!(
+                    "revision `{trimmed}` matched several commits, such as {} and {}",
+                    one.hex(),
+                    other.hex()
+                )))
+            }
         };
         self.store
-            .get_commit(&id)
+            .get_commit(id)
             .map_err(|e| anyhow!("read commit {}: {e}", id.hex()))
     }
 
@@ -1012,17 +980,8 @@ impl Repository {
         let head_repo = self.load_head_repo()?;
         let mut commits: Vec<Commit> = Vec::new();
 
-        let direct_workspace = revset.and_then(|rev| {
-            let trimmed = rev.trim();
-            if let Some(name) = Self::parse_workspace_selector(trimmed) {
-                return Some(name.to_string());
-            }
-            if trimmed == "@" {
-                return Some("default".to_string());
-            }
-            None
-        });
-        let shard_commit = match direct_workspace.as_deref() {
+        let direct_workspace = revset.and_then(Self::workspace_named_by);
+        let shard_commit = match direct_workspace {
             Some(name) => self.current_workspace_shard(name)?,
             None => None,
         };
@@ -1164,7 +1123,6 @@ impl Repository {
         path_prefix: Option<&str>,
     ) -> Result<DiffResponse> {
         let to_commit = self.resolve_rev_to_commit(to_rev)?;
-        let head_repo = self.load_head_repo()?;
         let from_commit = match from_rev {
             Some(rev) => Some(self.resolve_rev_to_commit(rev)?),
             None => None,
@@ -1186,11 +1144,7 @@ impl Repository {
                         .map(|id| self.store.get_commit(id))
                         .collect::<std::result::Result<_, _>>()
                         .map_err(|e| anyhow!("read parent commits: {e}"))?;
-                    pollster::block_on(jj_lib::rewrite::merge_commit_trees(
-                        head_repo.as_ref(),
-                        &parents,
-                    ))
-                    .unwrap_or_else(|_| parents[0].tree())
+                    self.merged_parent_tree(&parents)?
                 };
                 let from_id = parent_ids
                     .first()
@@ -1575,62 +1529,50 @@ impl Repository {
                 .unwrap_or_default(),
         )?;
 
-        let signature = self.default_signature();
-        let (
-            base_commit,
-            parent_ids,
-            change_id,
-            description,
-            author,
-            committer,
-            base_commit_id,
-            sparse_paths,
-        ) = if let Some(shard) = &current {
-            let commit = self.commit_by_hex(&shard.commit_id)?;
-            let description = req
-                .description
-                .clone()
-                .unwrap_or_else(|| commit.description().to_string());
-            let sparse_paths = req
-                .sparse_paths
-                .clone()
-                .unwrap_or_else(|| shard.sparse_paths.clone());
-            let base_commit_id = shard.base_commit_id.clone();
-            (
-                commit.clone(),
-                commit.parent_ids().to_vec(),
-                commit.change_id().clone(),
-                description,
-                commit.author().clone(),
-                signature,
-                base_commit_id,
-                sparse_paths,
-            )
-        } else {
-            let base = match req.base_rev.as_deref().map(str::trim) {
-                Some(rev) if !rev.is_empty() => self.resolve_rev_to_commit(rev)?,
-                _ => self.initial_base_commit()?,
-            };
-            let base_commit_id = base.id().hex();
-            let parent_ids = vec![base.id().clone()];
-            let description = req.description.clone().unwrap_or_default();
-            let change_id = self.new_change_id();
-            let sparse_paths = req.sparse_paths.clone().unwrap_or_default();
-            (
-                base,
-                parent_ids,
-                change_id,
-                description,
-                signature.clone(),
-                signature,
-                base_commit_id,
-                sparse_paths,
-            )
+        let (base_commit, base_commit_id, sparse_paths) = match &current {
+            Some(shard) => (
+                self.commit_by_hex(&shard.commit_id)?,
+                shard.base_commit_id.clone(),
+                shard.sparse_paths.clone(),
+            ),
+            None => {
+                let base = match req.base_rev.as_deref().map(str::trim) {
+                    Some(rev) if !rev.is_empty() => self.resolve_rev_to_commit(rev)?,
+                    _ => self.initial_base_commit()?,
+                };
+                let base_commit_id = base.id().hex();
+                (base, base_commit_id, Vec::new())
+            }
         };
-
+        let sparse_paths = req.sparse_paths.clone().unwrap_or(sparse_paths);
         let tree = self.build_tree_with_changes(base_commit.tree(), &req.changes)?;
-        let commit =
-            self.write_backend_commit(parent_ids, tree, change_id, description, author, committer)?;
+
+        let is_published = current.is_some() && self.is_published(&base_commit)?;
+        let commit = if current.is_some() && !is_published {
+            let mut amended = self.new_version(&base_commit);
+            let (root_tree, labels) = tree.into_tree_ids_and_labels();
+            amended.root_tree = root_tree;
+            amended.conflict_labels = labels.into_merge();
+            if let Some(description) = &req.description {
+                amended.description = description.clone();
+            }
+            self.write_backend_commit(amended)?
+        } else if is_published
+            && tree.tree_ids() == base_commit.tree_ids()
+            && req
+                .description
+                .as_ref()
+                .is_none_or(|description| description == base_commit.description())
+        {
+            // Nothing was saved, so there is nothing for a new change.
+            base_commit
+        } else {
+            // A published commit is not amended: the next land could not tell what
+            // is new in it. The workspace stays on the commit that it has, also
+            // when that one landed as another: its files must not change.
+            let parents = vec![base_commit.id().clone()];
+            self.write_backend_commit(self.new_change(parents, tree, req.description.as_deref()))?
+        };
         self.persist_workspace_commit(
             workspace,
             &commit,
@@ -1654,7 +1596,6 @@ impl Repository {
 
         let (source_commit, base_commit_id, sparse_paths) =
             self.resolve_workspace_source(workspace)?;
-        let signature = self.default_signature();
         let (parent_ids, tree, base_commit_id) = if let Some(parent_revs) = &req.parents {
             let mut parent_commits = Vec::new();
             for rev in parent_revs {
@@ -1672,12 +1613,7 @@ impl Repository {
                 let tree = if parent_commits.len() == 1 {
                     parent_commits[0].tree()
                 } else {
-                    let head_repo = self.load_head_repo()?;
-                    pollster::block_on(jj_lib::rewrite::merge_commit_trees(
-                        head_repo.as_ref(),
-                        &parent_commits,
-                    ))
-                    .unwrap_or_else(|_| parent_commits[0].tree())
+                    self.merged_parent_tree(&parent_commits)?
                 };
                 let base_id = if self.current_workspace_shard(workspace)?.is_some() {
                     base_commit_id.clone()
@@ -1690,16 +1626,11 @@ impl Repository {
             let parents = vec![source_commit.id().clone()];
             (parents, source_commit.tree(), base_commit_id.clone())
         };
-        let description = req.description.clone().unwrap_or_default();
-        let change_id = self.new_change_id();
-        let commit = self.write_backend_commit(
+        let commit = self.write_backend_commit(self.new_change(
             parent_ids,
             tree,
-            change_id,
-            description,
-            signature.clone(),
-            signature,
-        )?;
+            req.description.as_deref(),
+        ))?;
         self.persist_workspace_commit(
             workspace,
             &commit,
@@ -1722,15 +1653,9 @@ impl Repository {
         self.check_expected_shard_version(workspace, req.expected_version)?;
         let (source_commit, base_commit_id, sparse_paths) =
             self.resolve_workspace_source(workspace)?;
-        let signature = self.default_signature();
-        let commit = self.write_backend_commit(
-            source_commit.parent_ids().to_vec(),
-            source_commit.tree(),
-            source_commit.change_id().clone(),
-            req.description.clone(),
-            source_commit.author().clone(),
-            signature,
-        )?;
+        let mut described = self.new_version(&source_commit);
+        described.description = req.description.clone();
+        let commit = self.write_backend_commit(described)?;
         self.persist_workspace_commit(
             workspace,
             &commit,
@@ -1767,12 +1692,14 @@ impl Repository {
             .store
             .get_commit(&parent_id)
             .map_err(|e| anyhow!("read parent commit {}: {e}", parent_id.hex()))?;
-        let grandparent_ids = if parent_commit.parent_ids().is_empty() {
-            vec![parent_commit.id().clone()]
-        } else {
-            parent_commit.parent_ids().to_vec()
-        };
-        let description = match &req.description {
+        let mut squashed = self.new_version(&source_commit);
+        // The root commit takes nothing in.
+        squashed.parents = vec![parent_id];
+        if !parent_commit.parent_ids().is_empty() {
+            squashed.predecessors.push(parent_commit.id().clone());
+            squashed.parents = parent_commit.parent_ids().to_vec();
+        }
+        squashed.description = match &req.description {
             Some(description) => description.clone(),
             None => {
                 let parent_description = parent_commit.description().trim_end();
@@ -1788,15 +1715,7 @@ impl Repository {
                 }
             }
         };
-        let signature = self.default_signature();
-        let commit = self.write_backend_commit(
-            grandparent_ids,
-            source_commit.tree(),
-            source_commit.change_id().clone(),
-            description,
-            source_commit.author().clone(),
-            signature,
-        )?;
+        let commit = self.write_backend_commit(squashed)?;
         self.persist_workspace_commit(
             workspace,
             &commit,
@@ -1828,17 +1747,18 @@ impl Repository {
                 .tree(),
             None => self.empty_tree(),
         };
-        let new_tree =
-            self.merge_trees_three_way(destination.tree(), source_base_tree, source_commit.tree())?;
-        let signature = self.default_signature();
-        let commit = self.write_backend_commit(
-            vec![destination.id().clone()],
-            new_tree,
-            source_commit.change_id().clone(),
-            source_commit.description().to_string(),
-            source_commit.author().clone(),
-            signature,
-        )?;
+        let tree = pollster::block_on(MergedTree::merge(Merge::from_vec(vec![
+            (destination.tree(), "rebase destination".to_string()),
+            (source_base_tree, "source parents".to_string()),
+            (source_commit.tree(), "source".to_string()),
+        ])))
+        .map_err(|e| anyhow!("merge trees: {e}"))?;
+        let (root_tree, labels) = tree.into_tree_ids_and_labels();
+        let mut rebased = self.new_version(&source_commit);
+        rebased.parents = vec![destination.id().clone()];
+        rebased.root_tree = root_tree;
+        rebased.conflict_labels = labels.into_merge();
+        let commit = self.write_backend_commit(rebased)?;
         self.persist_workspace_commit(
             workspace,
             &commit,
@@ -1850,160 +1770,13 @@ impl Repository {
 
     // ─── Global intents ───────────────────────────────────────────────────────
 
-    fn validate_bookmark_name(name: &str) -> Result<()> {
+    pub(super) fn validate_bookmark_name(name: &str) -> Result<()> {
         if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(Self::invalid_request(format!(
                 "invalid bookmark name `{name}`"
             )));
         }
         Ok(())
-    }
-
-    fn stage_reachable_tree_objects(
-        &self,
-        tree_ids: &Merge<TreeId>,
-        seen: &mut HashSet<(u8, Vec<u8>)>,
-    ) -> Result<()> {
-        let backend = self.store.backend();
-        let mut trees: Vec<TreeId> = tree_ids.iter().cloned().collect();
-        while let Some(tree_id) = trees.pop() {
-            if !seen.insert((1, tree_id.as_bytes().to_vec())) {
-                continue;
-            }
-            self.stage_object_for_publish("tree", tree_id.as_bytes())?;
-            let tree = pollster::block_on(backend.read_tree(RepoPath::root(), &tree_id))
-                .map_err(|e| anyhow!("read tree {}: {e}", tree_id.hex()))?;
-            for entry in tree.entries() {
-                match entry.value() {
-                    TreeValue::Tree(child) => trees.push(child.clone()),
-                    TreeValue::File { id, .. } => {
-                        if seen.insert((2, id.as_bytes().to_vec())) {
-                            self.stage_object_for_publish("file", id.as_bytes())?;
-                        }
-                    }
-                    TreeValue::Symlink(id) => {
-                        if seen.insert((3, id.as_bytes().to_vec())) {
-                            self.stage_object_for_publish("symlink", id.as_bytes())?;
-                        }
-                    }
-                    TreeValue::GitSubmodule(_) => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn stage_object_for_publish(&self, kind: &str, id: &[u8]) -> Result<()> {
-        let record_kind = match kind {
-            "file" => wal::RecordKind::File,
-            "tree" => wal::RecordKind::Tree,
-            "commit" => wal::RecordKind::Commit,
-            "symlink" => wal::RecordKind::Symlink,
-            other => bail!("unknown object kind for staging: {other}"),
-        };
-        let data = self
-            .get_object_sync(kind, id)
-            .with_context(|| format!("read {kind} object for WAL staging"))?;
-        self.pending_blobs
-            .lock()
-            .map_err(|e| anyhow!("pending blobs lock: {e}"))?
-            .stage(wal::WalRecord {
-                kind: record_kind,
-                id: id.to_vec(),
-                data,
-            })
-            .context("stage object for WAL")?;
-        Ok(())
-    }
-
-    fn stage_commit_ancestry_until_known(
-        &self,
-        head: &Commit,
-        known_repo: &ReadonlyRepo,
-    ) -> Result<()> {
-        let root_id = self.store.root_commit_id().clone();
-        let mut pending = vec![head.id().clone()];
-        let mut seen_commits: HashSet<Vec<u8>> = HashSet::new();
-        let mut seen_objects: HashSet<(u8, Vec<u8>)> = HashSet::new();
-        while let Some(commit_id) = pending.pop() {
-            if commit_id == root_id || !seen_commits.insert(commit_id.as_bytes().to_vec()) {
-                continue;
-            }
-            let known = pollster::block_on(known_repo.index().has_id(&commit_id))
-                .map_err(|e| anyhow!("check index for commit {}: {e}", commit_id.hex()))?;
-            if known {
-                continue;
-            }
-            let commit = self
-                .store
-                .get_commit(&commit_id)
-                .map_err(|e| anyhow!("read commit {} for staging: {e}", commit_id.hex()))?;
-            if seen_objects.insert((0, commit_id.as_bytes().to_vec())) {
-                self.stage_object_for_publish("commit", commit_id.as_bytes())?;
-            }
-            self.stage_reachable_tree_objects(commit.tree_ids(), &mut seen_objects)?;
-            for parent in commit.parent_ids() {
-                pending.push(parent.clone());
-            }
-        }
-        Ok(())
-    }
-
-    fn publish_transaction_sync(&self, tx: Transaction, description: &str) -> Result<u64> {
-        let unpublished = pollster::block_on(tx.write(description.to_string()))
-            .map_err(|e| anyhow!("write transaction: {e}"))?;
-        let new_op_id = unpublished.operation().id().clone();
-        let new_hex = new_op_id.hex();
-        let metadata = super::Repository::read_heads_metadata(self)?;
-        let next_version = metadata
-            .version
-            .checked_add(1)
-            .context("heads version exhausted")?;
-        let next_workspace_heads = metadata.workspace_heads.clone();
-        let old_op_ids = unpublished.operation().parent_ids().to_vec();
-        let prospective_heads = self.prospective_op_heads(&old_op_ids, &new_op_id)?;
-
-        let pending_publish = self
-            .write_publish_wal_entry(&new_hex)
-            .context("write WAL entry before acknowledging forge intent")?;
-        if !self.publish_index(next_version, &prospective_heads, &next_workspace_heads)? {
-            self.index_conflict_result(metadata)?;
-            return Err(anyhow!(
-                "bucket index changed concurrently while publishing forge intent; retry"
-            ));
-        }
-        if let Some(publish) = pending_publish {
-            publish.mark_index_committed()?;
-        }
-
-        pollster::block_on(unpublished.publish())
-            .map_err(|e| anyhow!("publish transaction operation: {e}"))?;
-
-        let reconciled = match self.reconcile_jj_op_heads(&next_workspace_heads, Some(&new_op_id)) {
-            Ok(heads) => heads,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "could not reconcile heads after forge intent; acknowledging published set"
-                );
-                self.read_jj_op_heads()?
-            }
-        };
-        let next_metadata = HeadsMetadata {
-            version: next_version,
-            workspace_heads: next_workspace_heads.clone(),
-        };
-        self.write_heads_metadata(&next_metadata)?;
-        if reconciled != prospective_heads {
-            let _ = self.publish_derived_heads(
-                next_version,
-                &reconciled,
-                &prospective_heads,
-                &next_workspace_heads,
-            );
-        }
-        self.notify_watchers(next_version);
-        Ok(next_version)
     }
 
     pub fn set_bookmark_sync(
@@ -2015,9 +1788,9 @@ impl Repository {
         Self::validate_bookmark_name(name)?;
         Self::ensure_bookmark_authority(authority, name)?;
         let _guard = self.acquire_lock("set_bookmark")?;
-        let head_repo = self.load_head_repo()?;
+        let (heads, head_repo) = self.load_heads()?;
         let target_commit = self.resolve_rev_to_commit(rev)?;
-        self.stage_commit_ancestry_until_known(&target_commit, head_repo.as_ref())?;
+        let objects = self.stage_commits(&target_commit, head_repo.as_ref())?;
         let mut tx = head_repo.start_transaction();
         {
             let repo_mut = tx.repo_mut();
@@ -2028,7 +1801,7 @@ impl Repository {
                 RefTarget::normal(target_commit.id().clone()),
             );
         }
-        self.publish_transaction_sync(tx, &format!("set bookmark {name}"))?;
+        self.publish_transaction_sync(tx, &format!("set bookmark {name}"), objects, &heads)?;
         Ok(())
     }
 
@@ -2036,7 +1809,7 @@ impl Repository {
         Self::validate_bookmark_name(name)?;
         Self::ensure_bookmark_authority(authority, name)?;
         let _guard = self.acquire_lock("delete_bookmark")?;
-        let head_repo = self.load_head_repo()?;
+        let (heads, head_repo) = self.load_heads()?;
         let existing = head_repo
             .view()
             .local_bookmarks()
@@ -2050,161 +1823,22 @@ impl Repository {
         let mut tx = head_repo.start_transaction();
         tx.repo_mut()
             .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
-        self.publish_transaction_sync(tx, &format!("delete bookmark {name}"))?;
+        self.publish_transaction_sync(
+            tx,
+            &format!("delete bookmark {name}"),
+            self.empty_batch()?,
+            &heads,
+        )?;
         Ok(())
-    }
-
-    fn conflicted_paths_in_tree(&self, tree: &MergedTree) -> Result<Vec<String>> {
-        let mut paths: Vec<String> = pollster::block_on(async {
-            let mut stream = tree.conflicts();
-            let mut paths = Vec::new();
-            while let Some((path, value)) = stream.next().await {
-                if let Err(err) = value {
-                    return Err(anyhow!("read conflict path: {err}"));
-                }
-                paths.push(path.as_internal_file_string().to_string());
-            }
-            Ok::<_, anyhow::Error>(paths)
-        })?;
-        paths.sort();
-        paths.dedup();
-        Ok(paths)
-    }
-
-    pub fn land_sync(
-        &self,
-        req: LandRequest,
-        authority: &PublishAuthority,
-    ) -> Result<LandResponse> {
-        let target_bookmark = req
-            .target_bookmark
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("main");
-        Self::validate_bookmark_name(target_bookmark)?;
-        Self::ensure_bookmark_authority(authority, target_bookmark)?;
-        let _guard = self.acquire_lock("land")?;
-        let head_repo = self.load_head_repo()?;
-        let source_commit = self.resolve_rev_to_commit(&req.source)?;
-
-        let previous_target = head_repo
-            .view()
-            .local_bookmarks()
-            .find(|(name, _)| name.as_str() == target_bookmark)
-            .map(|(_, target)| target.clone())
-            .filter(RefTarget::is_present);
-        let previous_commit_id = previous_target
-            .as_ref()
-            .and_then(|target| {
-                target
-                    .as_normal()
-                    .cloned()
-                    .or_else(|| target.present_adds().next().cloned())
-            })
-            .map(|id: CommitId| id.hex());
-        let previous_commit = match previous_commit_id.as_deref() {
-            Some(hex) => Some(self.commit_by_hex(hex)?),
-            None => None,
-        };
-
-        let signature = self.default_signature();
-        let landed_commit = match &previous_commit {
-            None => match req.message.as_deref() {
-                Some(message) => self.write_backend_commit(
-                    source_commit.parent_ids().to_vec(),
-                    source_commit.tree(),
-                    source_commit.change_id().clone(),
-                    message.to_string(),
-                    source_commit.author().clone(),
-                    signature,
-                )?,
-                None => source_commit.clone(),
-            },
-            Some(target_commit) => {
-                if source_commit.parent_ids() == [target_commit.id().clone()]
-                    && req.message.is_none()
-                {
-                    source_commit.clone()
-                } else {
-                    let source_base_tree = match source_commit.parent_ids().first() {
-                        Some(parent_id) => self
-                            .store
-                            .get_commit(parent_id)
-                            .map_err(|e| anyhow!("read source parent {}: {e}", parent_id.hex()))?
-                            .tree(),
-                        None => self.empty_tree(),
-                    };
-                    let new_tree = self.merge_trees_three_way(
-                        target_commit.tree(),
-                        source_base_tree,
-                        source_commit.tree(),
-                    )?;
-                    let description = req
-                        .message
-                        .clone()
-                        .unwrap_or_else(|| source_commit.description().to_string());
-                    self.write_backend_commit(
-                        vec![target_commit.id().clone()],
-                        new_tree,
-                        source_commit.change_id().clone(),
-                        description,
-                        source_commit.author().clone(),
-                        signature,
-                    )?
-                }
-            }
-        };
-
-        let conflicted_paths = self.conflicted_paths_in_tree(&landed_commit.tree())?;
-        let allow_conflicts = req.allow_conflicts.unwrap_or(false);
-        if !conflicted_paths.is_empty() && !allow_conflicts {
-            return Err(anyhow::Error::new(LandConflict {
-                message: format!(
-                    "landing {} onto {target_bookmark} produced {} conflict(s)",
-                    req.source,
-                    conflicted_paths.len()
-                ),
-                conflicted_paths,
-            }));
-        }
-
-        self.stage_commit_ancestry_until_known(&landed_commit, head_repo.as_ref())?;
-        let mut tx = head_repo.start_transaction();
-        {
-            let repo_mut = tx.repo_mut();
-            pollster::block_on(repo_mut.add_head(&landed_commit))
-                .map_err(|e| anyhow!("index landed commit: {e}"))?;
-            repo_mut.set_local_bookmark_target(
-                RefName::new(target_bookmark),
-                RefTarget::normal(landed_commit.id().clone()),
-            );
-        }
-        let head_version =
-            self.publish_transaction_sync(tx, &format!("land onto {target_bookmark}"))?;
-        let has_conflict = !conflicted_paths.is_empty();
-        let response = LandResponse {
-            landed_commit_id: landed_commit.id().hex(),
-            change_id: landed_commit.change_id().hex(),
-            target_bookmark: target_bookmark.to_string(),
-            previous_commit_id,
-            head_version,
-            has_conflict,
-            conflicted_paths,
-        };
-        let _ = self.forge_events.send(ForgeEvent::RepoLanded {
-            target_bookmark: response.target_bookmark.clone(),
-            landed_commit_id: response.landed_commit_id.clone(),
-            change_id: response.change_id.clone(),
-            head_version: response.head_version,
-        });
-        Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::LandConflict;
     use super::*;
     use jj_lib::settings::UserSettings;
+    use jj_tandem_protocol::forge::LandRequest;
     use std::fs;
 
     struct TestTempDir {

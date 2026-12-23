@@ -420,3 +420,76 @@ fn storage_v2_compaction_gc_bounded_nvme_cache_and_o1_cold_recovery() {
         "readonly compact refusal should explain the admin/read-only refusal:\n{stderr}"
     );
 }
+
+/// A landed commit names the commit that it came from, which may be gone from
+/// the server. No jj command of a new client may need it.
+#[test]
+fn a_new_client_does_not_need_the_source_of_a_landed_commit() {
+    let tmp = TempDir::new().unwrap();
+    let home = common::isolated_home(tmp.path());
+    let bucket = tmp.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let run = |dir: &Path, args: &[&str]| {
+        let output = common::run_tandem_in(dir, args, &home);
+        common::assert_ok(&output, &args.join(" "));
+        common::stdout_str(&output)
+    };
+
+    let addr = common::free_addr();
+    let forge = ForgeProcess::start(&tmp.path().join("first"), &addr, &bucket, &home, &[]);
+    run(
+        tmp.path(),
+        &["repo", "create", "--server", &addr, "project"],
+    );
+    let connect = |addr: &str| {
+        TandemClient::connect(&format!("http://{addr}/repos/project")).expect("connect")
+    };
+    let client = connect(&addr);
+    // Both start from the root, so the second one is rebased.
+    let [_, source] = [("one", b"1"), ("two", b"2")].map(|(name, bytes)| {
+        let request = SnapshotRequest {
+            expected_version: Some(0),
+            base_rev: None,
+            description: Some(name.to_string()),
+            sparse_paths: None,
+            changes: vec![upsert_change(&client, name, bytes)],
+        };
+        let saved = client.forge_snapshot(name, &request).expect("snapshot");
+        let server = format!("http://{addr}/project");
+        let source = format!("workspace:{name}");
+        run(tmp.path(), &["land", &source, "--server", &server]);
+        saved.commit_id
+    });
+    drop(client);
+    drop(forge);
+    std::fs::remove_dir_all(bucket.join("repos/project/workspaces")).expect("lose the workspaces");
+
+    let addr = common::free_addr();
+    let _forge = ForgeProcess::start(&tmp.path().join("second"), &addr, &bucket, &home, &[]);
+    let compact = ["repo", "compact", "--server", &addr, "project", "--gc"];
+    run(tmp.path(), &compact);
+    let gone = connect(&addr).forge_read_file(&source, "two");
+    assert!(gone.is_err(), "the server still has the source");
+
+    let dir = tmp.path().join("clone");
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = format!("http://{addr}/project");
+    run(&dir, &["clone", &server, ".", "--workspace", "new"]);
+    let landed = run(
+        &dir,
+        &["log", "--no-graph", "-r", "main", "-T", "commit_id"],
+    );
+    let ids = ["--no-graph", "-T", "commit.commit_id() ++ \"\\n\""];
+    let evolog = |rev: &str| run(&dir, &[&["evolog", "-r", rev], &ids[..]].concat());
+    assert_eq!(evolog("main"), format!("{landed}\n"));
+    run(&dir, &["evolog", "-r", "main", "-p"]);
+    let amend = ["describe", "main", "-m", "amended", "--ignore-immutable"];
+    run(&dir, &amend);
+    let versions = evolog("main");
+    let versions: Vec<_> = versions.lines().collect();
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    assert_eq!(versions[1], landed);
+    run(&dir, &["evolog", "-r", "main", "-p"]);
+    let show = |path: &str| run(&dir, &["file", "show", "-r", "main", path]);
+    assert_eq!([show("one"), show("two")], ["1", "2"]);
+}

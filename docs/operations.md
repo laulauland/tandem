@@ -145,7 +145,7 @@ Metrics that matter, and when to alert:
 | `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
 | `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
 | `tandem_compaction_duration_seconds`, `tandem_repository_lock_hold_seconds{operation="compact"}` | It approaches the publish wait that you accept: compaction blocks publishes. |
-| `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: uploads fail at 1. |
+| `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: uploads and landings fail at 1. |
 | `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
 
 Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,

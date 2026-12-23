@@ -200,9 +200,12 @@ export interface SetBookmarkRequest {
 }
 
 export interface LandRequest {
+  /** Every commit of this revision that the target lacks lands with it. */
   source: string;
   targetBookmark?: string;
+  /** Land even if the landed tip has conflicts. */
   allowConflicts?: boolean;
+  /** Description for the landed tip only. */
   message?: string;
 }
 

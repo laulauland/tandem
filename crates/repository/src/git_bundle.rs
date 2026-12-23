@@ -113,8 +113,7 @@ impl Repository {
             }
             vec![(format!("refs/heads/{branch_name}"), commit.id().clone())]
         } else {
-            let loaded = pollster::block_on(self.repo_loader.load_at_head(None))
-                .map_err(|e| anyhow!("load repository at head for export: {e}"))?;
+            let loaded = self.load_head_repo()?;
             let bookmarks: BTreeMap<String, CommitId> = loaded
                 .view()
                 .local_bookmarks()

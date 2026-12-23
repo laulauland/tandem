@@ -415,7 +415,7 @@ enum Commands {
         command: ChecksCommands,
     },
 
-    /// Land a workspace or revision onto a bookmark
+    /// Land a workspace or revision, with every commit the bookmark lacks
     Land {
         /// Source workspace (workspace:<name>) or revision
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
@@ -430,10 +430,10 @@ enum Commands {
             value_parser = clap::builder::NonEmptyStringValueParser::new()
         )]
         into: String,
-        /// Allow landing conflicted merges
+        /// Land even if the landed tip has conflicts
         #[arg(long)]
         allow_conflicts: bool,
-        /// Override the landed commit description
+        /// Override the description of the landed tip
         #[arg(long)]
         message: Option<String>,
         /// Output as JSON
@@ -2999,10 +2999,20 @@ fn run_land(
             if json {
                 println!("{}", serde_json::to_string_pretty(&response).unwrap());
             } else {
-                println!(
-                    "landed {} onto {}",
-                    response.landed_commit_id, response.target_bookmark
-                );
+                let (id, target) = (&response.landed_commit_id, &response.target_bookmark);
+                if response.previous_commit_id.as_ref() == Some(id) {
+                    println!("already landed: {target} stays at {id}");
+                } else {
+                    println!("landed {id} onto {target}");
+                }
+                let workspace = source.strip_prefix("workspace:");
+                if let Some(workspace) = workspace.or(source.strip_prefix('@')) {
+                    // The working copy still edits the commit that landed.
+                    eprintln!(
+                        "hint: before you edit workspace {workspace} with td again, run `td new` \
+                         there, or the edit changes the landed commit"
+                    );
+                }
                 if response.has_conflict {
                     eprintln!(
                         "warning: landed with conflicts: {}",
