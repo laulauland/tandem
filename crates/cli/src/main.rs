@@ -308,6 +308,11 @@ enum Commands {
         /// Directory for persistent server state (GitHub App manifest credentials, etc.)
         #[arg(long, env = "TANDEM_STATE_DIR")]
         state_dir: Option<std::path::PathBuf>,
+        /// Also serve /metrics, /readyz, and /healthz on this address, WITHOUT
+        /// authentication. /metrics shows repository names, so use a loopback
+        /// or private address.
+        #[arg(long, env = "TANDEM_OPS_LISTEN")]
+        ops_listen: Option<String>,
     },
 
     /// Initialize a tandem-backed workspace
@@ -870,8 +875,10 @@ pub fn main() -> ExitCode {
             compact_interval_secs,
             mirror_interval_secs,
             state_dir,
+            ops_listen,
         }) => run_serve(
             &listen,
+            ops_listen,
             &repo,
             &log_level,
             &log_format,
@@ -2269,6 +2276,7 @@ fn run_watch(server_addr: &str) -> ExitCode {
 #[allow(clippy::too_many_arguments)]
 fn run_serve(
     listen_addr: &str,
+    ops_listen_addr: Option<String>,
     repo_path: &str,
     log_level: &str,
     log_format: &str,
@@ -2304,6 +2312,7 @@ fn run_serve(
     };
     let opts = server::ServeOptions {
         listen_addr: listen_addr.to_string(),
+        ops_listen_addr,
         repo_path: repo_path.to_string(),
         log_level: log_level.to_string(),
         log_format: log_format.to_string(),

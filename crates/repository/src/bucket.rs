@@ -248,9 +248,13 @@ impl StagingBudget {
         self.bytes.fetch_sub(bytes, Ordering::AcqRel);
     }
 
-    #[cfg(test)]
-    fn used(&self) -> usize {
+    /// Bytes that uploads have staged on this host and no publish has stored.
+    pub fn used(&self) -> usize {
         self.bytes.load(Ordering::Acquire)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     #[cfg(test)]

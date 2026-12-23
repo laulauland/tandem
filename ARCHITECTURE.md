@@ -47,6 +47,9 @@ with idle eviction and bounded concurrency so slow repos do not stall others.
 It exposes HTTP APIs (`/api/whoami`, `/api/repos`, `/repos/{name}/api/...`),
 server-sent wake-ups, and `/api/openapi.json` (mirrored in
 [packages/sdk-ts](packages/sdk-ts/README.md)).
+It also answers `/healthz`, `/readyz`, and `/metrics`; see
+[Monitoring](docs/operations.md#monitoring). Metrics belong to one host, and
+observe the bucket through a wrapper around the object store.
 
 Tree, log, diff, and search queries run server-side for sparse, read-only, and
 CI clients. Workspace saves stay isolated from shared bookmarks; `td land`

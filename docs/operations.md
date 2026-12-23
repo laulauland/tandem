@@ -25,8 +25,8 @@ active hosts against the same bucket:
 1. Fence or stop the previous host and verify its listener is absent.
 2. Provision the replacement with the reviewed binary, service unit, bucket
    config, and Tailscale identity/ACLs.
-3. Recover a known repository before routing traffic; `/healthz` checks only the
-   HTTP listener. Walk acknowledged operations and verify exact file bytes.
+3. Recover a known repository before routing traffic; wait until
+   `/readyz` answers `200`. Walk acknowledged operations and verify exact file bytes.
 4. Keep the old host fenced until the replacement accepts and recovers a new
    publish. Apply the same gate before rollback.
 
@@ -48,7 +48,71 @@ publish endpoint enforces peer capability scope directly. `--auth none` disables
 peer auth for isolated local dev/testing (`td up`); never expose it on a shared
 or untrusted network.
 
-## Observability
+## Monitoring
+
+| Endpoint | Meaning | Who can read it |
+| --- | --- | --- |
+| `GET /healthz` | The process answers. Use it for liveness. | Anybody |
+| `GET /readyz` | The host wrote to the bucket and read it back recently: `200`, or `503` with `reasons`. Use it for readiness and load balancers. | Anybody |
+| `GET /metrics` | Prometheus text. Its labels name repositories. | Admin on `*` |
+
+`/readyz` does not call the bucket. Every 15 seconds a background task writes one
+small object (`_tandem/ready`) and reads the same bytes back, with a limit of 10
+seconds. The host is ready if and only if the last success started less than 45
+seconds ago. One failed probe therefore changes nothing, and a bucket that fails
+or hangs takes the host out of service 30 to 45 seconds after the fault starts.
+One success brings it back. The log names the error of each failed probe;
+`/readyz` contains fixed words only. The probe does not detect a full local disk;
+monitor that on the host.
+
+In Kubernetes, use `/readyz` for `readinessProbe` with `periodSeconds: 5` and
+`failureThreshold: 1`: the 45 seconds are already the damping, and a higher
+threshold only adds to them. Use `/healthz` for `livenessProbe`, never `/readyz`:
+a restart does not repair a bucket, and it empties the host's warm state.
+
+With `--auth tailscale`, a Prometheus server on the tailnet needs a
+`tandem.dev/cap/forge` grant with role `admin` on `*`. For a scraper without a
+tailnet identity, start a second listener with `--ops-listen 127.0.0.1:9464`
+(`TANDEM_OPS_LISTEN`). It serves only these three endpoints and has **no
+authentication**: everybody who can connect can read the repository names. It
+is off by default. Bind it to loopback or to a private monitoring network.
+
+```yaml
+scrape_configs:
+  - job_name: tandem
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["127.0.0.1:9464"]
+```
+
+Metrics that matter, and when to alert:
+
+| Metric | Alert when |
+| --- | --- |
+| `tandem_ready` | `== 0` for 2 minutes, or the target is absent. |
+| `tandem_http_requests_total{route,method,status}` | The share of `5xx` is more than 1% for 10 minutes. |
+| `tandem_publish_rejected_total{repository}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503` because the queue is full. |
+| `tandem_publish_wait_seconds`, `tandem_publish_hold_seconds` | p95 wait is more than 5 seconds. A high hold time is the cause; a high wait alone is contention. |
+| `tandem_bucket_operation_duration_seconds{operation,outcome}` | `outcome="error"` increases, or p99 leaves its normal range. `conflict` is a lost compare-and-swap: some are normal. |
+| `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
+| `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
+| `tandem_compaction_duration_seconds`, `tandem_repository_lock_hold_seconds{operation="compact"}` | It approaches the publish wait that you accept: compaction blocks publishes. |
+| `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: uploads fail at 1. |
+| `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
+
+Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
+`tandem_cache_{hits,misses,evictions}_total`, `tandem_cache_used_bytes`, and
+`tandem_event_subscribers` to find a cause or to plan capacity.
+
+- `route` is a template such as `/api/files/{*path}`, without the
+  `/repos/<name>` prefix. Request time ends at the response headers, so an open
+  event stream does not distort it.
+- Only the publish metrics have a `repository` label. The first 100
+  repositories that a process opens have their own series until it stops; later
+  ones share `_other`. `--single-repo` uses `single`.
+- Counters are per process. Use `rate()` or `increase()`.
+
+Other sources:
 
 - `tandem server status --json`: machine-readable liveness and startup replay.
 - `GET /api/storage` (`td repo status`): backend, `checkpointId`,
@@ -58,13 +122,11 @@ or untrusted network.
 - `tandem server logs --json`: structured daemon events. Persist and retain logs
   outside Tandem; raise verbosity only during incidents and never log
   credentials or request bodies.
-- Object-store events emit `bucket_calls`, `bucket_read_bytes`, and
-  `bucket_write_bytes` (with operation, backend, and repo fields; catalog/WAL
-  detail counters are separate). Publish events report admission wait and queue
+- Debug events name the repository of each bucket call, which the metrics do
+  not. Publish events report admission wait and queue
   depth; coordination reports lock wait and hold time.
-- Alert on repeated publish failures, unsettled index conflicts, lease churn,
-  restart loops, storage errors, disk pressure, unexpectedly large cold replay,
-  and checkpoint boots with high `replayedEntries`.
+- Also alert on restart loops, lease churn, disk pressure, and checkpoint boots
+  with high `replayedEntries`.
 
 The local control socket is unauthenticated and protected by filesystem
 permissions; do not proxy it over a network.

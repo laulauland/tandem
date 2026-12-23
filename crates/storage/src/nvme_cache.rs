@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use crate::metrics::CacheMetrics;
+
 pub const NVME_CACHE_MAX_BYTES_ENV: &str = "TANDEM_NVME_CACHE_MAX_BYTES";
 pub const DEFAULT_NVME_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -64,7 +66,6 @@ struct CacheEntry {
 #[derive(Default)]
 struct Inner {
     entries: HashMap<Key, CacheEntry>,
-    used_bytes: u64,
     access_seq: u64,
     hits: u64,
     misses: u64,
@@ -75,6 +76,10 @@ pub struct NvmeCache {
     root: PathBuf,
     max_bytes: u64,
     inner: Mutex<Inner>,
+    /// Changes only under the lock of `inner`. It is outside, because that lock
+    /// is held during file reads and a scrape must not wait for a disk.
+    used_bytes: AtomicU64,
+    metrics: CacheMetrics,
 }
 
 fn checksum(kind: u8, id: &[u8], data: &[u8]) -> [u8; 16] {
@@ -143,7 +148,8 @@ fn validate_file<'a>(kind: u8, id: &[u8], bytes: &'a [u8]) -> Option<&'a [u8]> {
 }
 
 impl NvmeCache {
-    pub fn open(root: impl Into<PathBuf>, max_bytes: u64) -> Result<Self> {
+    /// `metrics` also counts hits, misses, and evictions for the whole host.
+    pub fn open(root: impl Into<PathBuf>, max_bytes: u64, metrics: CacheMetrics) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)
             .with_context(|| format!("create NVMe cache directory {}", root.display()))?;
@@ -152,7 +158,7 @@ impl NvmeCache {
         let kind_dirs = match fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Self::finish_open(root, max_bytes, Vec::new())
+                return Self::finish_open(root, max_bytes, Vec::new(), metrics)
             }
             Err(err) => {
                 return Err(err)
@@ -233,15 +239,17 @@ impl NvmeCache {
         }
 
         found.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
-        Self::finish_open(root, max_bytes, found)
+        Self::finish_open(root, max_bytes, found, metrics)
     }
 
     fn finish_open(
         root: PathBuf,
         max_bytes: u64,
         found: Vec<(PathBuf, Key, u64, SystemTime)>,
+        metrics: CacheMetrics,
     ) -> Result<Self> {
         let mut inner = Inner::default();
+        let mut used_bytes = 0;
         for (path, key, size, _modified) in found {
             if inner.entries.contains_key(&key) {
                 let _ = fs::remove_file(&path);
@@ -255,12 +263,14 @@ impl NvmeCache {
                     file_size: size,
                 },
             );
-            inner.used_bytes = inner.used_bytes.saturating_add(size);
+            used_bytes += size;
         }
         let cache = Self {
             root,
             max_bytes,
             inner: Mutex::new(inner),
+            used_bytes: AtomicU64::new(used_bytes),
+            metrics,
         };
         {
             let mut guard = cache.lock_inner();
@@ -275,11 +285,17 @@ impl NvmeCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Local disk in use. It never waits for a cache operation.
+    pub fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn get(&self, kind: u8, id: &[u8]) -> Option<Vec<u8>> {
         let key = (kind, id.to_vec());
         let mut inner = self.lock_inner();
         if !inner.entries.contains_key(&key) {
             inner.misses += 1;
+            self.metrics.misses.inc();
             return None;
         }
         let path = path_for(&self.root, kind, id);
@@ -298,9 +314,11 @@ impl NvmeCache {
                 }
             }
             if let Some(entry) = inner.entries.remove(&key) {
-                inner.used_bytes = inner.used_bytes.saturating_sub(entry.file_size);
+                self.used_bytes
+                    .fetch_sub(entry.file_size, Ordering::Relaxed);
             }
             inner.misses += 1;
+            self.metrics.misses.inc();
             return None;
         };
         inner.access_seq += 1;
@@ -309,6 +327,7 @@ impl NvmeCache {
             entry.last_used = sequence;
         }
         inner.hits += 1;
+        self.metrics.hits.inc();
         Some(payload)
     }
 
@@ -335,7 +354,7 @@ impl NvmeCache {
             return;
         }
         if let Some(old) = inner.entries.remove(&key) {
-            inner.used_bytes = inner.used_bytes.saturating_sub(old.file_size);
+            self.used_bytes.fetch_sub(old.file_size, Ordering::Relaxed);
         }
 
         let mut encoded = Vec::with_capacity(encoded_len as usize);
@@ -393,12 +412,12 @@ impl NvmeCache {
                 file_size,
             },
         );
-        inner.used_bytes = inner.used_bytes.saturating_add(file_size);
+        self.used_bytes.fetch_add(file_size, Ordering::Relaxed);
         self.evict_lru_excluding(&mut inner, Some(&key));
     }
 
     fn evict_lru_excluding(&self, inner: &mut Inner, exclude: Option<&Key>) {
-        while inner.used_bytes > self.max_bytes {
+        while self.used_bytes() > self.max_bytes {
             let candidate = inner
                 .entries
                 .iter()
@@ -410,7 +429,8 @@ impl NvmeCache {
                 .map(|entry| entry.0.clone());
             let Some(key) = candidate else { break };
             if let Some(entry) = inner.entries.remove(&key) {
-                inner.used_bytes = inner.used_bytes.saturating_sub(entry.file_size);
+                self.used_bytes
+                    .fetch_sub(entry.file_size, Ordering::Relaxed);
                 let path = path_for(&self.root, key.0, &key.1);
                 match fs::remove_file(&path) {
                     Ok(()) => {}
@@ -424,6 +444,7 @@ impl NvmeCache {
                     }
                 }
                 inner.evictions += 1;
+                self.metrics.evictions.inc();
             }
         }
     }
@@ -432,7 +453,7 @@ impl NvmeCache {
         let inner = self.lock_inner();
         NvmeCacheStats {
             max_bytes: self.max_bytes,
-            used_bytes: inner.used_bytes,
+            used_bytes: self.used_bytes(),
             entries: inner.entries.len(),
             hits: inner.hits,
             misses: inner.misses,
@@ -450,10 +471,37 @@ mod tests {
     }
 
     #[test]
+    fn caches_of_one_host_share_their_counters() {
+        let host = CacheMetrics::default();
+        for _ in 0..2 {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = NvmeCache::open(tmp.path(), encoded_size(100), host.clone()).unwrap();
+            assert!(cache.get(1, b"a").is_none());
+            cache.put(1, b"a", &[b'a'; 100]);
+            assert!(cache.get(1, b"a").is_some());
+            cache.put(1, b"b", &[b'b'; 100]);
+            std::fs::remove_file(path_for(tmp.path(), 1, b"b")).unwrap();
+            assert!(cache.get(1, b"b").is_none(), "the file is gone");
+        }
+        assert_eq!(host.hits.get(), 2);
+        assert_eq!(host.misses.get(), 4);
+        assert_eq!(host.evictions.get(), 2);
+    }
+
+    #[test]
+    fn the_size_is_readable_while_a_cache_operation_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = NvmeCache::open(tmp.path(), 1024, CacheMetrics::default()).unwrap();
+        cache.put(1, b"a", &[b'a'; 100]);
+        let _busy = cache.lock_inner();
+        assert_eq!(cache.used_bytes(), encoded_size(100));
+    }
+
+    #[test]
     fn strict_max_bytes_bound_enforced_and_evicts_lru() {
         let tmp = tempfile::tempdir().unwrap();
         let max_bytes = encoded_size(100) * 2;
-        let cache = NvmeCache::open(tmp.path(), max_bytes).unwrap();
+        let cache = NvmeCache::open(tmp.path(), max_bytes, CacheMetrics::default()).unwrap();
         cache.put(1, b"obj-a", &vec![b'a'; 100]);
         cache.put(1, b"obj-b", &vec![b'b'; 100]);
         let stats = cache.stats();
@@ -479,7 +527,7 @@ mod tests {
         assert!(cache.get(1, b"too-big").is_none());
 
         // A zero-sized cap stores nothing.
-        let zero = NvmeCache::open(tmp.path().join("zero"), 0).unwrap();
+        let zero = NvmeCache::open(tmp.path().join("zero"), 0, CacheMetrics::default()).unwrap();
         zero.put(1, b"obj", b"data");
         assert_eq!(zero.stats().entries, 0);
         assert_eq!(zero.stats().used_bytes, 0);
@@ -490,7 +538,7 @@ mod tests {
     fn get_promotes_entry_to_mru() {
         let tmp = tempfile::tempdir().unwrap();
         let max_bytes = encoded_size(64) * 2;
-        let cache = NvmeCache::open(tmp.path(), max_bytes).unwrap();
+        let cache = NvmeCache::open(tmp.path(), max_bytes, CacheMetrics::default()).unwrap();
         cache.put(1, b"old-entry", &vec![b'a'; 64]);
         cache.put(1, b"newer-entry", &vec![b'b'; 64]);
         assert_eq!(cache.get(1, b"old-entry").unwrap(), vec![b'a'; 64]);
@@ -510,7 +558,7 @@ mod tests {
     #[test]
     fn misdirected_cache_files_are_misses_even_with_valid_payload_checksums() {
         let tmp = tempfile::tempdir().unwrap();
-        let cache = NvmeCache::open(tmp.path(), 1024).unwrap();
+        let cache = NvmeCache::open(tmp.path(), 1024, CacheMetrics::default()).unwrap();
         cache.put(1, b"a", b"first");
         cache.put(1, b"b", b"other");
         fs::copy(path_for(tmp.path(), 1, b"a"), path_for(tmp.path(), 1, b"b")).unwrap();
@@ -519,7 +567,10 @@ mod tests {
         drop(cache);
         fs::copy(path_for(tmp.path(), 1, b"a"), path_for(tmp.path(), 1, b"b")).unwrap();
         assert_eq!(
-            NvmeCache::open(tmp.path(), 1024).unwrap().stats().entries,
+            NvmeCache::open(tmp.path(), 1024, CacheMetrics::default())
+                .unwrap()
+                .stats()
+                .entries,
             1
         );
     }
@@ -528,7 +579,7 @@ mod tests {
     fn corrupt_entry_self_heals_and_frees_accounting() {
         let tmp = tempfile::tempdir().unwrap();
         let max_bytes = encoded_size(64) * 3;
-        let cache = NvmeCache::open(tmp.path(), max_bytes).unwrap();
+        let cache = NvmeCache::open(tmp.path(), max_bytes, CacheMetrics::default()).unwrap();
         let data = vec![b'z'; 64];
         cache.put(7, b"object-id", &data);
         let before = cache.stats();
@@ -576,7 +627,7 @@ mod tests {
     fn persists_and_evicts_to_smaller_limit_on_reopen() {
         let tmp = tempfile::tempdir().unwrap();
         let large_limit = encoded_size(100) * 10;
-        let cache = NvmeCache::open(tmp.path(), large_limit).unwrap();
+        let cache = NvmeCache::open(tmp.path(), large_limit, CacheMetrics::default()).unwrap();
         for (prefix, byte) in [
             (b"obj-a".as_slice(), b'a'),
             (b"obj-b", b'b'),
@@ -590,7 +641,9 @@ mod tests {
         drop(cache);
 
         let smaller_limit = encoded_size(100) + 10;
-        let reopened = NvmeCache::open(tmp.path(), smaller_limit).unwrap();
+        let host = CacheMetrics::default();
+        let reopened = NvmeCache::open(tmp.path(), smaller_limit, host.clone()).unwrap();
+        assert_eq!(host.evictions.get(), 2, "the host sees startup evictions");
         let stats = reopened.stats();
         assert_eq!(stats.max_bytes, smaller_limit);
         assert_eq!(stats.entries, 1);

@@ -53,7 +53,8 @@ use jj_tandem_jj::proto_convert;
 pub use jj_tandem_jj::protos;
 use jj_tandem_protocol::forge::ForgeEvent;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
-use jj_tandem_storage::{self as object_store, ObjectStore};
+use jj_tandem_storage::metrics::Metrics;
+use jj_tandem_storage::{self as object_store, AccessFailure, ObjectStore};
 use jj_tandem_wal as wal;
 
 // ─── Repository state ─────────────────────────────────────────────────────────────
@@ -63,6 +64,23 @@ use jj_tandem_wal as wal;
 /// Dropping them is safe: an event says only that a version happened, and the
 /// watcher's next read of `/api/heads` carries everything it missed.
 const HEADS_EVENT_BUFFER: usize = 64;
+
+/// What the repositories of one host share.
+#[derive(Clone, Default)]
+pub struct HostResources {
+    pub staging_budget: Arc<StagingBudget>,
+    pub metrics: Metrics,
+}
+
+/// A budget alone, with metrics that nobody reads.
+impl From<Arc<StagingBudget>> for HostResources {
+    fn from(staging_budget: Arc<StagingBudget>) -> Self {
+        Self {
+            staging_budget,
+            metrics: Metrics::default(),
+        }
+    }
+}
 
 pub struct Repository {
     /// jj Store wrapping the GitBackend — used for all object I/O.
@@ -102,6 +120,7 @@ pub struct Repository {
     boot_replay: Mutex<bucket::BootReplay>,
     /// The faults this server is under. Inert unless a test says otherwise.
     faults: Arc<FaultPoints>,
+    host: HostResources,
     lock: Mutex<()>,
     /// Per-workspace locks so sharded workspace mutations never serialize on
     /// the global repository lock.
@@ -121,15 +140,18 @@ pub struct Repository {
 
 struct RepositoryLockGuard<'a> {
     _guard: std::sync::MutexGuard<'a, ()>,
+    metrics: &'a Metrics,
     acquired: std::time::Instant,
     operation: &'static str,
 }
 
 impl Drop for RepositoryLockGuard<'_> {
     fn drop(&mut self) {
+        let held = self.acquired.elapsed();
+        self.metrics.repository_lock_held(self.operation, held);
         tracing::debug!(
-            lock_hold_ms = self.acquired.elapsed().as_millis() as u64,
-            lock_hold_us = self.acquired.elapsed().as_micros() as u64,
+            lock_hold_ms = held.as_millis() as u64,
+            lock_hold_us = held.as_micros() as u64,
             lock_operation = self.operation,
             "repository lock released"
         );
@@ -384,18 +406,40 @@ impl Repository {
     fn acquire_lock(&self, operation: &'static str) -> Result<RepositoryLockGuard<'_>> {
         let started = std::time::Instant::now();
         let guard = self.lock.lock().map_err(|e| anyhow!("lock: {e}"))?;
+        let waited = started.elapsed();
+        self.host.metrics.repository_lock_waited(operation, waited);
         tracing::debug!(
-            lock_wait_ms = started.elapsed().as_millis() as u64,
-            lock_wait_us = started.elapsed().as_micros() as u64,
+            lock_wait_ms = waited.as_millis() as u64,
+            lock_wait_us = waited.as_micros() as u64,
             lock_operation = operation,
             "repository lock acquired"
         );
         Ok(RepositoryLockGuard {
             _guard: guard,
+            metrics: &self.host.metrics,
             acquired: std::time::Instant::now(),
             operation,
         })
     }
+
+    pub fn metrics(&self) -> &Metrics {
+        &self.host.metrics
+    }
+
+    pub fn staging_budget(&self) -> &StagingBudget {
+        &self.host.staging_budget
+    }
+
+    /// Whether this repository's bucket can be written and read now.
+    pub fn check_bucket_access(&self) -> std::result::Result<(), AccessFailure> {
+        object_store::check_access(self.bucket.as_ref())
+    }
+
+    /// Local disk that the object cache of this repository uses.
+    pub fn cache_used_bytes(&self) -> u64 {
+        self.nvme.used_bytes()
+    }
+
     /// Make a newly provisioned repository recoverable before its catalog
     /// entry may become ready. Existing durable repositories are unchanged.
     pub fn durably_initialize(&self) -> Result<()> {
@@ -476,7 +520,7 @@ impl Repository {
             repo,
             bucket_spec,
             faults,
-            Arc::new(StagingBudget::default()),
+            HostResources::default(),
             cache_max_bytes,
         )
     }
@@ -486,14 +530,14 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        staging_budget: Arc<StagingBudget>,
+        host: impl Into<HostResources>,
     ) -> Result<Self> {
         Self::new_with_faults_and_budget_and_cache_limit(
             settings,
             repo,
             bucket_spec,
             faults,
-            staging_budget,
+            host,
             jj_tandem_storage::nvme_cache::max_bytes_from_env(),
         )
     }
@@ -503,7 +547,7 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        staging_budget: Arc<StagingBudget>,
+        host: impl Into<HostResources>,
         cache_max_bytes: u64,
     ) -> Result<Self> {
         let server = Self::open_with_faults_and_budget_and_cache_limit(
@@ -511,7 +555,7 @@ impl Repository {
             repo,
             bucket_spec,
             faults,
-            staging_budget,
+            host,
             cache_max_bytes,
         )?;
         server.recover_from_bucket()?;
@@ -526,14 +570,14 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        staging_budget: Arc<StagingBudget>,
+        host: impl Into<HostResources>,
     ) -> Result<Self> {
         Self::open_with_faults_and_budget_and_cache_limit(
             settings,
             repo,
             bucket_spec,
             faults,
-            staging_budget,
+            host,
             jj_tandem_storage::nvme_cache::max_bytes_from_env(),
         )
     }
@@ -543,9 +587,10 @@ impl Repository {
         repo: PathBuf,
         bucket_spec: Option<&str>,
         faults: Arc<FaultPoints>,
-        staging_budget: Arc<StagingBudget>,
+        host: impl Into<HostResources>,
         nvme_cache_max_bytes: u64,
     ) -> Result<Self> {
+        let host = host.into();
         fs::create_dir_all(&repo)?;
 
         // This cache is disposable until its initializer head has been
@@ -599,10 +644,9 @@ impl Repository {
         }
 
         let bucket = match bucket_spec {
-            Some(spec) => {
-                object_store::open(spec).with_context(|| format!("open bucket {spec}"))?
-            }
-            None => object_store::open_filesystem(&tandem_dir.join("bucket"))
+            Some(spec) => object_store::open(spec, &host.metrics)
+                .with_context(|| format!("open bucket {spec}"))?,
+            None => object_store::open_directory(&tandem_dir.join("bucket"), &host.metrics)
                 .context("open repo-local bucket")?,
         };
 
@@ -637,6 +681,7 @@ impl Repository {
             jj_tandem_storage::nvme_cache::NvmeCache::open(
                 tandem_dir.join("nvme-cache"),
                 nvme_cache_max_bytes,
+                host.metrics.cache(),
             )
             .context("open NVMe cache")?,
         );
@@ -663,12 +708,13 @@ impl Repository {
             bucket,
             bucket_conditional_put,
             index_etag: Mutex::new(None),
-            pending_blobs: Mutex::new(PendingBlobs::new(staging_budget)),
+            pending_blobs: Mutex::new(PendingBlobs::new(host.staging_budget.clone())),
             durable_ops: Mutex::new(DurableOps::default()),
             bootstrapped,
             bootstrap_op_heads: Mutex::new(Vec::new()),
             boot_replay: Mutex::new(bucket::BootReplay::default()),
             faults,
+            host,
             lock: Mutex::new(()),
             workspace_locks: Mutex::new(HashMap::new()),
             workspace_shards: Mutex::new(BTreeMap::new()),
@@ -721,11 +767,11 @@ impl Repository {
             source_git_path,
             branch,
             FaultPoints::from_environment(),
-            Arc::new(StagingBudget::default()),
+            HostResources::default(),
         )
     }
 
-    /// Import a local Git repository under an explicit fault set and staging budget.
+    /// Import a local Git repository under an explicit fault set and host.
     pub fn import_local_git_with_faults_and_budget(
         settings: &jj_lib::settings::UserSettings,
         repo_dir: PathBuf,
@@ -733,7 +779,7 @@ impl Repository {
         source_git_path: &Path,
         branch: Option<&str>,
         faults: Arc<FaultPoints>,
-        staging_budget: Arc<StagingBudget>,
+        host: impl Into<HostResources>,
     ) -> Result<(Self, ImportLocalGitSummary)> {
         anyhow::ensure!(
             source_git_path.exists(),
@@ -885,13 +931,8 @@ impl Repository {
             drop(tx);
         }
 
-        let repo = Self::open_with_faults_and_budget(
-            settings,
-            repo_dir,
-            bucket_spec,
-            faults,
-            staging_budget,
-        )?;
+        let repo =
+            Self::open_with_faults_and_budget(settings, repo_dir, bucket_spec, faults, host)?;
         repo.seed_imported_bucket()?;
         let summary = ImportLocalGitSummary {
             imported_bookmarks,

@@ -16,6 +16,8 @@
 #[cfg(feature = "s3")]
 mod http_trace;
 
+mod measured;
+pub mod metrics;
 pub mod nvme_cache;
 pub mod segments;
 
@@ -27,6 +29,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use metrics::Metrics;
 
 // ─── Trait ────────────────────────────────────────────────────────────────────
 
@@ -104,117 +108,6 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
     fn delete(&self, key: &str) -> Result<()>;
 }
 
-#[derive(Debug)]
-struct MeasuredObjectStore {
-    inner: Arc<dyn ObjectStore>,
-    repository: Option<String>,
-}
-
-impl MeasuredObjectStore {
-    fn emit(
-        &self,
-        operation: &'static str,
-        read_bytes: usize,
-        write_bytes: usize,
-        key: &str,
-        started: std::time::Instant,
-    ) {
-        tracing::debug!(
-            bucket_operation = operation,
-            bucket_key_class = key.split('/').next().unwrap_or(""),
-            bucket_elapsed_us = started.elapsed().as_micros() as u64,
-            bucket_calls = 1_u64,
-            bucket_read_bytes = read_bytes as u64,
-            bucket_write_bytes = write_bytes as u64,
-            bucket_backend = self.inner.backend_name(),
-            repository = self.repository.as_deref().unwrap_or(""),
-            "bucket operation"
-        );
-    }
-}
-
-impl ObjectStore for MeasuredObjectStore {
-    fn backend_name(&self) -> &'static str {
-        self.inner.backend_name()
-    }
-    fn describe(&self) -> String {
-        self.inner.describe()
-    }
-    fn put_immutable(&self, key: &str, data: &[u8]) -> Result<bool> {
-        let started = std::time::Instant::now();
-        let result = self.inner.put_immutable(key, data);
-        self.emit("put_immutable", 0, data.len(), key, started);
-        result
-    }
-    fn exists(&self, key: &str) -> Result<bool> {
-        let started = std::time::Instant::now();
-        let result = self.inner.exists(key);
-        self.emit("exists", 0, 0, key, started);
-        result
-    }
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let started = std::time::Instant::now();
-        let result = self.inner.get(key);
-        self.emit(
-            "get",
-            result
-                .as_ref()
-                .ok()
-                .and_then(|v| v.as_ref())
-                .map_or(0, Vec::len),
-            0,
-            key,
-            started,
-        );
-        result
-    }
-    fn get_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, String)>> {
-        let started = std::time::Instant::now();
-        let result = self.inner.get_with_etag(key);
-        self.emit(
-            "get_with_etag",
-            result
-                .as_ref()
-                .ok()
-                .and_then(|v| v.as_ref())
-                .map_or(0, |(v, _)| v.len()),
-            0,
-            key,
-            started,
-        );
-        result
-    }
-    fn put_overwrite(&self, key: &str, data: &[u8]) -> Result<String> {
-        let started = std::time::Instant::now();
-        let result = self.inner.put_overwrite(key, data);
-        self.emit("put_overwrite", 0, data.len(), key, started);
-        result
-    }
-    fn compare_and_put(
-        &self,
-        key: &str,
-        data: &[u8],
-        expected: Option<&str>,
-    ) -> std::result::Result<String, CasError> {
-        let started = std::time::Instant::now();
-        let result = self.inner.compare_and_put(key, data, expected);
-        self.emit("compare_and_put", 0, data.len(), key, started);
-        result
-    }
-    fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        let started = std::time::Instant::now();
-        let result = self.inner.list_prefix(prefix);
-        self.emit("list_prefix", 0, 0, prefix, started);
-        result
-    }
-    fn delete(&self, key: &str) -> Result<()> {
-        let started = std::time::Instant::now();
-        let result = self.inner.delete(key);
-        self.emit("delete", 0, 0, key, started);
-        result
-    }
-}
-
 // ─── Backend selection ────────────────────────────────────────────────────────
 
 /// Open a bucket from a `--bucket` argument.
@@ -222,7 +115,9 @@ impl ObjectStore for MeasuredObjectStore {
 /// Accepted forms:
 ///   * `/path/to/dir` or `file:///path/to/dir` — a directory as a bucket
 ///   * `s3://<bucket>[/<prefix>][?endpoint=..&region=..&anonymous=true]`
-pub fn open(spec: &str) -> Result<Arc<dyn ObjectStore>> {
+///
+/// Every call through the returned store is reported to `metrics`.
+pub fn open(spec: &str, metrics: &Metrics) -> Result<Arc<dyn ObjectStore>> {
     let spec = spec.trim();
     if spec.is_empty() {
         bail!("empty bucket specification");
@@ -236,13 +131,15 @@ pub fn open(spec: &str) -> Result<Arc<dyn ObjectStore>> {
     } else {
         open_filesystem(Path::new(spec))
     }?;
-    let repository = spec
-        .split('?')
-        .next()
-        .and_then(|path| path.split_once("/repositories/"))
-        .map(|(_, name)| name.trim_matches('/').to_string())
-        .filter(|name| !name.is_empty());
-    Ok(Arc::new(MeasuredObjectStore { inner, repository }))
+    Ok(measured::wrap(inner, repository_of(spec), metrics))
+}
+
+/// The repository that a forge keeps at `<root>/repos/<name>`, for the logs.
+fn repository_of(spec: &str) -> Option<String> {
+    let path = spec.split('?').next()?;
+    let (_, name) = path.rsplit_once("/repos/")?;
+    let name = name.trim_matches('/');
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 #[cfg(feature = "s3")]
@@ -255,9 +152,56 @@ fn open_s3(_rest: &str) -> Result<Arc<dyn ObjectStore>> {
     bail!("S3 bucket support is not enabled in this build")
 }
 
-pub fn open_filesystem(root: &Path) -> Result<Arc<dyn ObjectStore>> {
+fn open_filesystem(root: &Path) -> Result<Arc<dyn ObjectStore>> {
     Ok(Arc::new(FsObjectStore::open(root)?))
 }
+
+/// The directory bucket of a server that has no `--bucket` argument.
+pub fn open_directory(root: &Path, metrics: &Metrics) -> Result<Arc<dyn ObjectStore>> {
+    Ok(measured::wrap(open_filesystem(root)?, None, metrics))
+}
+
+/// The object that [`check_access`] writes and reads back. No other code uses
+/// it, so a check never touches repository data.
+const READY_KEY: &str = "_tandem/ready";
+/// Always the same bytes: two hosts of one bucket can check it at one time, and
+/// neither must read an answer that looks wrong.
+const READY_BYTES: &[u8] = b"tandem bucket check\n";
+
+/// Why the host cannot use its bucket.
+#[derive(Debug)]
+pub struct AccessFailure {
+    /// A fixed word that is safe to show to anybody.
+    pub reason: &'static str,
+    /// The complete error, for the log only.
+    pub error: anyhow::Error,
+}
+
+/// Prove that the bucket can be written and read: do both.
+///
+/// Nothing weaker is evidence. A missing bucket answers a read with "no such
+/// object", and a refused conditional write says nothing about a real one.
+pub fn check_access(store: &dyn ObjectStore) -> std::result::Result<(), AccessFailure> {
+    store
+        .put_overwrite(READY_KEY, READY_BYTES)
+        .map_err(|error| AccessFailure {
+            reason: "bucket_write_failed",
+            error,
+        })?;
+    let read = match store.get(READY_KEY) {
+        Ok(Some(bytes)) if bytes == READY_BYTES => return Ok(()),
+        Ok(Some(_)) => anyhow!("{READY_KEY} has other bytes than the ones just written"),
+        Ok(None) => anyhow!("{READY_KEY} is missing just after it was written"),
+        Err(error) => error,
+    };
+    Err(AccessFailure {
+        reason: "bucket_read_failed",
+        error: read,
+    })
+}
+
+const PROBE_KEY: &str = "_tandem/conditional-put-probe";
+const STALE_ETAG: &str = "\"tandem-deliberately-stale-etag\"";
 
 /// Probe whether the backend really enforces conditional puts.
 ///
@@ -265,20 +209,17 @@ pub fn open_filesystem(root: &Path) -> Result<Arc<dyn ObjectStore>> {
 /// a lost update through unnoticed, so the probe writes a canary, then asserts
 /// that a stale etag is rejected and a fresh one is accepted.
 pub fn probe_conditional_put(store: &dyn ObjectStore) -> Result<bool> {
-    const KEY: &str = "_tandem/conditional-put-probe";
-    const STALE_ETAG: &str = "\"tandem-deliberately-stale-etag\"";
-
     let etag = store
-        .put_overwrite(KEY, b"tandem conditional put probe\n")
+        .put_overwrite(PROBE_KEY, b"tandem conditional put probe\n")
         .context("probe: write canary")?;
 
-    match store.compare_and_put(KEY, b"tandem probe: stale write\n", Some(STALE_ETAG)) {
+    match store.compare_and_put(PROBE_KEY, b"tandem probe: stale write\n", Some(STALE_ETAG)) {
         Err(CasError::Conflict) => {}
         Ok(_) => return Ok(false),
         Err(CasError::Other(err)) => return Err(err.context("probe: stale conditional put")),
     }
 
-    match store.compare_and_put(KEY, b"tandem probe: fresh write\n", Some(&etag)) {
+    match store.compare_and_put(PROBE_KEY, b"tandem probe: fresh write\n", Some(&etag)) {
         Ok(_) => Ok(true),
         Err(CasError::Conflict) => Ok(false),
         Err(CasError::Other(err)) => Err(err.context("probe: fresh conditional put")),
@@ -923,6 +864,57 @@ impl ObjectStore for S3ObjectStore {
 mod tests {
     use super::*;
 
+    /// Every test that sends an S3 request must have a subscriber. A call site
+    /// that a thread without one reaches first can stay off for all threads.
+    #[cfg(feature = "s3")]
+    fn with_http_trace(test: impl FnOnce()) -> http_trace::Capture {
+        let output = http_trace::test_capture();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(output.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, test);
+        output
+    }
+
+    /// S3 answers 404 for a missing bucket too, and a read maps that to "no such
+    /// object".
+    #[cfg(feature = "s3")]
+    #[test]
+    fn an_access_check_fails_on_a_missing_s3_bucket() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "the client closed the connection");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = "<Error><Code>NoSuchBucket</Code></Error>";
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        with_http_trace(|| {
+            let spec = format!("missing?endpoint=http://{address}&anonymous=true");
+            let store = S3ObjectStore::open(&spec).unwrap();
+            assert_eq!(store.get(READY_KEY).unwrap(), None);
+            assert_eq!(
+                check_access(&store).unwrap_err().reason,
+                "bucket_write_failed"
+            );
+        });
+    }
+
     #[cfg(feature = "s3")]
     #[test]
     fn s3_attempt_trace_distinguishes_retry_and_missing_etag_rejection() {
@@ -960,13 +952,7 @@ mod tests {
             }
             methods
         });
-        let output = http_trace::test_capture();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(output.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let output = with_http_trace(|| {
             let store = S3ObjectStore::open(&format!(
                 "test/prefix?endpoint=http://{address}&anonymous=true"
             ))
@@ -1214,7 +1200,7 @@ mod tests {
             eprintln!("skipping: set TANDEM_TEST_S3_BUCKET to run the S3 backend test");
             return;
         };
-        let store = open(&spec).expect("open S3 bucket");
+        let store = open(&spec, &Metrics::default()).expect("open S3 bucket");
         assert_eq!(store.backend_name(), "s3");
         let salt = format!(
             "s3-{}",
@@ -1240,8 +1226,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let store = open("s3://tandem-drop-probe?endpoint=http://127.0.0.1:1&anonymous=true")
-                .expect("open S3 bucket");
+            let store = open(
+                "s3://tandem-drop-probe?endpoint=http://127.0.0.1:1&anonymous=true",
+                &Metrics::default(),
+            )
+            .expect("open S3 bucket");
             drop(store);
         });
     }

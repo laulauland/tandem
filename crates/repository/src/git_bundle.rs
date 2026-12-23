@@ -22,7 +22,7 @@ use prost::Message as _;
 use jj_tandem_jj::{proto_convert, protos};
 
 use super::{
-    storage_v2, FaultPoints, ImportLocalGitSummary, InvalidRequest, Repository, StagingBudget,
+    storage_v2, FaultPoints, HostResources, ImportLocalGitSummary, InvalidRequest, Repository,
     RAW_GIT_COMMIT_MAGIC,
 };
 
@@ -42,11 +42,11 @@ impl Repository {
             bundle_bytes,
             branch,
             FaultPoints::from_environment(),
-            Arc::new(StagingBudget::default()),
+            HostResources::default(),
         )
     }
 
-    /// Import a Git bundle under an explicit fault set and staging budget.
+    /// Import a Git bundle under an explicit fault set and host.
     pub fn import_git_bundle_with_faults_and_budget(
         settings: &UserSettings,
         repo_dir: std::path::PathBuf,
@@ -54,7 +54,7 @@ impl Repository {
         bundle_bytes: &[u8],
         branch: Option<&str>,
         faults: Arc<FaultPoints>,
-        staging_budget: Arc<StagingBudget>,
+        host: impl Into<HostResources>,
     ) -> Result<(Self, ImportLocalGitSummary)> {
         if bundle_bytes.is_empty() {
             return Err(anyhow::Error::new(InvalidRequest(
@@ -92,7 +92,7 @@ impl Repository {
             &bare_dir,
             branch,
             faults,
-            staging_budget,
+            host,
         )
     }
 

@@ -8,7 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use jj_tandem_protocol::forge::{ForgeGrant, ForgeRole, WhoAmIResponse};
 use jj_tandem_repository::PublishAuthority;
 
@@ -187,6 +188,15 @@ fn nonempty_header(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// The address that the listener, or a test, attached to the request.
+pub(crate) fn peer_addr(extensions: &Extensions) -> Option<SocketAddr> {
+    let connected = extensions.get::<ConnectInfo<SocketAddr>>();
+    let mocked = extensions.get::<MockConnectInfo<SocketAddr>>();
+    connected
+        .map(|info| info.0)
+        .or_else(|| mocked.map(|info| info.0))
 }
 
 /// Authenticate a request under `auth_mode` for an optional repository scope.

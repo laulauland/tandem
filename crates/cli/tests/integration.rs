@@ -46,6 +46,8 @@ mod handshake;
 mod http_api;
 #[path = "integration/log_streaming.rs"]
 mod log_streaming;
+#[path = "integration/monitoring.rs"]
+mod monitoring;
 #[path = "integration/operation_upload.rs"]
 mod operation_upload;
 #[path = "integration/rest_probe.rs"]

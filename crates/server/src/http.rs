@@ -127,6 +127,8 @@ pub fn router(server: Arc<Server>) -> Router {
             Arc::clone(&server),
             require_authority,
         ))
+        // Outside the authority check, so that a refusal has a route too.
+        .route_layer(axum::middleware::from_fn(crate::ops::tag_route))
         .layer(DefaultBodyLimit::max(wire::MAX_REQUEST_BODY_BYTES))
         .with_state(server)
 }
@@ -151,16 +153,7 @@ async fn require_authority(
     {
         context
     } else {
-        let peer_addr = request
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0)
-            .or_else(|| {
-                request
-                    .extensions()
-                    .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
-                    .map(|info| info.0)
-            });
+        let peer_addr = crate::auth::peer_addr(request.extensions());
         crate::auth::authenticate_request(&server.auth_mode, peer_addr, request.headers(), None)
             .await
             .map_err(|(status, message)| {
@@ -213,7 +206,7 @@ async fn require_authority(
         let permit = server
             .acquire_publish()
             .await
-            .map_err(publish_admission_error)?;
+            .map_err(|error| publish_admission_error(&server, error))?;
         request
             .extensions_mut()
             .insert(Arc::new(super::PublishPermitCell(std::sync::Mutex::new(
@@ -894,8 +887,11 @@ async fn update_heads(
     ))
 }
 
-fn publish_admission_error(error: anyhow::Error) -> ApiError {
+fn publish_admission_error(server: &Server, error: anyhow::Error) -> ApiError {
     if error.downcast_ref::<super::PublishQueueFull>().is_some() {
+        // Counted here, because a full queue also refuses background work, and
+        // that is not an answer to a publisher.
+        server.publish_admission.metrics.rejected();
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
     } else {
         ApiError::internal(error)
@@ -1551,27 +1547,31 @@ async fn events(
     State(server): State<Arc<Server>>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     tracing::info!(rpc_method = "events", "watcher subscribed");
-    let stream = BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(
-        |event| async move {
-            let event = event.ok()?;
-            let (name, data) = match event {
-                ForgeEvent::HeadsUpdated { version } => {
-                    let body = wire::HeadsEventBody { version };
-                    ("heads", serde_json::to_string(&body).ok()?)
-                }
-                ForgeEvent::WorkspaceUpdated { .. } => {
-                    ("workspace_updated", serde_json::to_string(&event).ok()?)
-                }
-                ForgeEvent::RepoLanded { .. } => {
-                    ("repo_landed", serde_json::to_string(&event).ok()?)
-                }
-                ForgeEvent::CheckUpdated { .. } => {
-                    ("check_updated", serde_json::to_string(&event).ok()?)
-                }
-            };
-            Some(Ok(Event::default().event(name).data(data)))
-        },
-    );
+    // The stream owns the guard, so the count ends when the connection does.
+    let subscriber = server.repository.metrics().event_subscriber();
+    let stream =
+        BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(move |event| {
+            let _counted = &subscriber;
+            async move {
+                let event = event.ok()?;
+                let (name, data) = match event {
+                    ForgeEvent::HeadsUpdated { version } => {
+                        let body = wire::HeadsEventBody { version };
+                        ("heads", serde_json::to_string(&body).ok()?)
+                    }
+                    ForgeEvent::WorkspaceUpdated { .. } => {
+                        ("workspace_updated", serde_json::to_string(&event).ok()?)
+                    }
+                    ForgeEvent::RepoLanded { .. } => {
+                        ("repo_landed", serde_json::to_string(&event).ok()?)
+                    }
+                    ForgeEvent::CheckUpdated { .. } => {
+                        ("check_updated", serde_json::to_string(&event).ok()?)
+                    }
+                };
+                Some(Ok(Event::default().event(name).data(data)))
+            }
+        });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

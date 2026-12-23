@@ -26,6 +26,62 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
+            "/readyz": {
+                "get": {
+                    "operationId": "readyz",
+                    "summary": "Readiness probe: can this host read the bucket and accept writes",
+                    "responses": {
+                        "200": {
+                            "description": "Host is ready",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Readiness"}
+                                }
+                            }
+                        },
+                        "503": {
+                            "description": "Host is not ready; the body has the reasons",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/Readiness"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/metrics": {
+                "get": {
+                    "operationId": "metrics",
+                    "summary": "Prometheus metrics; needs admin authority on every repository",
+                    "responses": {
+                        "200": {
+                            "description": "Prometheus text format",
+                            "content": {
+                                "text/plain": {
+                                    "schema": {"type": "string"}
+                                }
+                            }
+                        },
+                        "401": {
+                            "description": "Authentication failed",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        },
+                        "403": {
+                            "description": "Identity is not an admin of every repository",
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/ErrorBody"}
+                                }
+                            }
+                        }
+                    }
+                }
+            },
             "/api/whoami": {
                 "get": {
                     "operationId": "whoami",
@@ -1806,6 +1862,15 @@ const OPENAPI_JSON: &str = r##"{
                     "required": ["error"],
                     "properties": {
                         "error": {"type": "string"}
+                    }
+                },
+                "Readiness": {
+                    "type": "object",
+                    "required": ["ready", "role", "reasons"],
+                    "properties": {
+                        "ready": {"type": "boolean"},
+                        "role": {"type": "string", "enum": ["active", "standby", "fenced"]},
+                        "reasons": {"type": "array", "items": {"type": "string"}}
                     }
                 },
                 "ForgeRole": {

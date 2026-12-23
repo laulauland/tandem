@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
+use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -23,8 +23,9 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_protocol::wire;
-use jj_tandem_repository::{ImportLocalGitSummary, Repository};
-use jj_tandem_storage::{CasError, ObjectStore};
+use jj_tandem_repository::{HostResources, ImportLocalGitSummary, Repository};
+use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics};
+use jj_tandem_storage::{AccessFailure, CasError, ObjectStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -115,7 +116,7 @@ pub struct ForgeServer {
     control_body_admission: Arc<Semaphore>,
     publish_admission: Arc<Semaphore>,
     faults: Arc<jj_tandem_repository::FaultPoints>,
-    staging_budget: Arc<jj_tandem_repository::StagingBudget>,
+    resources: HostResources,
     public_url: String,
     max_resident_engines: usize,
     github_app: Arc<crate::github_mirror::GitHubAppSlot>,
@@ -129,7 +130,8 @@ impl ForgeServer {
         auth_mode: AuthMode,
     ) -> Result<Self> {
         let bucket_spec = bucket_spec.into();
-        let bucket = jj_tandem_storage::open(&bucket_spec)
+        let resources = HostResources::default();
+        let bucket = jj_tandem_storage::open(&bucket_spec, &resources.metrics)
             .with_context(|| format!("open forge bucket {bucket_spec}"))?;
         let conditional_put = match jj_tandem_storage::probe_conditional_put(bucket.as_ref()) {
             Ok(supported) => supported,
@@ -169,7 +171,7 @@ impl ForgeServer {
             control_body_admission: Arc::new(Semaphore::new(crate::FORGE_CONTROL_BODY_ADMISSION)),
             publish_admission: Arc::new(Semaphore::new(crate::FORGE_PUBLISH_ADMISSION)),
             faults: jj_tandem_repository::FaultPoints::from_environment(),
-            staging_budget: Arc::new(jj_tandem_repository::StagingBudget::default()),
+            resources,
             public_url,
             max_resident_engines,
             github_app,
@@ -217,6 +219,31 @@ impl ForgeServer {
 
     pub fn max_resident_engines(&self) -> usize {
         self.max_resident_engines
+    }
+
+    pub(crate) fn auth_mode(&self) -> &AuthMode {
+        &self.auth_mode
+    }
+
+    pub(crate) fn metrics(&self) -> &Metrics {
+        &self.resources.metrics
+    }
+
+    pub(crate) fn sample(&self, ready: bool) -> HostSample {
+        HostSample {
+            ready,
+            resident_engines: self.engines.len(),
+            resident_engines_limit: self.max_resident_engines,
+            staged_bytes: self.resources.staging_budget.used(),
+            staged_bytes_limit: self.resources.staging_budget.limit(),
+            cache_used_bytes: self
+                .engines
+                .sum_ready(|engine| engine.repository.cache_used_bytes()),
+        }
+    }
+
+    pub(crate) fn check_bucket_access(&self) -> std::result::Result<(), AccessFailure> {
+        jj_tandem_storage::check_access(self.bucket.as_ref())
     }
 
     /// Evict resident engines that no active request is using.
@@ -523,6 +550,21 @@ impl ForgeServer {
         Ok(recovered)
     }
 
+    fn engine(&self, name: &str, repository: Repository) -> Arc<Server> {
+        Arc::new(
+            Server::from_repository_with_admissions(
+                repository,
+                name,
+                self.auth_mode.clone(),
+                self.body_admission.clone(),
+                self.control_body_admission.clone(),
+                self.publish_admission.clone(),
+            )
+            .with_github_app_slot(Arc::clone(&self.github_app))
+            .with_mirror_notify(Arc::clone(&self.mirror_notify)),
+        )
+    }
+
     fn open_engine(&self, name: &str, initialize: bool) -> Result<Arc<Server>> {
         let settings = crate::user_settings()?;
         let cache = self.repo_cache_dir(name);
@@ -534,19 +576,9 @@ impl ForgeServer {
                 cache.clone(),
                 Some(&bucket_spec),
                 self.faults.clone(),
-                self.staging_budget.clone(),
+                self.resources.clone(),
             )?;
-            let server = Arc::new(
-                Server::from_repository_with_admissions(
-                    repository,
-                    self.auth_mode.clone(),
-                    self.body_admission.clone(),
-                    self.control_body_admission.clone(),
-                    self.publish_admission.clone(),
-                )
-                .with_github_app_slot(Arc::clone(&self.github_app))
-                .with_mirror_notify(Arc::clone(&self.mirror_notify)),
-            );
+            let server = self.engine(name, repository);
             if initialize {
                 server.durably_initialize()?;
             }
@@ -586,19 +618,9 @@ impl ForgeServer {
             source,
             branch,
             self.faults.clone(),
-            self.staging_budget.clone(),
+            self.resources.clone(),
         )?;
-        let server = Arc::new(
-            Server::from_repository_with_admissions(
-                repository,
-                self.auth_mode.clone(),
-                self.body_admission.clone(),
-                self.control_body_admission.clone(),
-                self.publish_admission.clone(),
-            )
-            .with_github_app_slot(Arc::clone(&self.github_app))
-            .with_mirror_notify(Arc::clone(&self.mirror_notify)),
-        );
+        let server = self.engine(name, repository);
         Ok((server, summary))
     }
 
@@ -618,23 +640,14 @@ impl ForgeServer {
             bundle_bytes,
             branch,
             self.faults.clone(),
-            self.staging_budget.clone(),
+            self.resources.clone(),
         )?;
-        let server = Arc::new(
-            Server::from_repository_with_admissions(
-                repository,
-                self.auth_mode.clone(),
-                self.body_admission.clone(),
-                self.control_body_admission.clone(),
-                self.publish_admission.clone(),
-            )
-            .with_github_app_slot(Arc::clone(&self.github_app))
-            .with_mirror_notify(Arc::clone(&self.mirror_notify)),
-        );
+        let server = self.engine(name, repository);
         Ok((server, summary))
     }
 
-    pub async fn compact_due_repos(self: &Arc<Self>) -> usize {
+    /// `actor` is the one compaction handle of this host.
+    pub async fn compact_due_repos(self: &Arc<Self>, actor: &ActorMetrics) -> usize {
         let repo_names = match blocking(Arc::clone(self), |server| {
             Ok(server
                 .read_catalog()?
@@ -650,12 +663,16 @@ impl ForgeServer {
             Ok(names) => names,
             Err(error) => {
                 tracing::warn!(%error, "could not read forge catalog for background compaction");
+                actor.failed();
                 return 0;
             }
         };
 
+        let queue = actor.queue();
         let mut compacted = 0usize;
-        for name in repo_names {
+        let total = repo_names.len();
+        for (index, name) in repo_names.into_iter().enumerate() {
+            queue.waiting(total - index - 1);
             let loaded = blocking(Arc::clone(self), {
                 let name = name.clone();
                 move |server| server.load_ready_engine(&name)
@@ -666,10 +683,11 @@ impl ForgeServer {
                 Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(repository = %name, %error, "could not open repository for background compaction");
+                    actor.failed();
                     continue;
                 }
             };
-            match lease.engine.compact_if_due().await {
+            match lease.engine.compact_if_due(actor).await {
                 Ok(Some(stats)) => {
                     compacted += 1;
                     tracing::info!(
@@ -856,6 +874,25 @@ impl<T> LoadingSlots<T> {
             .unwrap_or_else(|error| error.into_inner().len())
     }
 
+    /// Read the loaded engines in place. A clone of one would look like a user
+    /// to `evict_idle`.
+    fn sum_ready(&self, value: impl Fn(&T) -> u64) -> u64 {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries
+            .values()
+            .map(|slot| {
+                let state = slot.state.lock().unwrap_or_else(|error| error.into_inner());
+                match &*state {
+                    LoadState::Ready(engine) => value(engine),
+                    LoadState::Loading { .. } | LoadState::Failed(_) => 0,
+                }
+            })
+            .sum()
+    }
+
     fn at_capacity(&self) -> bool {
         self.len() >= self.max_resident
     }
@@ -1026,7 +1063,7 @@ fn repo_summary(record: &CatalogRepo) -> RepoSummary {
 
 pub fn router(server: Arc<ForgeServer>) -> Router {
     Router::new()
-        .route("/healthz", get(health))
+        .route("/healthz", get(crate::ops::health))
         .route("/", get(homepage))
         .route("/architecture", get(architecture))
         .route("/docs", get(docs_index))
@@ -1049,6 +1086,7 @@ pub fn router(server: Arc<ForgeServer>) -> Router {
         .route("/api/repos/{name}/import-local", post(import_local_repo))
         .route("/api/repos/{name}/import-bundle", post(import_bundle_repo))
         .route("/api/repos/{name}/import-github", post(import_github_repo))
+        .route_layer(axum::middleware::from_fn(crate::ops::tag_route))
         .fallback(forward_repository)
         .layer(axum::extract::DefaultBodyLimit::max(
             wire::MAX_REQUEST_BODY_BYTES,
@@ -1144,17 +1182,10 @@ where
 }
 
 fn auth_inputs(request: &Request) -> (Option<std::net::SocketAddr>, axum::http::HeaderMap) {
-    let connect_info = request
-        .extensions()
-        .get::<ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0)
-        .or_else(|| {
-            request
-                .extensions()
-                .get::<axum::extract::connect_info::MockConnectInfo<std::net::SocketAddr>>()
-                .map(|info| info.0)
-        });
-    (connect_info, request.headers().clone())
+    (
+        auth::peer_addr(request.extensions()),
+        request.headers().clone(),
+    )
 }
 
 async fn authenticate(
@@ -1168,15 +1199,20 @@ async fn authenticate(
         .map_err(|(status, message)| ForgeError::new(status, message))
 }
 
-fn require_admin(context: &PeerContext, repo: Option<&str>) -> ForgeResult<()> {
+/// Admin of `repo`, or of every repository for `None`.
+pub(crate) fn is_admin(context: &PeerContext, repo: Option<&str>) -> bool {
     // The highest role reported by whoami may only apply to some repositories.
-    if context.grants.iter().any(|grant| {
+    context.grants.iter().any(|grant| {
         grant.role == ForgeRole::Admin
             && match repo {
                 Some(name) => grant.matches_repo(name),
                 None => grant.repos.iter().any(|pattern| pattern == "*"),
             }
-    }) {
+    })
+}
+
+fn require_admin(context: &PeerContext, repo: Option<&str>) -> ForgeResult<()> {
+    if is_admin(context, repo) {
         Ok(())
     } else {
         Err(ForgeError::new(
@@ -1237,10 +1273,6 @@ async fn cleanup_failed_provisioning(
 }
 
 // ─── Site assets ─────────────────────────────────────────────────────────────
-
-async fn health() -> &'static str {
-    "ok\n"
-}
 
 fn resolve_display_url(server: &ForgeServer, headers: &axum::http::HeaderMap) -> String {
     if !server.public_url.is_empty() {
@@ -2490,6 +2522,7 @@ mod tests {
     use std::process::Command;
 
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::{HeaderMap, Method, Request as HttpRequest, StatusCode};
     use jj_tandem_protocol::forge::{
         CheckRun, CheckStatus, ForgeGrant, ForgeRole, ListChecksResponse, SnapshotResponse,
@@ -2657,14 +2690,6 @@ mod tests {
         .with_public_url("https://forge.example.org/");
         let harness = harness_with_forge(forge, dir, cache_root);
 
-        let (status, _, body) = call(
-            &harness.router,
-            build_request(Method::GET, "/healthz", None, &[], None),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(&body[..], b"ok\n");
-
         let (status, headers, body) = call(
             &harness.router,
             build_request(Method::GET, "/", None, &[], None),
@@ -2678,6 +2703,15 @@ mod tests {
         assert!(html.contains("data-copy="));
         assert!(html.contains("Quickstart"));
         assert!(html.contains("arch-diagram"));
+
+        // An embedder can use this router without the monitoring endpoints.
+        let (status, _, body) = call(
+            &harness.router,
+            build_request(Method::GET, "/healthz", None, &[], None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], b"ok\n");
 
         let dir_no_public = tempfile::tempdir().unwrap();
         let cache_no_public = dir_no_public.path().join("cache");
@@ -4085,6 +4119,7 @@ mod tests {
         let second = slots.load("second".into(), || Ok(Arc::new(2))).unwrap();
         assert_eq!(slots.len(), 2);
         assert_eq!(slots.evict_idle(), 0, "held engines are not idle");
+        assert_eq!(slots.sum_ready(|value| *value as u64 * 10), 30);
 
         let error = slots.load("third".into(), || Ok(Arc::new(3))).unwrap_err();
         assert!(LoadingSlots::<usize>::is_capacity_error(&error));
@@ -4122,6 +4157,8 @@ mod tests {
         assert!(doc["info"]["version"].is_string());
         for path in [
             "/healthz",
+            "/readyz",
+            "/metrics",
             "/api/whoami",
             "/api/github/app",
             "/api/github/setup",
@@ -4543,8 +4580,9 @@ mod tests {
         assert!(exported.starts_with(b"# v2 git bundle"));
 
         // Background compaction compacts dirty repo once, then idles cleanly.
-        assert_eq!(harness.forge.compact_due_repos().await, 1);
-        assert_eq!(harness.forge.compact_due_repos().await, 0);
+        let actor = crate::compaction_actor(harness.forge.metrics());
+        assert_eq!(harness.forge.compact_due_repos(&actor).await, 1);
+        assert_eq!(harness.forge.compact_due_repos(&actor).await, 0);
 
         // Soft delete keeps bucket objects; purge deletes every prefix object.
         let (status, _) = call_simple(
@@ -4592,6 +4630,47 @@ mod tests {
             .list_prefix("repos/bundle-app/")
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_compaction_queue_has_only_waiting_work_and_ends_with_the_pass() {
+        let harness = harness();
+        for name in ["a", "b", "c"] {
+            let body = serde_json::json!({ "name": name });
+            let (status, _) =
+                call_simple(&harness.router, Method::POST, "/api/repos", Some(body), &[]).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let depth = |expected: usize| {
+            harness
+                .forge
+                .metrics()
+                .render(HostSample::default())
+                .contains(&format!(
+                    "tandem_actor_queue_depth{{actor=\"compaction\"}} {expected}\n"
+                ))
+        };
+        // The pass stops at the second repository, because a publish holds it.
+        let second = harness.forge.load_ready_engine("b").unwrap().unwrap();
+        let publish = second.engine.acquire_publish().await.unwrap();
+        let pass = tokio::spawn({
+            let forge = Arc::clone(&harness.forge);
+            async move {
+                let actor = crate::compaction_actor(forge.metrics());
+                forge.compact_due_repos(&actor).await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !depth(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("one repository is done, one is in progress, and one waits");
+        pass.abort();
+        assert!(pass.await.unwrap_err().is_cancelled());
+        assert!(depth(0), "an aborted pass leaves no queue");
+        drop(publish);
     }
 
     #[tokio::test]

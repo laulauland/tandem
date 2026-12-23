@@ -7,7 +7,9 @@ pub mod github_mirror;
 mod http;
 mod logging;
 pub mod openapi;
+mod ops;
 mod process;
+pub mod readiness;
 pub mod site;
 pub mod tailscale;
 mod writer;
@@ -34,6 +36,7 @@ use jj_tandem_protocol::wire::{self, FetchObjectItem, FetchObjectKey};
 use jj_tandem_repository::{
     MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
 };
+use jj_tandem_storage::metrics::{ActorMetrics, GaugeGuard, HostSample, Metrics, PublishMetrics};
 use tokio::sync::broadcast;
 
 pub struct Server {
@@ -48,6 +51,8 @@ pub struct Server {
     mirror_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// The repository label of a host that serves one unnamed repository.
+const SINGLE_REPOSITORY: &str = "single";
 const MAX_DECODED_BODIES: usize = 4;
 const MAX_ACTIVE_PUBLISHES: usize = 4;
 const MAX_QUEUED_PUBLISHES_PER_REPOSITORY: usize = 8;
@@ -61,14 +66,24 @@ struct PublishAdmission {
     repository: Arc<tokio::sync::Semaphore>,
     host: Arc<tokio::sync::Semaphore>,
     queued: AtomicUsize,
+    metrics: PublishMetrics,
 }
 
 #[derive(Debug)]
 struct PublishPermit {
     _repository: tokio::sync::OwnedSemaphorePermit,
     _host: tokio::sync::OwnedSemaphorePermit,
+    _active: GaugeGuard,
+    metrics: PublishMetrics,
+    admitted: std::time::Instant,
     wait_ms: u64,
     queue_depth: usize,
+}
+
+impl Drop for PublishPermit {
+    fn drop(&mut self) {
+        self.metrics.held(self.admitted.elapsed());
+    }
 }
 
 struct PublishPermitCell(std::sync::Mutex<Option<PublishPermit>>);
@@ -93,16 +108,18 @@ impl Drop for QueueReservation<'_> {
 }
 
 impl PublishAdmission {
-    fn new(host: Arc<tokio::sync::Semaphore>) -> Self {
+    fn new(host: Arc<tokio::sync::Semaphore>, metrics: PublishMetrics) -> Self {
         Self {
             repository: Arc::new(tokio::sync::Semaphore::new(1)),
             host,
             queued: AtomicUsize::new(0),
+            metrics,
         }
     }
 
     async fn acquire(&self) -> Result<PublishPermit> {
         let started = std::time::Instant::now();
+        let waiting = self.metrics.queued();
         let (repository, queue_depth) = match self.repository.clone().try_acquire_owned() {
             Ok(permit) => (permit, 0),
             Err(_) => {
@@ -129,10 +146,15 @@ impl PublishAdmission {
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("host publish admission closed"))?;
+        drop(waiting);
+        let waited = started.elapsed();
         Ok(PublishPermit {
             _repository: repository,
             _host: host,
-            wait_ms: started.elapsed().as_millis() as u64,
+            _active: self.metrics.admitted(waited),
+            metrics: self.metrics.clone(),
+            admitted: std::time::Instant::now(),
+            wait_ms: waited.as_millis() as u64,
             queue_depth,
         })
     }
@@ -159,6 +181,7 @@ impl Server {
         let settings = user_settings()?;
         Ok(Self::from_repository_with_admissions(
             Repository::new(&settings, repo, bucket)?,
+            SINGLE_REPOSITORY,
             auth_mode,
             Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
             Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
@@ -185,6 +208,7 @@ impl Server {
                 faults,
                 staging_budget,
             )?,
+            SINGLE_REPOSITORY,
             auth_mode,
             body_admission,
             control_body_admission,
@@ -215,6 +239,7 @@ impl Server {
     pub fn from_repository(repository: Repository, auth_mode: AuthMode) -> Self {
         Self::from_repository_with_admissions(
             repository,
+            SINGLE_REPOSITORY,
             auth_mode,
             Arc::new(tokio::sync::Semaphore::new(FORGE_BODY_ADMISSION)),
             Arc::new(tokio::sync::Semaphore::new(FORGE_CONTROL_BODY_ADMISSION)),
@@ -222,23 +247,38 @@ impl Server {
         )
     }
 
+    /// `name` labels the publish metrics.
     pub(crate) fn from_repository_with_admissions(
         repository: Repository,
+        name: &str,
         auth_mode: AuthMode,
         body_admission: Arc<tokio::sync::Semaphore>,
         control_body_admission: Arc<tokio::sync::Semaphore>,
         host_publish: Arc<tokio::sync::Semaphore>,
     ) -> Self {
+        let publish_metrics = repository.metrics().publisher(name);
         Self {
             repository: Arc::new(repository),
             auth_mode,
             writer_roles: writer::WriterRoles::new(),
             body_admission,
             control_body_admission,
-            publish_admission: PublishAdmission::new(host_publish),
+            publish_admission: PublishAdmission::new(host_publish, publish_metrics),
             github_app: Arc::new(github_mirror::GitHubAppSlot::empty(PathBuf::new())),
             mirror_notify: Arc::new(tokio::sync::Notify::new()),
             mirror_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn sample(&self, ready: bool) -> HostSample {
+        let staging = self.repository.staging_budget();
+        HostSample {
+            ready,
+            resident_engines: 1,
+            resident_engines_limit: 1,
+            staged_bytes: staging.used(),
+            staged_bytes_limit: staging.limit(),
+            cache_used_bytes: self.repository.cache_used_bytes(),
         }
     }
 
@@ -463,7 +503,11 @@ impl Server {
         req: LandRequest,
         authority: &PublishAuthority,
     ) -> Result<LandResponse> {
-        self.repository.land_sync(req, authority)
+        let started = std::time::Instant::now();
+        let result = self.repository.land_sync(req, authority);
+        let outcome = result.as_ref().map_or_else(land_failure, |_| "ok");
+        self.repository.metrics().landed(outcome, started.elapsed());
+        result
     }
 
     pub fn report_check_sync(&self, req: ReportCheckRequest, reporter: String) -> Result<CheckRun> {
@@ -679,7 +723,13 @@ impl Server {
         &self,
         gc: bool,
     ) -> Result<jj_tandem_protocol::forge::CompactResponse> {
-        self.repository.compact_sync(gc)
+        let started = std::time::Instant::now();
+        let result = self.repository.compact_sync(gc);
+        self.repository.metrics().compacted(
+            result.as_ref().ok().map(|response| response.packed_objects),
+            started.elapsed(),
+        );
+        result
     }
 
     pub fn export_git_bundle_sync(
@@ -694,21 +744,54 @@ impl Server {
         self.repository.needs_background_compaction()
     }
 
+    /// `actor` is the one compaction handle of this host.
     pub async fn compact_if_due(
         self: &Arc<Self>,
+        actor: &ActorMetrics,
     ) -> Result<Option<jj_tandem_protocol::forge::CompactResponse>> {
-        let permit = self.acquire_publish().await?;
-        let server = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if !server.needs_background_compaction()? {
-                return Ok(None);
-            }
-            server.compact_sync(true).map(Some)
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("background compaction task failed: {error}"))?
+        let result = async {
+            let started = std::time::Instant::now();
+            let permit = self.acquire_publish().await?;
+            actor.waited(started.elapsed());
+            let server = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if !server.needs_background_compaction()? {
+                    return Ok(None);
+                }
+                server.compact_sync(true).map(Some)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("background compaction task failed: {error}"))?
+        }
+        .await;
+        if result.is_err() {
+            actor.failed();
+        }
+        result
     }
+}
+
+/// The bounded name of a landing that did not succeed.
+fn land_failure(error: &anyhow::Error) -> &'static str {
+    use jj_tandem_repository::{InvalidRequest, LandConflict, ShardConflict};
+    if error.is::<LandConflict>() || error.is::<ShardConflict>() {
+        "conflict"
+    } else if error.is::<ScopeDenied>() {
+        "denied"
+    } else if error.is::<InvalidRequest>() || error.is::<MalformedId>() || error.is::<NotFound>() {
+        "invalid"
+    } else {
+        "error"
+    }
+}
+
+const COMPACTION_IDLE: &str = "idle";
+const COMPACTION_RUNNING: &str = "running";
+
+/// The background compaction loop, as an actor in the metrics.
+fn compaction_actor(metrics: &Metrics) -> ActorMetrics {
+    metrics.actor("compaction", &[COMPACTION_IDLE, COMPACTION_RUNNING])
 }
 
 // Compatibility test hooks belong to the host, not the repository authority.
@@ -757,6 +840,8 @@ pub(crate) fn user_settings() -> Result<jj_lib::settings::UserSettings> {
 #[allow(dead_code)]
 pub struct ServeOptions {
     pub listen_addr: String,
+    /// A second address with only the monitoring endpoints and no authentication.
+    pub ops_listen_addr: Option<String>,
     pub repo_path: String,
     pub log_level: String,
     pub log_format: String,
@@ -809,7 +894,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
     let mirror_notify = Arc::new(tokio::sync::Notify::new());
 
     let auth_mode = opts.auth.into_mode();
-    let (router, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
+    let (host, api, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
         let server = Arc::new(
             Server::new(cache_root, opts.bucket.as_deref(), auth_mode)?
                 .with_github_app_slot(Arc::clone(&github_slot))
@@ -817,6 +902,7 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         );
         let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
         (
+            ops::Host::Single(Arc::clone(&server)),
             http::router(Arc::clone(&server)),
             bucket_status,
             Some(server),
@@ -848,12 +934,16 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             replay_ms: 0,
         };
         (
+            ops::Host::Forge(Arc::clone(&forge)),
             forge::router(Arc::clone(&forge)),
             bucket_status,
             None,
             Some(forge),
         )
     };
+    let compaction = compaction_actor(host.metrics());
+    let ops = ops::Ops::new(host);
+    let router = ops.router(api);
     let single_mirror_server = single_compactor.clone();
     let forge_mirror_server = forge_compactor.clone();
 
@@ -862,6 +952,25 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
         .with_context(|| format!("failed to bind {}", opts.listen_addr))?;
     let local_addr = listener.local_addr()?;
     tracing::info!(listen_addr = %local_addr, "tandem server listening on");
+    if let Some(addr) = &opts.ops_listen_addr {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind monitoring address {addr}"))?;
+        tracing::info!(
+            ops_listen_addr = %listener.local_addr()?,
+            "monitoring endpoints listening without authentication"
+        );
+        // Not drained at shutdown: a probe must be able to see the host stop.
+        let endpoints = ops.open_router();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, endpoints).await {
+                tracing::error!(%error, "monitoring listener failed");
+            }
+        });
+    }
+    // Not awaited at shutdown: a probe has its own thread, so a bucket that does
+    // not answer cannot keep the process alive.
+    tokio::spawn(ops.watch_bucket());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
     let control_socket_path = opts.control_socket.clone();
     if let Some(sock_path) = control_socket_path.clone() {
@@ -911,13 +1020,15 @@ pub async fn run_serve(opts: ServeOptions) -> Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {
+                compaction.set_state(COMPACTION_IDLE);
                 tokio::select! {
                     _ = interval.tick() => {
+                        compaction.set_state(COMPACTION_RUNNING);
                         if let Some(forge) = &forge_compactor {
-                            let compacted = forge.compact_due_repos().await;
+                            let compacted = forge.compact_due_repos(&compaction).await;
                             tracing::debug!(compacted, "background forge compaction tick complete");
                         } else if let Some(server) = &single_compactor {
-                            match server.compact_if_due().await {
+                            match server.compact_if_due(&compaction).await {
                                 Ok(Some(stats)) => {
                                     tracing::info!(
                                         checkpoint_id = %stats.checkpoint_id,
@@ -1077,6 +1188,30 @@ impl From<jj_tandem_repository::BucketStatus> for control::BucketStatus {
 mod admission_tests {
     use super::*;
 
+    fn admission_on(host: Arc<tokio::sync::Semaphore>) -> PublishAdmission {
+        PublishAdmission::new(host, Metrics::default().publisher("test"))
+    }
+
+    fn test_admission() -> PublishAdmission {
+        admission_on(Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES)))
+    }
+
+    /// An admission, and a reader of its `tandem_publish_*` series.
+    fn measured_admission(
+        host: Arc<tokio::sync::Semaphore>,
+    ) -> (Arc<PublishAdmission>, impl Fn(&str) -> f64) {
+        let metrics = Metrics::default();
+        let admission = Arc::new(PublishAdmission::new(host, metrics.publisher("app")));
+        let series = move |name: &str| {
+            let prefix = format!("tandem_publish_{name}{{repository=\"app\"}} ");
+            let page = metrics.render(HostSample::default());
+            page.lines()
+                .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+                .unwrap_or_else(|| panic!("no {name} in {page}"))
+        };
+        (admission, series)
+    }
+
     #[tokio::test]
     async fn decoded_body_admission_is_bounded_to_four() {
         let admission = Arc::new(tokio::sync::Semaphore::new(MAX_DECODED_BODIES));
@@ -1088,12 +1223,41 @@ mod admission_tests {
         assert!(admission.try_acquire_owned().is_ok());
     }
 
+    #[test]
+    fn a_failed_landing_has_a_bounded_name() {
+        use jj_tandem_repository::{InvalidRequest, LandConflict, ShardConflict};
+        let conflict = LandConflict {
+            message: "x".into(),
+            conflicted_paths: vec!["private/path".into()],
+        };
+        let stale = ShardConflict {
+            workspace: "w".into(),
+            expected: 1,
+            actual: 2,
+        };
+        for (error, expected) in [
+            (anyhow::Error::new(conflict), "conflict"),
+            (anyhow::Error::new(stale), "conflict"),
+            (anyhow::Error::new(ScopeDenied("x".into())), "denied"),
+            (anyhow::Error::new(InvalidRequest("x".into())), "invalid"),
+            (anyhow::Error::new(MalformedId("x".into())), "invalid"),
+            (anyhow::Error::new(NotFound("x".into())), "invalid"),
+            (anyhow::anyhow!("disk"), "error"),
+            (
+                anyhow::Error::new(ScopeDenied("x".into())).context("while landing"),
+                "denied",
+            ),
+        ] {
+            assert_eq!(land_failure(&error), expected, "{error:#}");
+        }
+    }
+
     #[tokio::test]
     async fn publish_queue_refuses_the_ninth_waiter_and_recovers() {
-        let admission = Arc::new(PublishAdmission::new(Arc::new(
-            tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES),
-        )));
+        let host = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES));
+        let (admission, series) = measured_admission(host);
         let active = admission.acquire().await.unwrap();
+        assert_eq!((series("active"), series("queued")), (1.0, 0.0));
         let mut waiters = Vec::new();
         for _ in 0..MAX_QUEUED_PUBLISHES_PER_REPOSITORY {
             let admission = admission.clone();
@@ -1112,20 +1276,28 @@ mod admission_tests {
             .unwrap_err()
             .to_string()
             .contains("queue is full"));
+        assert_eq!((series("active"), series("queued")), (1.0, 8.0));
+        assert_eq!(series("hold_seconds_count"), 0.0);
         drop(active);
         for waiter in waiters {
             drop(waiter.await.unwrap().unwrap());
         }
         assert_eq!(admission.queued.load(Ordering::Acquire), 0);
         drop(admission.acquire().await.unwrap());
+        assert_eq!((series("active"), series("queued")), (0.0, 0.0));
+        // The first, the eight that waited, and the last one.
+        for name in ["wait", "hold"] {
+            assert_eq!(series(&format!("{name}_seconds_count")), 10.0);
+            assert!(series(&format!("{name}_seconds_sum")) > 0.0);
+        }
     }
 
     #[tokio::test]
     async fn cancelled_publish_waiters_release_queue_capacity() {
-        let admission = Arc::new(PublishAdmission::new(Arc::new(
-            tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES),
-        )));
+        let host = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES));
+        let (admission, series) = measured_admission(host);
         let active = admission.acquire().await.unwrap();
+        assert_eq!((series("active"), series("queued")), (1.0, 0.0));
         let mut waiters = Vec::new();
         for _ in 0..MAX_QUEUED_PUBLISHES_PER_REPOSITORY {
             let admission = admission.clone();
@@ -1143,15 +1315,15 @@ mod admission_tests {
             let _ = waiter.await;
         }
         assert_eq!(admission.queued.load(Ordering::Acquire), 0);
+        // A caller that disconnects while it waits is not queued any more.
+        assert_eq!(series("queued"), 0.0);
         drop(active);
         drop(admission.acquire().await.unwrap());
     }
 
     #[tokio::test]
     async fn cancelled_handler_does_not_release_an_active_publish() {
-        let admission = Arc::new(PublishAdmission::new(Arc::new(
-            tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES),
-        )));
+        let admission = Arc::new(test_admission());
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let task_admission = admission.clone();
@@ -1191,13 +1363,32 @@ mod admission_tests {
     #[tokio::test]
     async fn one_slow_repository_leaves_publish_capacity_for_another() {
         let host = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_PUBLISHES));
-        let slow = PublishAdmission::new(host.clone());
-        let unrelated = PublishAdmission::new(host);
+        let slow = admission_on(host.clone());
+        let unrelated = admission_on(host);
         let _held = slow.acquire().await.unwrap();
         let other = tokio::time::timeout(Duration::from_secs(1), unrelated.acquire())
             .await
             .expect("an unrelated repository should not wait for the slow one")
             .unwrap();
         assert_eq!(other.queue_depth, 0);
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_waits_for_the_host_is_queued_and_not_active() {
+        let host = Arc::new(tokio::sync::Semaphore::new(1));
+        let (admission, series) = measured_admission(Arc::clone(&host));
+        let busy = host.acquire_owned().await.unwrap();
+        let waiter = tokio::spawn({
+            let admission = Arc::clone(&admission);
+            async move { admission.acquire().await }
+        });
+        while admission.repository.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!((series("active"), series("queued")), (0.0, 1.0));
+        drop(busy);
+        let permit = waiter.await.unwrap().unwrap();
+        assert_eq!((series("active"), series("queued")), (1.0, 0.0));
+        drop(permit);
     }
 }

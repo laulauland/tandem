@@ -25,7 +25,14 @@ harness = false
 name = "combined_publish"
 harness = false
 
+[[bench]]
+name = "scaling"
+path = "benches/scaling/main.rs"
+harness = false
+
 [dev-dependencies]
+axum.workspace = true
+base64.workspace = true
 jj-tandem-protocol.workspace = true
 futures.workspace = true
 jj-lib.workspace = true
@@ -37,7 +44,7 @@ anyhow.workspace = true
 jj-tandem-server.workspace = true
 jj-tandem-workspace.workspace = true
 jj-tandem-test-support.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
