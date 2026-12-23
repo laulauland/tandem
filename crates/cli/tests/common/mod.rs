@@ -26,29 +26,11 @@ pub fn tandem_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tandem")
 }
 
-/// Ports this process has already handed out.
-///
-/// Asking the kernel for port 0 and then dropping the listener leaves a window
-/// where the port is free again. That was survivable when every test file was
-/// its own process; the whole integration suite is now one process with dozens
-/// of threads, so the kernel will happily hand the same port to two of them
-/// inside that window. Remembering what was handed out closes the half of the
-/// race this process controls.
-static HANDED_OUT_PORTS: std::sync::Mutex<Option<std::collections::HashSet<u16>>> =
-    std::sync::Mutex::new(None);
-
+/// An address for a server process. No later call in this process, and no `:0`
+/// listener, is given the same port before the server binds it.
 pub fn free_addr() -> String {
-    for _ in 0..64 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind random port");
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
-        let mut taken = HANDED_OUT_PORTS.lock().expect("port registry");
-        if taken.get_or_insert_with(Default::default).insert(port) {
-            return format!("127.0.0.1:{port}");
-        }
-    }
-    panic!("could not find a port this process has not already used");
+    let listener = jj_tandem_test_support::cluster::bind("127.0.0.1:0").expect("bind a free port");
+    listener.local_addr().unwrap().to_string()
 }
 
 /// Create a temporary HOME directory for test isolation.

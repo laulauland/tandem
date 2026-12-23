@@ -9,6 +9,7 @@
 
 use std::future::IntoFuture;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -155,40 +156,34 @@ impl Cluster {
     }
 }
 
-/// Claim a listening socket, retrying a concrete port for a moment.
+/// Claim a listening socket. Port 0 means any free port.
 ///
-/// Bind through std so that the port is claimed before it is announced:
-/// learning the port from one listener and binding a second one leaves a window
-/// in which something else can take it.
-///
-/// A restart asks for the port the first boot was given, because the agents
-/// wrote that address into their store configuration and cannot be told a new
-/// one. Between the stop and the bind that port is free, and another lane of
-/// the simulation binding `:0` in the same process can be handed it. That is
-/// rare and it is not the seed's fault, so it is retried rather than reported:
-/// the other lane's server holds its port for the length of a case, so if it
-/// really is gone, the retries end and the error says so.
-fn bind(addr: &str) -> Result<std::net::TcpListener> {
-    const ATTEMPTS: usize = 50;
+/// The listener is bound before its address is announced, and a restart asks
+/// for the port of the first boot, because the agents keep that address in
+/// their store configuration. The port is free between the stop and the bind,
+/// so it must be one that nobody else is given: the operating system hands out
+/// only ports above [`PORTS`] to `:0` listeners and outgoing connections.
+pub fn bind(addr: &str) -> Result<std::net::TcpListener> {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let Some(host) = addr.strip_suffix(":0") else {
+        return std::net::TcpListener::bind(addr).with_context(|| format!("bind {addr}"));
+    };
+    // Test processes run side by side, so each starts at another place.
+    let start = std::process::id() as usize * 997;
     let mut last = None;
-    for attempt in 0..ATTEMPTS {
-        match std::net::TcpListener::bind(addr) {
+    for _ in 0..PORTS.len() {
+        let port =
+            PORTS.start + ((start + usize::from(NEXT.fetch_add(1, Relaxed))) % PORTS.len()) as u16;
+        match std::net::TcpListener::bind((host, port)) {
             Ok(listener) => return Ok(listener),
-            Err(err) if addr.ends_with(":0") => {
-                return Err(err).with_context(|| format!("bind {addr}"))
-            }
-            Err(err) => {
-                last = Some(err);
-                if attempt + 1 < ATTEMPTS {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
+            Err(err) => last = Some(err),
         }
     }
-    Err(last.expect("at least one attempt")).with_context(|| {
-        format!("bind {addr}: still taken after {ATTEMPTS} attempts; another lane took the port")
-    })
+    Err(last.expect("at least one attempt")).with_context(|| format!("bind {host}: no free port"))
 }
+
+/// Below the ephemeral range of Linux (32768) and of macOS (49152).
+const PORTS: std::ops::Range<u16> = 12000..32000;
 
 impl Drop for Cluster {
     fn drop(&mut self) {
