@@ -34,6 +34,31 @@ Before admitting clients, test access to the dedicated S3 bucket, run the
 forge with Tailscale authentication, and configure `tandem.dev/cap/forge`
 grants. Keep development filesystem buckets outside the server repo.
 
+## Kubernetes
+
+Adapt the [Kustomize base](../deploy/kubernetes/base) with your image and a
+dedicated bucket prefix. Supply the two AWS credential variables from
+[storage setup](self-hosting.md#use-your-own-s3-service) in the `tandem-s3`
+Secret. Use nodes where UID 10001 can query the mounted Tailscale socket,
+preserve the client's tailnet source address, and restrict the unauthenticated
+ops port to probes and trusted scrapers.
+
+Keep one replica per prefix. The StatefulSet waits for the old pod to terminate
+before reusing its name, so updates and drains interrupt service while the new
+pod starts with an empty cache. A disruption budget requiring one available
+pod would block drains. Fence an unreachable node before forcing deletion.
+A second replica requires server-side writer fencing and standby readiness.
+
+To rehearse recovery on Linux, build the release binary, then run
+`uv run python testing/kubernetes/bench.py` from the repository root with
+kubectl, mise and Docker with platform-specific image export. Have the node
+and MinIO images named in the [bench](../testing/kubernetes/bench.py) available
+locally. It packages the binary and runtime libraries, then runs the
+[kind overlay](../deploy/kubernetes/kind) with authentication disabled. Use
+only on an isolated machine. The bench removes the test image and cluster by
+default. If you keep the cluster, use the printed kubeconfig to inspect it
+and delete it when finished.
+
 ## Workspace access
 
 In `--auth tailscale` mode, authentication and authorization resolve per request

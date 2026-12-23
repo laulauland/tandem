@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*", "testing/*"]
+exclude = ["testing/kubernetes"]
 default-members = ["crates/cli"]
 resolver = "2"
 

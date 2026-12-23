@@ -1,0 +1,106 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tandem
+spec:
+  selector:
+    app: tandem
+  ports:
+    - name: api
+      port: 13013
+      targetPort: api
+---
+# Stable pod identity, separate from the client Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tandem-pods
+spec:
+  clusterIP: None
+  selector:
+    app: tandem
+  ports:
+    - name: api
+      port: 13013
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tandem
+spec:
+  serviceName: tandem-pods
+  # The old tandem-0 must terminate before its replacement starts.
+  # Never scale up until the server can fence writers with a lease.
+  replicas: 1
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app: tandem
+  template:
+    metadata:
+      labels:
+        app: tandem
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tandem
+          image: tandem:local
+          args: [serve, --listen, "0.0.0.0:13013", --repo, /cache, --log-format, json]
+          env:
+            - name: TANDEM_BUCKET
+              value: s3://your-bucket/tandem?region=us-east-1
+            - name: TANDEM_AUTH
+              value: tailscale
+            - name: TANDEM_OPS_LISTEN
+              value: "0.0.0.0:9464"
+            - name: HOME
+              value: /cache
+            - name: TMPDIR
+              value: /cache
+          envFrom:
+            - secretRef:
+                name: tandem-s3
+          ports:
+            - name: api
+              containerPort: 13013
+            - name: ops
+              containerPort: 9464
+          # Allow cold catalog recovery before liveness starts.
+          startupProbe:
+            httpGet: {path: /healthz, port: ops}
+            periodSeconds: 2
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+            periodSeconds: 5
+            failureThreshold: 1
+          livenessProbe:
+            httpGet: {path: /healthz, port: ops}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 3Gi}
+            limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 8Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: cache, mountPath: /cache}
+            - name: tailscale
+              mountPath: /var/run/tailscale/tailscaled.sock
+              readOnly: true
+      volumes:
+        - name: cache
+          emptyDir: {}
+        - name: tailscale
+          hostPath:
+            path: /var/run/tailscale/tailscaled.sock
+            type: Socket

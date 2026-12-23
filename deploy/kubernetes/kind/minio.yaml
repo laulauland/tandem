@@ -1,0 +1,69 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+---
+# Retain the bucket while the bench scales MinIO to zero.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bucket
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      securityContext:
+        fsGroup: 1001
+      containers:
+        - name: minio
+          image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+          imagePullPolicy: Never
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef: {name: tandem-s3, key: AWS_ACCESS_KEY_ID}
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: tandem-s3, key: AWS_SECRET_ACCESS_KEY}
+            - name: MINIO_DEFAULT_BUCKETS
+              value: bench
+          readinessProbe:
+            # The entrypoint runs a temporary server before creating the bucket.
+            exec:
+              command:
+                - sh
+                - -ec
+                - |
+                  grep -qx minio /proc/1/comm
+                  test -d /bitnami/minio/data/bench
+                  curl -fsS http://127.0.0.1:9000/minio/health/ready
+            periodSeconds: 1
+          volumeMounts:
+            - {name: bucket, mountPath: /bitnami/minio/data}
+      volumes:
+        - name: bucket
+          persistentVolumeClaim:
+            claimName: bucket
