@@ -1,18 +1,14 @@
 //! WAL entry and index object formats for the bucket.
 //!
 //! One publish = one immutable WAL entry, keyed by the operation id, holding
-//! the operation, its view, and the blobs that arrived since the previous
-//! publish. The op-heads set is one index object, updated by compare-and-swap.
+//! the operation, its view, and the objects that the operation adds to its
+//! ancestors. The op-heads set is one index object, updated by
+//! compare-and-swap.
 //!
-//! On blob attribution: the blob list of an entry is "everything written to the
-//! server since the last publish", not "everything this operation introduced".
-//! The three client store traits each hold their own connection, so there is no
-//! session to attribute blobs to, and under concurrency one agent's entry can
-//! carry another agent's not-yet-published blobs. That is intentional. The
-//! invariant is that every blob reachable from a published head is durable in
-//! the bucket before that head's index write is acknowledged — not a one-to-one
-//! mapping between operations and the blobs they introduce. Blobs are
-//! content-addressed, so a duplicate write is a no-op.
+//! Every object reachable from an indexed head is in the entries of that head
+//! and its ancestors, or in the checkpoint below them; ARCHITECTURE.md says
+//! what differs in entries from old releases. Objects are content-addressed, so
+//! one that is in two entries does no harm.
 //!
 //! The framing is hand-rolled rather than borrowed from the transport: this is
 //! a storage format that outlives the wire protocol.

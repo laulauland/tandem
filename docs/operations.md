@@ -112,6 +112,15 @@ One success brings it back. The log names the error of each failed probe;
 `/readyz` contains fixed words only. The probe does not detect a full local disk;
 monitor that on the host.
 
+`/readyz` says nothing about one repository. A repository that is
+[behind the bucket](../ARCHITECTURE.md#object-storage-and-recovery) refuses its
+own writes with `503`, and the others stay in service.
+`tandem_repositories_behind{state}` counts them: `behind` is normal for a moment
+during a publish, `blocked` could not apply the index of the bucket, and
+`poisoned` had a panic and needs a restart. After each successful probe the host
+tries to repair them, for 10 seconds at most, and the log names each repository
+that it could not repair, with the cause.
+
 In Kubernetes, use `/readyz` for `readinessProbe` with `periodSeconds: 5` and
 `failureThreshold: 1`: the 45 seconds are already the damping, and a higher
 threshold only adds to them. Use `/healthz` for `livenessProbe`, never `/readyz`:
@@ -137,6 +146,8 @@ Metrics that matter, and when to alert:
 | Metric | Alert when |
 | --- | --- |
 | `tandem_ready` | `== 0` for 2 minutes, or the target is absent. |
+| `tandem_repositories_behind{state}` | `state=~"blocked\|poisoned"` is more than 0 for 2 minutes: these repositories take no writes. The log names them. |
+| `tandem_damaged_caches` | It is more than 0: see [Damaged host caches](#damaged-host-caches). |
 | `tandem_http_requests_total{route,method,status}` | The share of `5xx` is more than 1% for 10 minutes. |
 | `tandem_publish_rejected_total{repository}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503` because the queue is full. |
 | `tandem_publish_wait_seconds`, `tandem_publish_hold_seconds` | p95 wait is more than 5 seconds. A high hold time is the cause; a high wait alone is contention. |
@@ -145,7 +156,7 @@ Metrics that matter, and when to alert:
 | `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
 | `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
 | `tandem_compaction_duration_seconds`, `tandem_repository_lock_hold_seconds{operation="compact"}` | It approaches the publish wait that you accept: compaction blocks publishes. |
-| `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: uploads and landings fail at 1. |
+| `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: publishes and landings get `503` at 1. |
 | `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
 
 Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
@@ -216,6 +227,26 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
 - `td github status`: inspects whether the host-side GitHub App is configured
   and its source (`/var/lib/tandem` or `TANDEM_GITHUB_APP_*` env override).
 
+The host cache of a repository also keeps uploads whose publish never came.
+Nothing removes them automatically. To get this space back, run a compaction,
+stop the forge, move `repos/<name>` out of its cache directory, and start the
+forge: it restores the repository from the bucket. Delete the moved directory
+only after an exact byte check. Uploads without a publish are lost, and their
+clients must run the command again.
+
+### Damaged host caches
+
+When the forge cannot open the host cache of a repository, it moves the cache to
+`damaged/<name>/<number>` in its cache directory and builds a new one from the
+bucket. Before the move, the log names the error and the directory. The old
+cache can have the only copy of an object that a release up to v0.5.0 did not store. Read some
+files of the repository, then delete the directory. The forge does not delete
+it, except together with the repository, so it uses disk space until then.
+
+An error of the bucket does not move a cache. An error of the operating system,
+such as too many open files, a full disk, or a missing permission, does not
+either: correct the cause, and the next request opens the repository again.
+
 ## Backups
 
 Replicate or version the bucket. A consistent recovery point requires the head
@@ -261,11 +292,20 @@ the local materialization.
   pointer naming a missing shard bundle, cannot be safely replayed.
 - A local repo ahead of an empty bucket is not a supported backfill path.
 
+A damaged file in the local materialization is not bucket damage. A publish that
+needs the object fails, and the error names the object, the file, and the repair:
+delete that file, and the server takes the object from the bucket again.
+
 Restore a mutually consistent index, manifest, checkpoint, segment, and WAL set
 into a new prefix, then run lost-disk recovery against it. Keep original
 evidence until byte-level verification and upstream Git comparison pass.
 
 ## Routine upgrades and shutdown
+
+There is no way back to v0.5.0 for a repository that has trees with old file
+modes (`100664`), such as an import of old Git history: this version stores
+their original bytes, and v0.5.0 cannot read them. The first publish after the
+upgrade also writes the originals of the trees that v0.5.0 stored.
 
 Before upgrading, test cold recovery on a copy of the existing bucket with the
 candidate binary; a warm-cache start does not verify compatibility. Drain or

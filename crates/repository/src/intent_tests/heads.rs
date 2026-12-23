@@ -1,7 +1,7 @@
 //! Several operation heads at once: what reads show, what a failed publish
 //! leaves, and how they come back from the bucket.
 
-use super::{files, write, Bucket, TestRepo, ADMIN};
+use super::{files, objects, write, Bucket, TestRepo, ADMIN};
 use crate::{InvalidRequest, Repository};
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
@@ -11,7 +11,7 @@ use jj_lib::repo::MutableRepo;
 use jj_tandem_protocol::forge::NewCommitRequest;
 use jj_tandem_wal as wal;
 
-fn set_bookmark(repo: &mut MutableRepo, name: &str, commit: &Commit) {
+pub(super) fn set_bookmark(repo: &mut MutableRepo, name: &str, commit: &Commit) {
     pollster::block_on(repo.add_head(commit)).unwrap();
     repo.set_local_bookmark_target(RefName::new(name), RefTarget::normal(commit.id().clone()));
 }
@@ -113,11 +113,10 @@ fn an_intent_converges_with_a_head_that_it_does_not_replace() {
 
     let id = repo.commit(&[], "intent", vec![write("intent", b"i")]);
     let commit = repo.resolve_rev_to_commit(&id).unwrap();
-    let objects = repo.stage_commits(&commit, &base).unwrap();
     let mut tx = base.start_transaction();
     set_bookmark(tx.repo_mut(), "intent", &commit);
     let replaced = [base.op_id().clone()];
-    repo.publish_transaction_sync(tx, "intent", objects, &replaced)
+    repo.publish_transaction_sync(tx, "intent", &replaced)
         .unwrap();
 
     let (_, heads, index) = published(&repo);
@@ -225,8 +224,8 @@ fn nothing_lands_on_a_conflicted_bookmark_until_somebody_resolves_it() {
 }
 
 /// Git needs a side of a conflict on disk to write the commit. Here the trees
-/// arrived with one operation and the commit with its sibling, so no order of
-/// whole entries that follows the operations is safe.
+/// are in the entry of one operation and the commit in that of its sibling, as
+/// v0.5.0 could write them, so no order of whole entries is safe.
 #[test]
 fn a_commit_replays_before_or_after_the_sibling_that_brought_its_trees() {
     let author = Bucket::new();
@@ -235,12 +234,12 @@ fn a_commit_replays_before_or_after_the_sibling_that_brought_its_trees() {
     let merge = author.commit(&[&sides[0], &sides[1]], "merge", vec![]);
     let commit = author.resolve_rev_to_commit(&merge).unwrap();
     assert!(commit.has_conflict());
-    let batch = author
-        .stage_commits(&commit, &author.load_head_repo().unwrap())
-        .unwrap();
-    let (last, contents): (Vec<_>, Vec<_>) = batch
-        .records()
-        .iter()
+    let entries = author.entries_added_by(|| {
+        author.set_bookmark_sync("merge", &merge, &ADMIN).unwrap();
+    });
+    let records = objects(&entries[0]);
+    let (last, contents): (Vec<_>, Vec<_>) = records
+        .into_iter()
         .partition(|record| record.id == commit.id().as_bytes());
 
     // Replay starts from the heads in the order of their ids.
@@ -250,21 +249,27 @@ fn a_commit_replays_before_or_after_the_sibling_that_brought_its_trees() {
         let repo = bucket.open();
         let base = repo.load_head_repo().unwrap();
         repo.faults.fail_reconciles(2);
-        let publish = |records: &[&wal::WalRecord], add: bool| {
-            for record in records {
-                let kind = crate::bucket::object_kind_for_record(record.kind).unwrap();
-                let (id, _) = repo.put_object_sync(kind, &record.data).unwrap();
-                assert_eq!(id, record.id);
-            }
-            repo.publish_as_client(&base, |tx| {
-                if add {
-                    let commit = repo.commit_by_hex(&merge).unwrap();
+        repo.replay_contents(&contents).unwrap();
+        repo.replay_commits(&contents).unwrap();
+        repo.replay_commits(&last).unwrap();
+        let publish = |head: Option<&str>, recorded: &[wal::WalRecord]| {
+            let op_id = repo.publish_as_client(&base, |tx| {
+                if let Some(head) = head {
+                    let commit = repo.commit_by_hex(head).unwrap();
                     pollster::block_on(tx.add_head(&commit)).unwrap();
                 }
-            })
+            });
+            let mut entry = repo.wal_entries().remove(&op_id).unwrap();
+            let tail = entry.records.split_off(entry.records.len() - 2);
+            entry.records = recorded.iter().cloned().chain(tail).collect();
+            let bytes = entry.encode_compressed().unwrap();
+            repo.bucket
+                .put_overwrite(&wal::wal_key(&op_id), &bytes)
+                .unwrap();
+            op_id
         };
-        let trees_op = publish(&contents, false);
-        let commit_op = publish(&last, true);
+        let trees_op = publish(None, &contents);
+        let commit_op = publish(Some(&merge), &last);
         orders.insert(trees_op < commit_op);
         drop(repo);
 
@@ -316,4 +321,55 @@ fn a_conflicted_bookmark_is_refused_where_one_commit_is_needed() {
         repo.files("main"),
         files([("left", b"left"), ("right", b"right")])
     );
+}
+
+/// A reader sees commits that jj rebased in memory. No client uploaded them, so
+/// work on top of one has to bring it to the bucket.
+#[test]
+fn work_on_a_commit_that_only_the_merge_of_the_heads_made_is_durable() {
+    for publish in ["bookmark", "land", "snapshot"] {
+        let bucket = Bucket::new();
+        let repo = bucket.open();
+        let old = repo.commit(&[], "base", vec![write("base", b"old")]);
+        repo.set_bookmark_sync("base", &old, &ADMIN).unwrap();
+        let edit = repo.commit(&[&old], "edit", vec![write("base", b"new\x00\xff")]);
+        let amended = repo.amend(&old, &edit, "base");
+        let child = repo.commit(&[&old], "child", vec![write("child", b"child\xff")]);
+        let [old, amended, child] =
+            [old, amended, child].map(|id| repo.resolve_rev_to_commit(&id).unwrap());
+        let base = repo.load_head_repo().unwrap();
+        repo.faults.fail_reconciles(2);
+        repo.publish_as_client(&base, |tx| {
+            tx.set_rewritten_commit(old.id().clone(), amended.id().clone());
+            pollster::block_on(tx.add_head(&amended)).unwrap();
+            pollster::block_on(tx.rebase_descendants()).unwrap();
+        });
+        repo.publish_as_client(&base, |tx| set_bookmark(tx, "child", &child));
+        assert_eq!(repo.get_heads_sync().unwrap().heads.len(), 2);
+
+        let rebased = repo.bookmark("child").unwrap();
+
+        assert_ne!(rebased, child.id().hex());
+        // An attempt that did not reach the index must not make the rebased
+        // commit look like one that the bucket has.
+        if publish != "snapshot" {
+            repo.faults.fail_index_writes(1);
+            repo.set_bookmark_sync("mine", &rebased, &ADMIN)
+                .unwrap_err();
+            repo.faults.fail_index_writes(1);
+            repo.try_land(&rebased).unwrap_err();
+        }
+        let expected = files([("base", b"new\x00\xff"), ("child", b"child\xff")]);
+        let rev = match publish {
+            "bookmark" => {
+                repo.set_bookmark_sync("mine", &rebased, &ADMIN).unwrap();
+                rebased
+            }
+            "land" => repo.land(&rebased).landed_commit_id,
+            _ => repo.commit(&[&rebased], "on top", vec![]),
+        };
+        assert_eq!(repo.files(&rev), expected, "{publish}");
+        drop(repo);
+        assert_eq!(bucket.open().files(&rev), expected, "{publish}");
+    }
 }

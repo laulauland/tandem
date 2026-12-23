@@ -145,10 +145,6 @@ fn a_save_does_not_amend_a_commit_below_a_published_one() {
     let one = save(&repo, vec![write("f", b"1")]);
     let child = commit(&repo, &repo.commit(&[&one], "child", vec![]));
     let head = repo.load_head_repo().unwrap();
-    for record in repo.stage_commits(&child, &head).unwrap().records() {
-        let kind = crate::bucket::object_kind_for_record(record.kind).unwrap();
-        repo.put_object_sync(kind, &record.data).unwrap();
-    }
     repo.publish_as_client(&head, |tx| {
         pollster::block_on(tx.add_head(&child)).unwrap();
     });
@@ -199,7 +195,7 @@ fn recovery_writes_the_files_of_a_shard_before_it_reads_the_next() {
     let (file, _) = repo.write_object_sync("file", b"2").unwrap();
     bucket.forget_shard(&one);
 
-    let recover = || cold.recover_workspace_commit_chain(&two, &mut Default::default());
+    let recover = || cold.recover_workspace_commit_chain(&two);
     assert!(cold.get_object_sync("file", &file).is_err());
     let error = format!("{:#}", recover().unwrap_err());
     assert!(error.contains(&one), "{error}");

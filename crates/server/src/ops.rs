@@ -6,7 +6,9 @@
 //! authority. A scraper without an identity uses the optional monitoring
 //! listener, which the operator must turn on.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -17,9 +19,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use jj_tandem_protocol::wire;
+use jj_tandem_repository::Repository;
 use jj_tandem_storage::metrics::{HostSample, Metrics, CONTENT_TYPE};
 use jj_tandem_storage::AccessFailure;
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 
 use crate::auth::{self, AuthMode};
 use crate::forge::{self, ForgeServer};
@@ -33,6 +36,9 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 /// Threads that may wait on the bucket at one time: the current probe, and one
 /// that a call without an answer still holds.
 const MAX_PROBE_THREADS: usize = 2;
+
+/// How long one repair may start new repositories. It ends before the next probe.
+const REPAIR_TIME: Duration = Duration::from_secs(10);
 
 /// What this process serves: a forge, or one repository.
 #[derive(Clone)]
@@ -63,10 +69,21 @@ impl Host {
         }
     }
 
-    fn check_bucket_access(&self) -> Result<(), AccessFailure> {
+    fn check_bucket(&self) -> Result<(), AccessFailure> {
         match self {
             Self::Forge(forge) => forge.check_bucket_access(),
             Self::Single(server) => server.repository.check_bucket_access(),
+        }
+    }
+
+    /// The open repositories that take no writes.
+    fn repositories_behind(&self) -> Vec<Arc<Repository>> {
+        match self {
+            Self::Forge(forge) => forge.repositories_behind(),
+            Self::Single(server) if server.repository.lag().is_some() => {
+                vec![Arc::clone(&server.repository)]
+            }
+            Self::Single(_) => Vec::new(),
         }
     }
 }
@@ -77,6 +94,8 @@ pub(crate) struct Ops {
     host: Host,
     status: watch::Sender<HostStatus>,
     probe_threads: Arc<Semaphore>,
+    /// Held by the running repair, with the repository that it tried last.
+    repair: Arc<Mutex<PathBuf>>,
 }
 
 impl Ops {
@@ -85,6 +104,7 @@ impl Ops {
             host,
             status: watch::Sender::new(HostStatus::starting(Role::Active)),
             probe_threads: Arc::new(Semaphore::new(MAX_PROBE_THREADS)),
+            repair: Arc::default(),
         }
     }
 
@@ -130,13 +150,38 @@ impl Ops {
         loop {
             interval.tick().await;
             self.probe_bucket().await;
+            if self.status.borrow().last_failure.is_none() {
+                self.repair_repositories();
+            }
         }
     }
 
     async fn probe_bucket(&self) {
         let host = self.host.clone();
-        self.probe(PROBE_DEADLINE, move || host.check_bucket_access())
+        self.probe(PROBE_DEADLINE, move || host.check_bucket())
             .await;
+    }
+
+    /// Bring the repositories that are behind the bucket back in step. It says
+    /// nothing about the host, so nobody waits for it: a repository that hangs
+    /// keeps only this work from the others, and their next publish does it too.
+    fn repair_repositories(&self) -> Option<JoinHandle<usize>> {
+        let behind = self.host.repositories_behind();
+        if behind.is_empty() {
+            return None;
+        }
+        let Ok(mut last_tried) = Arc::clone(&self.repair).try_lock_owned() else {
+            tracing::warn!(
+                repositories = behind.len(),
+                "an earlier repair still waits for the bucket"
+            );
+            return None;
+        };
+        std::thread::Builder::new()
+            .name("repository-repair".into())
+            .spawn(move || repair_until(Instant::now() + REPAIR_TIME, &mut last_tried, behind))
+            .inspect_err(|error| tracing::error!(%error, "cannot start the repair thread"))
+            .ok()
     }
 
     async fn probe(
@@ -167,6 +212,35 @@ impl Ops {
             }
         }
     }
+}
+
+/// Try each repository once, but start no more of them after `deadline`. The next
+/// call continues after `last_tried`, so that slow ones do not shut out the
+/// others. Returns how many had no turn.
+fn repair_until(
+    deadline: Instant,
+    last_tried: &mut PathBuf,
+    mut behind: Vec<Arc<Repository>>,
+) -> usize {
+    behind.sort_by_key(|repository| {
+        let path = repository.repo_dir();
+        (path <= last_tried.as_path(), path.to_path_buf())
+    });
+    let mut waiting = behind.iter();
+    while Instant::now() < deadline {
+        let Some(repository) = waiting.next() else {
+            break;
+        };
+        *last_tried = repository.repo_dir().to_path_buf();
+        if let Err(error) = repository.catch_up() {
+            tracing::error!(
+                repository = %last_tried.display(),
+                error = format!("{error:#}"),
+                "this repository takes no writes; reads and other repositories continue"
+            );
+        }
+    }
+    waiting.len()
 }
 
 /// Run a blocking bucket check, and stop waiting for it at the deadline.
@@ -297,6 +371,8 @@ mod tests {
     use super::*;
     use crate::readiness::READY_FOR;
     use crate::tailscale::{PeerResolver, TailscalePeer, DEFAULT_CAP_KEY};
+    use jj_tandem_repository::Lag;
+    use jj_tandem_storage::metrics::RepositoriesBehind;
 
     struct Harness {
         dir: tempfile::TempDir,
@@ -388,12 +464,171 @@ mod tests {
         }
     }
 
+    /// The index goes away between two publishes, so the host cannot know what
+    /// the bucket holds.
+    #[tokio::test]
+    async fn a_blocked_repository_refuses_its_own_writes_only() {
+        for (harness, api, index) in [
+            (
+                forge_harness(AuthMode::None),
+                "/repos/app/api",
+                "bucket/repos/app/index/heads.json",
+            ),
+            (
+                single_harness(),
+                "/api",
+                "repo/.jj/repo/tandem/bucket/index/heads.json",
+            ),
+        ] {
+            let router = &harness.router;
+            match &harness.ops.host {
+                Host::Forge(_) => {
+                    for name in ["app", "other"] {
+                        let body = format!(r#"{{"name":"{name}"}}"#);
+                        let create = request("POST", "/api/repos", &[], &body);
+                        assert_eq!(send(router, create).await.0, StatusCode::CREATED);
+                    }
+                }
+                Host::Single(server) => server.durably_initialize().unwrap(),
+            }
+            let save = |api: &str| {
+                let body = r#"{"changes":[{"path":"a","action":"upsert","contentBase64":"YQ=="}]}"#;
+                let uri = format!("{api}/workspaces/w/snapshot");
+                send(router, request("POST", &uri, &[], body))
+            };
+            assert_eq!(save(api).await.0, StatusCode::OK);
+            let land = || {
+                let body = r#"{"source":"workspace:w","targetBookmark":"main"}"#;
+                send(router, request("POST", &format!("{api}/land"), &[], body))
+            };
+            harness.ops.probe_bucket().await;
+            harness.ops.expire_last_success();
+            harness.ops.probe_bucket().await;
+            assert_eq!(get(router, "/readyz").await.0, StatusCode::OK);
+
+            let index = harness.dir.path().join(index);
+            let hidden = index.with_extension("hidden");
+            std::fs::rename(&index, &hidden).unwrap();
+            assert_ne!(land().await.0, StatusCode::OK);
+            let (status, body) = land().await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("the bucket has lost its index"), "{body}");
+            assert_eq!(get(router, &format!("{api}/heads")).await.0, StatusCode::OK);
+            if matches!(harness.ops.host, Host::Forge(_)) {
+                assert_eq!(save("/repos/other/api").await.0, StatusCode::OK);
+            }
+
+            // The repair cannot help yet. The host stays in service.
+            assert_eq!(harness.repair(), Some(0));
+            harness.ops.expire_last_success();
+            harness.ops.probe_bucket().await;
+            assert_eq!(get(router, "/readyz").await.0, StatusCode::OK);
+            let blocked = |count| {
+                let line = format!("tandem_repositories_behind{{state=\"blocked\"}} {count}");
+                async move { assert_line(&get(router, "/metrics").await.1, &line) }
+            };
+            blocked(1).await;
+
+            std::fs::rename(&hidden, &index).unwrap();
+            assert_eq!(harness.repair(), Some(0));
+            blocked(0).await;
+            assert_eq!(harness.repair(), None);
+            let (status, body) = land().await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+
+    impl Harness {
+        /// Run one repair, and return how many repositories had no turn.
+        fn repair(&self) -> Option<usize> {
+            let repair = self.ops.repair_repositories()?;
+            Some(repair.join().unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_gives_each_repository_its_turn_and_has_an_end() {
+        let harness = forge_harness(AuthMode::None);
+        for name in ["a", "b", "c"] {
+            let body = format!(r#"{{"name":"{name}"}}"#);
+            let create = request("POST", "/api/repos", &[], &body);
+            assert_eq!(send(&harness.router, create).await.0, StatusCode::CREATED);
+        }
+        // Not in the first loop: a create closes the idle repositories.
+        for name in ["a", "b", "c"] {
+            let post = |path: &str, body: &str| {
+                let uri = format!("/repos/{name}/api/{path}");
+                send(&harness.router, request("POST", &uri, &[], body))
+            };
+            let save = r#"{"changes":[{"path":"a","action":"upsert","contentBase64":"YQ=="}]}"#;
+            let saved = post("workspaces/w/snapshot", save).await;
+            assert_eq!(saved.0, StatusCode::OK);
+            let index = format!("bucket/repos/{name}/index/heads.json");
+            std::fs::remove_file(harness.dir.path().join(index)).unwrap();
+            let land = r#"{"source":"workspace:w","targetBookmark":"main"}"#;
+            assert_ne!(post("land", land).await.0, StatusCode::OK);
+        }
+        let mut behind = harness.ops.host.repositories_behind();
+        behind.sort_by_key(|repository| repository.repo_dir().to_path_buf());
+        let [a, b, c] = [0, 1, 2].map(|i| behind[i].repo_dir().to_path_buf());
+        behind.reverse();
+
+        // No time: nobody has a turn, and the place is kept.
+        let mut last_tried = a.clone();
+        let no_turn = repair_until(Instant::now(), &mut last_tried, behind.clone());
+        assert_eq!((no_turn, &last_tried), (3, &a));
+        // The turn goes round, and one that fails does not end it.
+        for (after, last) in [(&a, &a), (&b, &b), (&c, &c), (&PathBuf::new(), &c)] {
+            let mut last_tried = after.clone();
+            let deadline = Instant::now() + REPAIR_TIME;
+            let no_turn = repair_until(deadline, &mut last_tried, behind.clone());
+            assert_eq!((no_turn, &last_tried), (0, last));
+        }
+
+        let running = Arc::clone(&harness.ops.repair).try_lock_owned().unwrap();
+        assert_eq!(harness.repair(), None, "one repair at a time");
+        drop(running);
+        assert_eq!(harness.repair(), Some(0));
+        assert_eq!(*harness.ops.repair.try_lock().unwrap(), c);
+    }
+
     impl Ops {
         fn expire_last_success(&self) {
             self.status.send_modify(|status| {
                 status.last_success = status.last_success.map(|at| at - READY_FOR);
             });
         }
+    }
+
+    #[tokio::test]
+    async fn the_watch_probes_the_bucket() {
+        let harness = single_harness();
+        let mut status = harness.ops.status.subscribe();
+        let watch = tokio::spawn(harness.ops.clone().watch_bucket());
+        let probed = status.wait_for(|status| status.last_success.is_some());
+        tokio::time::timeout(PROBE_DEADLINE, probed)
+            .await
+            .expect("no probe")
+            .unwrap();
+        watch.abort();
+    }
+
+    #[test]
+    fn each_lag_is_counted_in_its_own_state() {
+        let mut counts = RepositoriesBehind::default();
+        let lags = [Lag::Behind, Lag::Blocked, Lag::Poisoned];
+        for (index, lag) in lags.into_iter().enumerate() {
+            for _ in 0..=index {
+                crate::count_lag(&mut counts, Some(lag));
+            }
+        }
+        crate::count_lag(&mut counts, None);
+        let expected = RepositoriesBehind {
+            behind: 1,
+            blocked: 2,
+            poisoned: 3,
+        };
+        assert_eq!(counts, expected);
     }
 
     #[tokio::test]
@@ -602,7 +837,8 @@ mod tests {
         let upload = request("POST", "/api/objects/file", &[], "not published");
         assert_eq!(send(router, upload).await.0, StatusCode::OK);
         let page = get(router, "/metrics").await.1;
-        assert_line(&page, "tandem_staged_bytes 13");
+        // An upload goes to the disk. Only a running publish holds memory.
+        assert_line(&page, "tandem_staged_bytes 0");
 
         drop(events);
         assert_line(

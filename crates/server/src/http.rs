@@ -342,20 +342,8 @@ impl ApiError {
         {
             return Self::new(StatusCode::CONFLICT, format!("{error:#}"));
         }
-        if error
-            .downcast_ref::<jj_tandem_repository::ScopeDenied>()
-            .is_some()
-        {
-            return Self::new(StatusCode::FORBIDDEN, format!("{error:#}"));
-        }
-        if error
-            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
-            .is_some()
-            || error
-                .downcast_ref::<jj_tandem_repository::MalformedId>()
-                .is_some()
-        {
-            return Self::new(StatusCode::BAD_REQUEST, format!("{error:#}"));
+        if let Some(status) = publish_refusal(&error) {
+            return Self::new(status, format!("{error:#}"));
         }
         if error
             .downcast_ref::<crate::github_mirror::MirrorPushError>()
@@ -390,14 +378,10 @@ impl ApiError {
         }
     }
 
-    /// A publish that the caller was not allowed to make is the client's
-    /// answer to keep, not a fault to retry: 403, with the reason the scope
-    /// check gave. Everything else on that path is still a 500.
     fn from_publish(error: anyhow::Error) -> Self {
-        if error.downcast_ref::<super::ScopeDenied>().is_some() {
-            Self::new(StatusCode::FORBIDDEN, format!("{error:#}"))
-        } else {
-            Self::internal(error)
+        match publish_refusal(&error) {
+            Some(status) => Self::new(status, format!("{error:#}")),
+            None => Self::internal(error),
         }
     }
 
@@ -407,6 +391,24 @@ impl ApiError {
 
     pub(crate) fn internal(error: anyhow::Error) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+    }
+}
+
+/// The status of a publish that was refused for a known reason. Anything else
+/// that goes wrong while publishing is a 500.
+pub(crate) fn publish_refusal(error: &anyhow::Error) -> Option<StatusCode> {
+    if error.is::<jj_tandem_repository::ScopeDenied>() {
+        Some(StatusCode::FORBIDDEN)
+    } else if error.is::<jj_tandem_repository::MissingObject>() {
+        Some(StatusCode::UNPROCESSABLE_ENTITY)
+    } else if error.is::<jj_tandem_repository::HostBusy>() {
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    } else if error.is::<jj_tandem_repository::InvalidRequest>()
+        || error.is::<jj_tandem_repository::MalformedId>()
+    {
+        Some(StatusCode::BAD_REQUEST)
+    } else {
+        None
     }
 }
 
@@ -833,10 +835,6 @@ async fn update_heads(
         ));
     }
 
-    let mut old_ids = Vec::with_capacity(request.old_ids.len());
-    for hex in &request.old_ids {
-        old_ids.push(parse_hex(hex, "old operation id")?);
-    }
     let new_id = parse_hex(&request.new_id, "new operation id")?;
     let new_id_hex = request.new_id.clone();
     let workspace_id = if request.workspace_id.is_empty() {
@@ -860,7 +858,7 @@ async fn update_heads(
     tracing::debug!(
         rpc_method = "updateOpHeads",
         expected_version,
-        old_ids = old_ids.len(),
+        old_ids = request.old_ids.len(),
         new_id = %request.new_id,
         workspace_id = request.workspace_id.as_str(),
         attempt = SERVER_ATTEMPT,
@@ -875,7 +873,6 @@ async fn update_heads(
     let result = blocking(&server, move |server| {
         let _publish_permit = publish_permit;
         server.update_op_heads_sync(
-            old_ids,
             new_for_call,
             expected_version,
             workspace_for_call,
@@ -1709,6 +1706,44 @@ mod admission_tests {
         );
         publish.headers_mut().insert(header::IF_MATCH, etag);
         router.oneshot(publish).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_publish_that_no_host_could_restore_is_a_bad_request() {
+        let one = || Arc::new(tokio::sync::Semaphore::new(1));
+        let (_directory, router) = test_router(one(), one());
+        let send = |uri: &str, version: Option<&str>, body: Vec<u8>| {
+            let mut request = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(version) = version {
+                request = request.header(header::IF_MATCH, version);
+            }
+            let request = request.body(axum::body::Body::from(body)).unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+
+        let publish = br#"{"oldIds": [], "newId": "00", "workspaceId": ""}"#;
+        let (status, body) = send("/api/heads", Some("\"0\""), publish.to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("1 bytes instead of 64"), "{body}");
+
+        let operation = jj_tandem_repository::protos::simple_op_store::Operation {
+            view_id: vec![0; 64],
+            ..Default::default()
+        };
+        let (status, body) = send("/api/ops", None, operation.encode_to_vec()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("operation has no parents"), "{body}");
     }
 
     async fn claim_writer(router: Router, holder: &str, ttl_seconds: u64) -> StatusCode {

@@ -105,7 +105,22 @@ impl Agent {
         files: &[(String, Vec<u8>)],
         description: &str,
     ) -> Result<CommitId> {
+        self.commit_files_around(files, description, || Ok(()))
+    }
+
+    /// `commit_files`, with `between` run after the uploads and before the
+    /// publish.
+    pub fn commit_files_around(
+        &mut self,
+        files: &[(String, Vec<u8>)],
+        description: &str,
+        between: impl FnOnce() -> Result<()>,
+    ) -> Result<CommitId> {
         let (operation, written, commit_id) = self.prepare_files(files, description)?;
+        if let Err(err) = between() {
+            operation.leave_unpublished();
+            return Err(err);
+        }
         operation
             .publish()
             .block_on()

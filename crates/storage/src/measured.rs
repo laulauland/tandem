@@ -278,6 +278,7 @@ mod tests {
         count("get", "error", 1);
         assert!(store.compare_and_put("../outside", b"", None).is_err());
         count("compare_and_put", "error", 1);
+        assert_eq!(metrics.bucket_failures(), 2);
 
         let mut bytes = lines(&metrics, "tandem_bucket_bytes_total");
         bytes.sort();

@@ -61,6 +61,10 @@ impl SegmentBuilder {
         self.entries.insert((kind, id), data);
     }
 
+    pub fn contains(&self, kind: u8, id: &[u8]) -> bool {
+        self.entries.contains_key(&(kind, id.to_vec()))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

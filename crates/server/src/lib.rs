@@ -36,9 +36,11 @@ use jj_tandem_protocol::forge::{
 };
 use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
-    MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
+    Lag, MalformedId, NotFound, PublishAuthority, Repository, ScopeDenied, UpdateResult,
 };
-use jj_tandem_storage::metrics::{ActorMetrics, GaugeGuard, HostSample, Metrics, PublishMetrics};
+use jj_tandem_storage::metrics::{
+    ActorMetrics, GaugeGuard, HostSample, Metrics, PublishMetrics, RepositoriesBehind,
+};
 use tokio::sync::broadcast;
 
 pub struct Server {
@@ -52,6 +54,15 @@ pub struct Server {
     pub(crate) github_app: Arc<github_mirror::GitHubAppSlot>,
     pub(crate) mirror_notify: Arc<tokio::sync::Notify>,
     mirror_sync_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(crate) fn count_lag(counts: &mut RepositoriesBehind, lag: Option<Lag>) {
+    match lag {
+        None => {}
+        Some(Lag::Behind) => counts.behind += 1,
+        Some(Lag::Blocked) => counts.blocked += 1,
+        Some(Lag::Poisoned) => counts.poisoned += 1,
+    }
 }
 
 /// The repository label of a host that serves one unnamed repository.
@@ -277,6 +288,8 @@ impl Server {
 
     pub(crate) fn sample(&self, ready: bool) -> HostSample {
         let staging = self.repository.staging_budget();
+        let mut repositories_behind = RepositoriesBehind::default();
+        count_lag(&mut repositories_behind, self.repository.lag());
         HostSample {
             ready,
             resident_engines: 1,
@@ -284,6 +297,8 @@ impl Server {
             staged_bytes: staging.used(),
             staged_bytes_limit: staging.limit(),
             cache_used_bytes: self.repository.cache_used_bytes(),
+            damaged_caches: 0,
+            repositories_behind,
         }
     }
 
@@ -372,19 +387,13 @@ impl Server {
 
     pub(crate) fn update_op_heads_sync(
         &self,
-        old_ids: Vec<Vec<u8>>,
         new_id: Vec<u8>,
         expected_version: u64,
         workspace_id: Option<String>,
         authority: &PublishAuthority,
     ) -> Result<UpdateResult> {
-        self.repository.update_op_heads_sync(
-            old_ids,
-            new_id,
-            expected_version,
-            workspace_id,
-            authority,
-        )
+        self.repository
+            .update_op_heads_sync(new_id, expected_version, workspace_id, authority)
     }
 
     pub fn list_tree_sync(

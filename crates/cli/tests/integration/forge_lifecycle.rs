@@ -405,6 +405,14 @@ fn clone_reports_missing_repository_and_creates_it_with_create_flag() {
     );
 }
 
+fn replace_bytes(bytes: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let at = bytes
+        .windows(old.len())
+        .position(|part| part == old)
+        .unwrap();
+    [&bytes[..at], new, &bytes[at + old.len()..]].concat()
+}
+
 #[test]
 fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -467,6 +475,27 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
         &common::run_git_in(&source, &["commit", "-q", "-m", "main commit"]),
         "git commit 2",
     );
+
+    // Old Git clients wrote group-writable files. jj does not write that mode.
+    let main_tree = common::run_git_in(&source, &["cat-file", "tree", "main^{tree}"]);
+    let old_tree = replace_bytes(&main_tree.stdout, b"100644 main.txt", b"100664 main.txt");
+    std::fs::write(tmp.path().join("old-tree"), &old_tree).unwrap();
+    let git_id = |args: &[&str]| {
+        let output = common::run_git_in(&source, args);
+        common::assert_ok(&output, args[0]);
+        common::stdout_str(&output).trim().to_string()
+    };
+    let old_tree_id = git_id(&[
+        "hash-object",
+        "-w",
+        "-t",
+        "tree",
+        "--literally",
+        "../old-tree",
+    ]);
+    let old_commit = git_id(&["commit-tree", "-p", "main", "-m", "old modes", &old_tree_id]);
+    git_id(&["update-ref", "refs/heads/main", &old_commit]);
+    git_id(&["reset", "-q", "--hard"]);
 
     let addr = common::free_addr();
     let mut forge = ForgeProcess::start(&first_cache, &addr, &bucket, &home);
@@ -555,6 +584,38 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
     let cold_addr = common::free_addr();
     forge = ForgeProcess::start(&second_cache, &cold_addr, &bucket, &home);
 
+    // A client without a cache reads the commit with the old modes.
+    let cold_clone = tmp.path().join("cold-clone");
+    let cold_client_cache = tmp.path().join("cold-client-cache");
+    let cold_env = [("TANDEM_CACHE_DIR", cold_client_cache.to_str().unwrap())];
+    common::assert_ok(
+        &common::run_tandem_in_with_env(
+            tmp.path(),
+            &[
+                "clone",
+                &format!("http://{}/bundle-repo", forge.addr),
+                cold_clone.to_str().unwrap(),
+                "--workspace",
+                "agent-b",
+            ],
+            &cold_env,
+            &home,
+        ),
+        "td clone from the cold host",
+    );
+    common::assert_ok(
+        &common::run_tandem_in_with_env(&cold_clone, &["new", &old_commit], &cold_env, &home),
+        "td new on the old commit",
+    );
+    assert_eq!(
+        std::fs::read(cold_clone.join("main.txt")).unwrap(),
+        main_extra
+    );
+    assert_eq!(
+        std::fs::read(cold_clone.join("nested/data.bin")).unwrap(),
+        nested_bytes
+    );
+
     // Export both unpacked Git repo and raw bundle file from cold-recovered host.
     let export_dir = tmp.path().join("exported-git");
     let export_bundle = tmp.path().join("exported.bundle");
@@ -589,6 +650,18 @@ fn forge_bundle_import_export_compacted_cold_recovery_and_purge() {
     assert!(std::fs::read(&export_bundle)
         .unwrap()
         .starts_with(b"# v2 git bundle"));
+    common::assert_ok(
+        &common::run_git_in(&export_dir, &["fsck", "--full"]),
+        "git fsck of the export",
+    );
+    assert_eq!(
+        common::run_git_in(&export_dir, &["cat-file", "tree", &old_tree_id]).stdout,
+        old_tree
+    );
+    assert_eq!(
+        common::stdout_str(&common::run_git_in(&export_dir, &["rev-parse", "main^"])).trim(),
+        old_commit
+    );
 
     let branches = common::stdout_str(&common::run_git_in(
         &export_dir,

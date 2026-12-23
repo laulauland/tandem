@@ -5,7 +5,7 @@
 //! file contents, the same faults, in the same order. So a failure is not a
 //! story about timing — it is a number, and the number reproduces it.
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use jj_tandem_repository::CrashWindow;
 
 use super::agent::Agent;
@@ -36,21 +36,55 @@ pub enum Step {
     Describe { agent: usize, description: String },
     /// Make the next `count` index writes look like compare-and-swap losses.
     ArmCasConflicts { count: u64 },
-    /// Stand in for another writer whose object lands between two attempts of
-    /// a retried publish.
-    StageObjectOnConflict { bytes: Vec<u8> },
-    /// Make the bucket refuse the next `count` WAL entries — the window in
-    /// which a publish has drained the staging buffer and cannot store it.
+    /// Upload a commit, restart the server, and only then publish. With
+    /// `lose_disk` the uploads are gone, so the publish must be refused and
+    /// the same command must then work.
+    CommitAcrossRestart {
+        agent: usize,
+        files: Vec<(String, Vec<u8>)>,
+        lose_disk: bool,
+    },
+    /// Make the bucket refuse the next `count` WAL entries.
     FailWalWrites { count: u64 },
     /// Make the bucket fail while the server writes a derived head's WAL entry.
     FailDerivedHeadWal(bool),
     /// Stop the next publish at a named point in the durability order.
     ArmCrash(CrashWindow),
+    /// Fail the next publish and let the server go on; `None` disarms it.
+    FailPublish(Option<PublishFailure>),
     /// Take the server away and bring it back over the same durable state.
     Restart,
     /// Take the server away, throw its disk away too, and bring it back over
     /// the bucket alone.
     ColdRestart,
+}
+
+/// Ways for a publish to fail on a server that lives on. After most of them the
+/// bucket has the publish and the server has not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishFailure {
+    /// A local step fails.
+    At(CrashWindow),
+    /// The index write does not reach the bucket.
+    IndexWrite,
+    /// The `nth` index write succeeds, and its reply is lost. The second one of
+    /// a publish names the merge that the server made.
+    IndexReply { nth: u64 },
+}
+
+impl PublishFailure {
+    pub fn all() -> Vec<Self> {
+        let windows = CrashWindow::ALL.map(Self::At);
+        [
+            &windows[..],
+            &[
+                Self::IndexWrite,
+                Self::IndexReply { nth: 1 },
+                Self::IndexReply { nth: 2 },
+            ],
+        ]
+        .concat()
+    }
 }
 
 impl Step {
@@ -64,12 +98,13 @@ impl Step {
             }
             Step::Describe { agent, .. } => format!("agent{agent} describes"),
             Step::ArmCasConflicts { count } => format!("arm {count} index CAS conflicts"),
-            Step::StageObjectOnConflict { bytes } => {
-                format!("stage a {}-byte object on the next conflict", bytes.len())
-            }
+            Step::CommitAcrossRestart {
+                agent, lose_disk, ..
+            } => format!("agent{agent} commits across a restart, disk lost = {lose_disk}"),
             Step::FailWalWrites { count } => format!("make the next {count} WAL writes fail"),
             Step::FailDerivedHeadWal(on) => format!("derived-head WAL failure = {on}"),
             Step::ArmCrash(window) => format!("arm a crash at {}", window.as_str()),
+            Step::FailPublish(failure) => format!("fail the next publish: {failure:?}"),
             Step::Restart => "restart the server".to_string(),
             Step::ColdRestart => "restart the server from the bucket alone".to_string(),
         }
@@ -113,18 +148,19 @@ pub fn generate(seed: u64) -> Schedule {
                 // trips it is part of the step.
                 steps.push(commit_step(&mut rng, agent_count, steps.len()));
             }
-            89..=90 => steps.push(Step::Restart),
-            91..=92 => steps.push(Step::ColdRestart),
-            93..=95 => {
-                steps.push(Step::StageObjectOnConflict {
-                    bytes: staged_object(&mut rng, steps.len()),
-                });
-                steps.push(Step::ArmCasConflicts { count: 1 });
+            89 => {
+                steps.push(Step::FailPublish(Some(*rng.pick(&PublishFailure::all()))));
                 steps.push(commit_step(&mut rng, agent_count, steps.len()));
+                steps.push(Step::FailPublish(None));
             }
+            90 => steps.push(Step::Restart),
+            91..=92 => steps.push(Step::ColdRestart),
+            93..=95 => steps.push(Step::CommitAcrossRestart {
+                agent: rng.below(agent_count),
+                files: some_files(&mut rng),
+                lose_disk: rng.below(2) == 0,
+            }),
             96..=97 => {
-                // The publish this fails has already drained the staging
-                // buffer. Whatever it took must come back out in a later entry.
                 steps.push(Step::FailWalWrites {
                     count: rng.between(1, 3) as u64,
                 });
@@ -146,19 +182,7 @@ pub fn generate(seed: u64) -> Schedule {
     }
 }
 
-/// The content of an object a second writer lands mid-retry.
-///
-/// It carries a marker so that finding it in a WAL entry means finding *it*:
-/// a handful of random bytes could turn up inside somebody else's file by
-/// coincidence, and a check that can pass by coincidence is not a check.
-pub fn staged_object(rng: &mut Rng, index: usize) -> Vec<u8> {
-    let mut bytes = format!("tandem-object-written-between-retries-at-step-{index}-").into_bytes();
-    let len = rng.between(16, 256);
-    bytes.extend(rng.bytes(len));
-    bytes
-}
-
-fn commit_step(rng: &mut Rng, agent_count: usize, index: usize) -> Step {
+fn some_files(rng: &mut Rng) -> Vec<(String, Vec<u8>)> {
     let file_count = rng.between(1, 3);
     let mut files = Vec::new();
     for _ in 0..file_count {
@@ -181,6 +205,11 @@ fn commit_step(rng: &mut Rng, agent_count: usize, index: usize) -> Step {
         let len = rng.between(1, 64);
         files.push((PATHS[0].to_string(), rng.bytes(len)));
     }
+    files
+}
+
+fn commit_step(rng: &mut Rng, agent_count: usize, index: usize) -> Step {
+    let files = some_files(rng);
     Step::Commit {
         agent: rng.below(agent_count),
         files,
@@ -200,38 +229,25 @@ pub fn run(schedule: &Schedule) -> Result<()> {
     }
     oracle::check(&cluster, &agents, "setup")?;
 
-    // Bytes this server took in that no WAL entry has carried yet. They are
-    // checked at the end, not here, because the publish that has to carry them
-    // is whichever one comes next — a retried publish cannot (its entry is
-    // already in the bucket and immutable), and a failed one did not.
-    //
-    // "This server": the staging buffer is memory, deliberately. An object in
-    // it belongs to a publish that has not been acknowledged, so a process that
-    // dies holding it owes nobody anything — the client's operation failed and
-    // it will write the objects again. The list is therefore dropped whenever
-    // the server goes away, and what survives is the real invariant: while one
-    // process lives, nothing it drained is lost.
-    let mut owed_bytes: Vec<Vec<u8>> = Vec::new();
-    // Whether a WAL-write failure is armed. A publish under one is expected to
-    // fail, so the client error it produces is not the simulation's finding.
-    let mut wal_writes_failing = false;
+    // Whether a fault is armed that fails publishes. The client error that it
+    // produces is not the simulation's finding.
+    let mut publishes_failing = false;
 
     for (number, step) in schedule.steps.iter().enumerate() {
         match step {
-            Step::StageObjectOnConflict { bytes } => owed_bytes.push(bytes.clone()),
-            Step::FailWalWrites { count } => wal_writes_failing = *count > 0,
-            // The client wrote these objects to the server before it published.
-            // The publish drained them and then could not store them, so
-            // restaging is the only thing that keeps them.
-            Step::Commit { files, .. } if wal_writes_failing => {
-                owed_bytes.extend(files.iter().map(|(_, bytes)| bytes.clone()));
-            }
-            Step::Restart | Step::ColdRestart => owed_bytes.clear(),
+            Step::FailWalWrites { count } => publishes_failing = *count > 0,
+            Step::FailPublish(failure) => publishes_failing = failure.is_some(),
             _ => {}
         }
 
-        apply(&mut cluster, &mut agents, step, wal_writes_failing)
+        apply(&mut cluster, &mut agents, step, publishes_failing)
             .with_context(|| format!("step {number} ({})", step.label()))?;
+
+        // The oracle reads as a client, and that can merge heads and so publish.
+        // A fault that the commit did not reach must not hit it.
+        if matches!(step, Step::Commit { .. }) {
+            arm(&cluster, None);
+        }
 
         // A halted server is a dead process. Nothing else can happen until
         // something starts it again, so the schedule does.
@@ -239,7 +255,6 @@ pub fn run(schedule: &Schedule) -> Result<()> {
             cluster
                 .restart()
                 .with_context(|| format!("restart after step {number} ({})", step.label()))?;
-            owed_bytes.clear();
         }
 
         oracle::check(
@@ -249,59 +264,22 @@ pub fn run(schedule: &Schedule) -> Result<()> {
         )?;
     }
 
-    close(&mut cluster, &mut agents, &owed_bytes)
+    close(&mut cluster, &agents)
 }
 
-/// What every schedule ends with, whatever it did.
+/// What every schedule ends with, whatever it did: throw the server's disk away
+/// and read everything back out of the bucket.
 ///
-/// Two things the step loop cannot check on its own:
-///
-/// - An object the server took in but no entry carried — staged between two
-///   attempts of a retried publish, or drained by a publish whose WAL write
-///   then failed — is durable only once a *later* publish carries it. So the
-///   check belongs after the last step rather than beside the step that armed
-///   it. One closing publish gives every schedule that later publish, so the
-///   check is the same whatever the schedule stopped on.
-/// - The WAL is complete. Every restart so far kept the materialized repo, and
-///   the server answers reads out of it, so an object that reached the server's
-///   disk but no WAL entry is invisible: the whole suite passes while the only
-///   durable copy of it does not exist. The last thing a schedule does is throw
-///   that disk away and read everything back out of the bucket.
-fn close(cluster: &mut Cluster, agents: &mut [Agent], owed_bytes: &[Vec<u8>]) -> Result<()> {
-    // A fault belongs to the step that armed it. The closing publish is the
-    // harness's, not the schedule's, so it runs against a healthy server.
+/// The server answers reads out of its disk, so an object that reached the disk
+/// and not the bucket is invisible until this moment. No publish comes first:
+/// it could repair what the schedule lost.
+fn close(cluster: &mut Cluster, agents: &[Agent]) -> Result<()> {
+    // A fault belongs to the step that armed it.
     cluster.faults.set_index_cas_conflicts(0);
     cluster.faults.crash_at(None);
+    arm(cluster, None);
     cluster.faults.fail_derived_head_wal(false);
     cluster.faults.fail_wal_writes(0);
-    cluster.faults.stage_object_on_index_conflict(None);
-
-    if let Some(agent) = agents.first_mut() {
-        agent
-            .commit_files(
-                &[(
-                    "closing.txt".to_string(),
-                    b"the publish that drains what is staged\n".to_vec(),
-                )],
-                "closing publish",
-            )
-            .context("the closing publish")?;
-    }
-    oracle::check(cluster, agents, "the closing publish")?;
-
-    for bytes in owed_bytes {
-        // Empty content is no object: there is nothing to look for, and every
-        // byte string contains the empty one.
-        if bytes.is_empty() {
-            continue;
-        }
-        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(48)]).into_owned();
-        oracle::assert_bytes_in_some_wal_entry(
-            cluster,
-            bytes,
-            &format!("an object the server took in but no publish carried ({head}…)"),
-        )?;
-    }
 
     cluster
         .cold_restart()
@@ -309,11 +287,24 @@ fn close(cluster: &mut Cluster, agents: &mut [Agent], owed_bytes: &[Vec<u8>]) ->
     oracle::check(cluster, agents, "a cold restart from the bucket alone")
 }
 
+fn arm(cluster: &Cluster, failure: Option<PublishFailure>) {
+    let faults = &cluster.faults;
+    faults.fail_at(None);
+    faults.fail_index_writes(0);
+    faults.lose_index_reply(0);
+    match failure {
+        Some(PublishFailure::At(window)) => faults.fail_at(Some(window)),
+        Some(PublishFailure::IndexWrite) => faults.fail_index_writes(1),
+        Some(PublishFailure::IndexReply { nth }) => faults.lose_index_reply(nth),
+        None => {}
+    }
+}
+
 fn apply(
     cluster: &mut Cluster,
     agents: &mut [Agent],
     step: &Step,
-    wal_writes_failing: bool,
+    publishes_failing: bool,
 ) -> Result<()> {
     match step {
         Step::Commit {
@@ -322,18 +313,42 @@ fn apply(
             description,
         } => {
             let outcome = agents[*agent].commit_files(files, description);
-            tolerate_injected_failure(cluster, outcome, wal_writes_failing)?;
+            tolerate_injected_failure(cluster, outcome, publishes_failing)?;
         }
         Step::Describe { agent, description } => {
             let outcome = agents[*agent].describe(description);
-            tolerate_injected_failure(cluster, outcome, wal_writes_failing)?;
+            tolerate_injected_failure(cluster, outcome, publishes_failing)?;
         }
         Step::ArmCasConflicts { count } => cluster.faults.set_index_cas_conflicts(*count),
-        Step::StageObjectOnConflict { bytes } => cluster
-            .faults
-            .stage_object_on_index_conflict(Some(bytes.clone())),
+        Step::CommitAcrossRestart {
+            agent,
+            files,
+            lose_disk,
+        } => {
+            let description = "a commit across a restart";
+            let agent = &mut agents[*agent];
+            if *lose_disk {
+                let heads = oracle::api_heads(cluster)?.heads;
+                let error = agent
+                    .commit_files_around(files, description, || cluster.cold_restart())
+                    .err()
+                    .context("a publish without its uploads was acknowledged")?;
+                ensure!(
+                    format!("{error:#}").contains("the server does not have"),
+                    "a publish without its uploads failed for another reason: {error:#}"
+                );
+                ensure!(
+                    oracle::api_heads(cluster)?.heads == heads,
+                    "a refused publish moved the heads"
+                );
+                agent.commit_files(files, description)?;
+            } else {
+                agent.commit_files_around(files, description, || cluster.restart())?;
+            }
+        }
         Step::FailWalWrites { count } => cluster.faults.fail_wal_writes(*count),
         Step::FailDerivedHeadWal(on) => cluster.faults.fail_derived_head_wal(*on),
+        Step::FailPublish(failure) => arm(cluster, *failure),
         Step::ArmCrash(window) => cluster.faults.crash_at(Some(*window)),
         Step::Restart => cluster.restart().context("restart the server")?,
         Step::ColdRestart => cluster
@@ -343,13 +358,13 @@ fn apply(
     Ok(())
 }
 
-/// A client error is expected when the server has stopped answering or when the
-/// bucket is refusing WAL entries, and only then. Anything else is the failure
+/// A client error is expected when the server has stopped answering or when a
+/// fault that fails publishes is armed, and only then. Anything else is the failure
 /// the simulation is looking for.
 fn tolerate_injected_failure<T>(
     cluster: &Cluster,
     outcome: Result<T>,
-    wal_writes_failing: bool,
+    publishes_failing: bool,
 ) -> Result<()> {
     match outcome {
         Ok(_) => Ok(()),
@@ -357,9 +372,9 @@ fn tolerate_injected_failure<T>(
             tracing_note(&format!("client error after an injected crash: {err:#}"));
             Ok(())
         }
-        Err(err) if wal_writes_failing => {
+        Err(err) if publishes_failing => {
             tracing_note(&format!(
-                "client error after an injected WAL write failure: {err:#}"
+                "client error after an injected publish failure: {err:#}"
             ));
             Ok(())
         }

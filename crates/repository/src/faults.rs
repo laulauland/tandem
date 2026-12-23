@@ -62,14 +62,22 @@ impl CrashWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// The process dies.
+    Crash,
+    /// One step returns an error.
+    Fail,
+}
+
 /// The faults one server is currently under. Every field is inert by default,
 /// so a server built without a test behind it behaves exactly as it always has.
 #[derive(Default)]
 pub struct FaultPoints {
     /// Index writes still to be answered with a synthetic CAS conflict.
     index_cas_conflicts: AtomicU64,
-    /// Where the next publish should stop, if anywhere.
-    crash_window: Mutex<Option<CrashWindow>>,
+    /// Where the next publish should stop, if anywhere, and how.
+    stop: Mutex<Option<(CrashWindow, Stop)>>,
     /// Whether a crash has already fired. A crashed process answers nothing,
     /// so neither does a halted server.
     halted: AtomicBool,
@@ -79,10 +87,10 @@ pub struct FaultPoints {
     wal_write_failures: AtomicU64,
     /// Index writes rejected before committing, after the WAL has been stored.
     index_write_failures: AtomicU64,
+    /// Which index write from now gets no reply; 0 is none.
+    lost_index_reply: AtomicU64,
     /// Head reconciles still to be answered by leaving the heads unmerged.
     reconcile_failures: AtomicU64,
-    /// Content for the object a second client "writes" during a retried publish.
-    object_on_index_conflict: Mutex<Option<Vec<u8>>>,
     wal_gate: (Mutex<WalGate>, Condvar),
     object_gate: (Mutex<WalGate>, Condvar),
     replay_apply_gate: (Mutex<WalGate>, Condvar),
@@ -231,6 +239,21 @@ impl FaultPoints {
             .is_ok()
     }
 
+    /// Lose the reply to the `nth` index write from now, counted from 1: the
+    /// bucket has its new state, and the server sees only a broken connection.
+    /// A publish that merges heads writes the index twice. 0 disarms this.
+    pub fn lose_index_reply(&self, nth: u64) {
+        self.lost_index_reply.store(nth, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_lost_index_reply(&self) -> bool {
+        self.lost_index_reply
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |nth| {
+                nth.checked_sub(1)
+            })
+            == Ok(1)
+    }
+
     /// A fault set that does nothing — what the binary always runs with.
     pub fn inert() -> Arc<Self> {
         Arc::new(Self::default())
@@ -270,29 +293,10 @@ impl FaultPoints {
         true
     }
 
-    // ── An object written between two attempts of a retried publish ──
-
-    /// Stand in for a second client whose object write lands between two
-    /// attempts of a retried publish — the window in which a drained staging
-    /// buffer can lose objects.
-    pub fn stage_object_on_index_conflict(&self, content: Option<Vec<u8>>) {
-        *self.object_on_index_conflict.lock().expect("fault lock") =
-            content.filter(|bytes| !bytes.is_empty());
-    }
-
-    pub(super) fn object_for_index_conflict(&self) -> Option<Vec<u8>> {
-        self.object_on_index_conflict
-            .lock()
-            .expect("fault lock")
-            .clone()
-    }
-
     // ── A bucket that refuses a WAL entry ──
 
     /// Make the next `count` WAL entry writes fail, as a bucket answering 500
-    /// would. This is the window restaging exists for: by the time the write is
-    /// attempted the publish has already drained the staging buffer, so every
-    /// object it took has to go back on the queue or be durable nowhere.
+    /// would.
     pub fn fail_wal_writes(&self, count: u64) {
         self.wal_write_failures.store(count, Ordering::Relaxed);
     }
@@ -358,8 +362,18 @@ impl FaultPoints {
     /// Stop the next publish at `window`. The server halts there: it answers
     /// nothing afterwards, which is what a dead process does.
     pub fn crash_at(&self, window: Option<CrashWindow>) {
-        *self.crash_window.lock().expect("fault lock") = window;
+        self.stop_next(window.map(|window| (window, Stop::Crash)));
         self.halted.store(false, Ordering::Relaxed);
+    }
+
+    /// Fail the next publish at `window`, as a full or broken local disk would.
+    /// The server goes on.
+    pub fn fail_at(&self, window: Option<CrashWindow>) {
+        self.stop_next(window.map(|window| (window, Stop::Fail)));
+    }
+
+    fn stop_next(&self, stop: Option<(CrashWindow, Stop)>) {
+        *self.stop.lock().expect("fault lock") = stop;
     }
 
     /// Whether an armed crash has fired.
@@ -367,16 +381,20 @@ impl FaultPoints {
         self.halted.load(Ordering::Relaxed)
     }
 
-    /// Fire, if this is the armed window. The error stands in for the
-    /// connection failure a client sees when the server dies mid-request.
-    pub(super) fn crash(&self, window: CrashWindow) -> anyhow::Result<()> {
-        let armed = *self.crash_window.lock().expect("fault lock");
-        if armed != Some(window) {
+    /// Fire, if this is the armed window. The error stands in for the failed
+    /// step, or for the connection failure a client sees when the server dies
+    /// mid-request.
+    pub(super) fn stop_at(&self, window: CrashWindow) -> anyhow::Result<()> {
+        let fired = self
+            .stop
+            .lock()
+            .expect("fault lock")
+            .take_if(|(armed, _)| *armed == window);
+        let Some((_, stop)) = fired else {
             return Ok(());
-        }
-        *self.crash_window.lock().expect("fault lock") = None;
-        self.halted.store(true, Ordering::Relaxed);
-        tracing::warn!(window = window.as_str(), "injected crash");
+        };
+        self.halted.store(stop == Stop::Crash, Ordering::Relaxed);
+        tracing::warn!(window = window.as_str(), ?stop, "injected stop");
         anyhow::bail!("the server stopped at the {} window", window.as_str())
     }
 

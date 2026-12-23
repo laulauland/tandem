@@ -1,0 +1,2 @@
+# Seeds of cases that failed once. Proptest runs them before new ones.
+cc 448a470dfcdf3b27424cb6e37f4cb6740223a37532a1613d5d46ea2b44a7e62b

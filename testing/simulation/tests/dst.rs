@@ -3,16 +3,13 @@
 //! `pinned_seeds` runs the schedules that have failed
 //! before, so a fixed bug stays fixed. `fresh_seeds` runs schedules nobody has
 //! seen, so new bugs have somewhere to come from. Fixed
-//! schedules that walk a named window point by point — the durability order,
-//! and the two windows in which the server is holding objects no entry has
-//! carried — because the generator reaches those by chance and "by chance" is
-//! not a coverage claim.
+//! schedules walk a named window point by point — the durability order, and the
+//! time between an upload and its publish — because the generator reaches those
+//! by chance and "by chance" is not a coverage claim.
 //!
-//! Generated schedules end with one publish to drain
-//! whatever is staged, then the server's disk is thrown away and everything is
-//! read back out of the bucket alone. See `schedule::close`.
-//! Abandoned-publish regressions instead cold-restart immediately, without a
-//! draining publish that could repair the missing durability being tested.
+//! Every schedule ends when the server's disk is thrown away and everything is
+//! read back out of the bucket alone. No publish comes before that, because it
+//! could repair the loss that the test looks for. See `schedule::close`.
 //!
 //! When any of them fails it prints the seed, and that seed is the whole
 //! reproducer: add it to the pinned list and the failure is a regression test.
@@ -34,12 +31,30 @@ const LANES: usize = 6;
 /// says what it caught.
 ///
 /// The set is chosen so that the rarer steps are in it rather than near it:
-/// 1 and 2 cold-restart, 5 and 8 land an object between two attempts of a
-/// retried publish, 6 and 9 make a bucket refuse a WAL entry. Those three steps
-/// each come up on a few percent of rolls, so a pinned set that did not name
-/// them would exercise them only sometimes — and the deterministic cases below
+/// 1 and 2 cold-restart, 5 and 8 restart between an upload and its publish, 10
+/// also loses the disk there, 6 and 9 make a bucket refuse a WAL entry. Those
+/// steps each come up on a few percent of rolls, so a pinned set that did not
+/// name them would exercise them only sometimes — and the deterministic cases below
 /// pin the invariants, not the schedules that reach them.
-const PINNED_SEEDS: [u64; 14] = [1, 2, 3, 5, 6, 8, 9, 13, 21, 34, 55, 89, 144, 233];
+/// The long one merges heads while the oracle reads.
+const PINNED_SEEDS: [u64; 16] = [
+    5828140598485781460,
+    1,
+    2,
+    3,
+    5,
+    6,
+    8,
+    9,
+    10,
+    13,
+    21,
+    34,
+    55,
+    89,
+    144,
+    233,
+];
 
 /// An unindexed WAL is not replay ancestry. Another workspace must not depend
 /// on its failed publisher ever retrying before its own bytes become durable.
@@ -305,7 +320,7 @@ fn abandoned_publish(index_write_failure: bool) -> anyhow::Result<()> {
     assert!(survivor.publish_once(&cluster, &surviving_op)?);
     surviving_op.leave_unpublished();
 
-    // No final draining publish or reupload: those would hide this failure.
+    // No later publish or upload: those would hide this failure.
     cluster.cold_restart()?;
     assert_eq!(
         survivor.snapshot()?.read_file(&commit, "survives.txt")?,
@@ -343,37 +358,46 @@ fn crash_windows() {
     use jj_tandem_repository::CrashWindow;
 
     in_parallel(CrashWindow::ALL.to_vec(), |window| {
-        use support::schedule::Step;
-
-        let schedule = schedule::Schedule {
-            seed: 0,
-            agent_count: 2,
-            steps: vec![
-                Step::Commit {
-                    agent: 0,
-                    files: vec![("a.txt".to_string(), b"before the crash\n".to_vec())],
-                    description: "before".to_string(),
-                },
-                Step::ArmCrash(window),
-                Step::Commit {
-                    agent: 1,
-                    files: vec![("b.txt".to_string(), b"during the crash\n".to_vec())],
-                    description: "during".to_string(),
-                },
-                Step::Commit {
-                    agent: 0,
-                    files: vec![("dir/c.txt".to_string(), b"after the crash\n".to_vec())],
-                    description: "after".to_string(),
-                },
-            ],
-        };
-        if let Err(err) = schedule::run(&schedule) {
-            panic!(
-                "the {} crash window did not recover:\n{err:#}",
-                window.as_str()
-            );
-        }
+        run_around_fault(schedule::Step::ArmCrash(window), Vec::new());
     });
+}
+
+/// Every way for a publish to fail on a server that goes on. The next publish
+/// must start from what the bucket has, also when it comes from another agent.
+#[test]
+fn publish_failures_without_a_crash() {
+    use schedule::{PublishFailure, Step};
+
+    in_parallel(PublishFailure::all(), |failure| {
+        run_around_fault(
+            Step::FailPublish(Some(failure)),
+            vec![Step::FailPublish(None)],
+        );
+    });
+}
+
+/// One agent publishes under `fault`; the other one before and after it.
+fn run_around_fault(fault: schedule::Step, disarm: Vec<schedule::Step>) {
+    let commit = |agent, path: &str, bytes: &[u8]| schedule::Step::Commit {
+        agent,
+        files: vec![(path.to_string(), bytes.to_vec())],
+        description: format!("agent {agent} writes {path}"),
+    };
+    let mut steps = vec![
+        commit(0, "a.txt", b"before the fault\n"),
+        fault.clone(),
+        commit(1, "b.txt", b"during the fault\n"),
+    ];
+    steps.extend(disarm);
+    steps.push(commit(0, "dir/c.txt", b"after the fault\n"));
+    let schedule = schedule::Schedule {
+        seed: 0,
+        agent_count: 2,
+        steps,
+    };
+    if let Err(err) = schedule::run(&schedule) {
+        panic!("no recovery after `{}`:\n{err:#}", fault.label());
+    }
 }
 
 struct TestRoot {
@@ -766,73 +790,57 @@ fn storage_v2_compaction_gc_and_cold_recovery_preserve_all_reachable_bytes() -> 
     Ok(())
 }
 
-/// An object that lands between two attempts of a retried publish, every run.
-///
-/// The generator reaches this by chance, and "by chance" is not a coverage
-/// claim for the one window in which a drained staging buffer can lose an
-/// object that nothing else will ever write again. The publish that conflicts
-/// cannot carry it — its WAL entry is already in the bucket and immutable — so
-/// the next one has to, and `schedule::run`'s closing phase is what asks.
+/// The time between an upload and its publish belongs to no request, so the
+/// server can go away in it. Its disk keeps the upload; without the disk the
+/// publish is refused and the client's next attempt uploads again.
 #[test]
-fn objects_staged_between_retries_reach_the_wal() {
-    use support::rng::Rng;
-    use support::schedule::{staged_object, Schedule, Step};
+fn an_upload_waits_for_its_publish_across_a_restart() {
+    use support::schedule::{Schedule, Step};
 
-    let mut rng = Rng::new(0xB10B);
-    let schedule = Schedule {
-        seed: 0,
-        agent_count: 2,
-        steps: vec![
-            Step::Commit {
-                agent: 0,
-                files: vec![("a.txt".to_string(), b"before the contention\n".to_vec())],
-                description: "before".to_string(),
-            },
-            Step::StageObjectOnConflict {
-                bytes: staged_object(&mut rng, 1),
-            },
-            Step::ArmCasConflicts { count: 1 },
-            Step::Commit {
-                agent: 1,
-                files: vec![("b.txt".to_string(), b"through the contention\n".to_vec())],
-                description: "through contention".to_string(),
-            },
-        ],
-    };
-    if let Err(err) = schedule::run(&schedule) {
-        panic!("an object staged between two attempts of a retried publish was lost:\n{err:#}");
+    for lose_disk in [false, true] {
+        let commit = |agent, path: &str, bytes: &[u8]| Step::CommitAcrossRestart {
+            agent,
+            files: vec![(path.to_string(), bytes.to_vec())],
+            lose_disk,
+        };
+        let schedule = Schedule {
+            seed: 0,
+            agent_count: 2,
+            steps: vec![
+                commit(0, "a.txt", b"first\n"),
+                commit(1, "dir/b.txt", b"second\n"),
+                commit(0, "dir/b.txt", b"second\n"),
+            ],
+        };
+        if let Err(err) = schedule::run(&schedule) {
+            panic!("disk lost = {lose_disk}:\n{err:#}");
+        }
     }
 }
 
-/// A publish drains the staging buffer before it writes, so a write that then
-/// fails is holding every object the client wrote for it. Restaging is the only
-/// thing that keeps them, and nothing else in the suite makes that write fail.
+/// A publish that the bucket refused leaves its objects on the server's disk.
+/// The next publish that names them must not take them for durable.
 #[test]
-fn objects_drained_by_a_failed_wal_write_reach_the_wal() {
+fn a_publish_after_a_refused_one_carries_the_same_bytes() {
     use support::schedule::{Schedule, Step};
 
-    // Distinctive content, so finding it in an entry means finding it.
-    let contended = b"tandem-object-drained-by-a-failed-wal-write\n".to_vec();
+    let commit = |agent| Step::Commit {
+        agent,
+        files: vec![("dir/a.txt".to_string(), b"the same bytes\n".to_vec())],
+        description: "same".to_string(),
+    };
     let schedule = Schedule {
         seed: 0,
         agent_count: 2,
         steps: vec![
-            Step::Commit {
-                agent: 0,
-                files: vec![("a.txt".to_string(), b"before the outage\n".to_vec())],
-                description: "before".to_string(),
-            },
             Step::FailWalWrites { count: 1 },
-            Step::Commit {
-                agent: 1,
-                files: vec![("b.txt".to_string(), contended)],
-                description: "during the outage".to_string(),
-            },
+            commit(0),
             Step::FailWalWrites { count: 0 },
+            commit(1),
         ],
     };
     if let Err(err) = schedule::run(&schedule) {
-        panic!("an object drained by a publish whose WAL write failed was lost:\n{err:#}");
+        panic!("a refused publish lost bytes:\n{err:#}");
     }
 }
 
@@ -894,4 +902,65 @@ fn run_seed(seed: u64) {
             steps.join("\n")
         );
     }
+}
+
+/// A lost reply to the second index write of a commit hits the one for the merge
+/// of the heads. The host then serves the committed heads.
+#[test]
+fn a_lost_reply_for_the_merged_heads_leaves_the_committed_heads() -> anyhow::Result<()> {
+    use jj_tandem_wal::{IndexObject, INDEX_KEY};
+    use support::{agent::Agent, cluster::Cluster, oracle};
+    let cluster = Cluster::start()?;
+    let mut agents = [
+        Agent::join(&cluster, "agent0")?,
+        Agent::join(&cluster, "agent1")?,
+    ];
+    oracle::check(&cluster, &agents, "setup")?;
+    agents[0].commit_files(
+        &[("a.txt".into(), b"before the fault\n".to_vec())],
+        "agent 0 writes a.txt",
+    )?;
+    oracle::check(&cluster, &agents, "before fault")?;
+    cluster.faults.lose_index_reply(2);
+    oracle::check(&cluster, &agents, "armed")?;
+    agents[1].commit_files(
+        &[("b.txt".into(), b"during the fault\n".to_vec())],
+        "agent 1 writes b.txt",
+    )?;
+    let local = oracle::api_heads(&cluster)?;
+    let index = IndexObject::decode(&std::fs::read(cluster.bucket.join(INDEX_KEY))?)?;
+    assert_eq!(local.version, index.version);
+    let local_heads: Vec<_> = local.heads.into_iter().collect();
+    assert_ne!(local_heads, index.op_heads, "the bucket has the merge");
+    Ok(())
+}
+
+/// The client does not know the operations that the server added on top of its
+/// own. Its next publish starts from its own one.
+#[test]
+fn a_client_continues_after_the_server_divided_its_publish() -> anyhow::Result<()> {
+    use jj_lib::object_id::ObjectId as _;
+    use support::{agent::Agent, cluster::Cluster, oracle};
+    let mut cluster = Cluster::start()?;
+    let agent = Agent::join(&cluster, "alice")?;
+    let files = (0..3u8)
+        .map(|i| (format!("file{i}"), vec![i; 20 * 1024 * 1024]))
+        .collect::<Vec<_>>();
+    let (op, _, large) = agent.prepare_files(&files, "large")?;
+    let original = op.operation().id().hex();
+    assert!(agent.publish_once(&cluster, &op)?);
+    op.leave_unpublished();
+    let state = oracle::api_heads(&cluster)?;
+    assert!(!state.heads.contains(&original));
+    assert_eq!(agent.head()?.operation().id().hex(), original);
+    let (next, _, small) = agent.prepare_files(&[("note".into(), b"second".to_vec())], "small")?;
+    assert!(agent.publish_once(&cluster, &next)?);
+    next.leave_unpublished();
+    cluster.cold_restart()?;
+    for (name, data) in files {
+        assert!(agent.read_file(&large, &name)? == data);
+        assert!(agent.read_file(&small, &name)? == data);
+    }
+    assert_eq!(agent.read_file(&small, "note")?, b"second");
+    Ok(())
 }

@@ -7,7 +7,8 @@
 //! land must give what `jj rebase` gives, and jj-lib itself says what that is:
 //! see `plain_rebase`.
 
-use super::{land_request, noise, remove, write, Bucket, TestRepo, ADMIN};
+use super::{land_request, remove, write, Bucket, TestRepo, ADMIN};
+use crate::bucket::ENTRY_OBJECT_LIMIT;
 use crate::LandConflict;
 use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
@@ -23,6 +24,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const PATHS: [&str; 3] = ["a", "dir/b", "dir/c"];
 /// Single lines, so that a file merges as a whole or not at all.
 const CONTENTS: [&[u8]; 4] = [b"", b"one\n", b"two\n", b"\xff\x00 no newline"];
+
+/// Any one object of these histories fits, and most changes need several entries.
+const SMALL_ENTRY: usize = 1000;
 
 /// How often each value counts. `None` is an absent file.
 type Value = BTreeMap<Option<usize>, i32>;
@@ -276,7 +280,6 @@ enum Fault {
     WalWrite,
     IndexWrite,
     IndexConflict,
-    TooLarge,
 }
 
 #[derive(Clone, Debug)]
@@ -331,9 +334,10 @@ enum Step {
         message: bool,
         allow_conflicts: bool,
         fault: Option<Fault>,
+        small_entries: bool,
     },
-    Upload,
-    PublishUploads,
+    Restart,
+    Compact,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -345,7 +349,6 @@ fn step() -> impl Strategy<Value = Step> {
         Just(Fault::WalWrite),
         Just(Fault::IndexWrite),
         Just(Fault::IndexConflict),
-        Just(Fault::TooLarge),
     ];
     prop_oneof![
         8 => (
@@ -380,15 +383,19 @@ fn step() -> impl Strategy<Value = Step> {
             prop::bool::weighted(0.2),
             prop::bool::weighted(0.3),
             prop::option::weighted(0.5, fault),
+            any::<bool>(),
         )
-            .prop_map(|(source, message, allow_conflicts, fault)| Step::Land {
-                source,
-                message,
-                allow_conflicts,
-                fault,
-            }),
-        1 => Just(Step::Upload),
-        1 => Just(Step::PublishUploads),
+            .prop_map(
+                |(source, message, allow_conflicts, fault, small_entries)| Step::Land {
+                    source,
+                    message,
+                    allow_conflicts,
+                    fault,
+                    small_entries,
+                }
+            ),
+        1 => Just(Step::Restart),
+        1 => Just(Step::Compact),
     ]
 }
 
@@ -401,8 +408,6 @@ struct Harness {
     /// Every source that landed. Landing one again must do nothing, whatever
     /// landed after it.
     landed: BTreeSet<usize>,
-    uploads: Vec<(Vec<u8>, Vec<u8>)>,
-    unpublished_bytes: usize,
 }
 
 impl Harness {
@@ -416,8 +421,6 @@ impl Harness {
             model: Model::new(),
             ids,
             landed: BTreeSet::new(),
-            uploads: Vec::new(),
-            unpublished_bytes: 0,
         }
     }
 
@@ -513,27 +516,22 @@ impl Harness {
                 message,
                 allow_conflicts,
                 fault,
+                small_entries,
             } => {
                 let message = message.then(|| format!("landed at {number}"));
+                if small_entries {
+                    self.repo.limit_entries(SMALL_ENTRY);
+                }
                 self.land(self.pick(source), message, allow_conflicts, fault);
+                self.repo.limit_entries(ENTRY_OBJECT_LIMIT);
             }
-            Step::Upload => {
-                let bytes = noise(number as u64 + 1, 100);
-                let (id, _) = self.repo.put_object_sync("file", &bytes).unwrap();
-                self.unpublished_bytes += bytes.len();
-                self.uploads.push((id, bytes));
-            }
-            Step::PublishUploads => {
-                self.publish_uploads();
-                self.unpublished_bytes = 0;
+            // Every reopening starts on an empty disk.
+            Step::Restart => self.repo = self.bucket.open(),
+            Step::Compact => {
+                self.repo.compact_sync(true).unwrap();
             }
         }
-        assert_eq!(self.repo.budget.used(), self.unpublished_bytes);
-    }
-
-    fn publish_uploads(&self) {
-        let head_repo = self.repo.load_head_repo().unwrap();
-        self.repo.publish_as_client(&head_repo, |_| {});
+        assert_eq!(self.repo.budget.used(), 0);
     }
 
     fn amend(
@@ -803,20 +801,12 @@ impl Harness {
 
     fn fail_land(&self, request: &LandRequest, fault: Fault) {
         let faults = &self.repo.faults;
-        let limit = self.repo.pending_blobs.lock().unwrap().encoded_limit();
         match fault {
             Fault::WalWrite => faults.fail_wal_writes(1),
             Fault::IndexWrite => faults.fail_index_writes(1),
             Fault::IndexConflict => faults.set_index_cas_conflicts(1),
-            Fault::TooLarge => self.repo.limit_staging(50),
         }
-        let result = self.repo.land_sync(request.clone(), &ADMIN);
-        self.repo.limit_staging(limit);
-        // A bookmark can move to a commit the bucket already has.
-        if !(matches!(fault, Fault::TooLarge) && result.is_ok()) {
-            result.unwrap_err();
-        }
-        assert_eq!(self.repo.budget.used(), self.unpublished_bytes);
+        self.repo.land_sync(request.clone(), &ADMIN).unwrap_err();
     }
 
     /// Learn the IDs of the commits a land made, from the tip down.
@@ -897,9 +887,8 @@ proptest! {
         for (number, step) in steps.into_iter().enumerate() {
             harness.run(number, step);
         }
-        harness.publish_uploads();
 
-        let Harness { bucket, repo, model, ids, landed, uploads, .. } = harness;
+        let Harness { bucket, repo, model, ids, landed, .. } = harness;
         drop(repo);
         let cold = bucket.open();
         prop_assert_eq!(cold.bookmark("main"), model.main.map(|main| ids[&main].clone()));
@@ -908,9 +897,6 @@ proptest! {
             for source in landed {
                 prop_assert_eq!(&cold.land(&ids[&source]).landed_commit_id, &ids[&main]);
             }
-        }
-        for (id, bytes) in uploads {
-            prop_assert_eq!(cold.get_object_sync("file", &id).unwrap(), bytes);
         }
     }
 }

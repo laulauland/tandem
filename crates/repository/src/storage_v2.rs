@@ -5,7 +5,7 @@
 //! faults individual objects from segments on demand, so it never replays the
 //! full operation history or unpacks every historical object.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path};
@@ -20,18 +20,20 @@ use futures::stream::BoxStream;
 use futures::AsyncRead;
 use jj_lib::backend::{
     Backend, BackendError, BackendResult, ChangeId, Commit, CommitId, CopyHistory, CopyId, FileId,
-    RelatedCopy, SigningFn, SymlinkId, Tree, TreeId, TreeValue,
+    RelatedCopy, SigningFn, SymlinkId, Tree, TreeId,
 };
+use jj_lib::index::MutableIndex;
 use jj_lib::object_id::{HexPrefix, ObjectId as _, PrefixResolution};
 use jj_lib::op_store::{
     OpStore, OpStoreError, OpStoreResult, Operation, OperationId, View, ViewId,
 };
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
-use jj_tandem_jj::proto_convert;
-use jj_tandem_jj::protos;
+use jj_lib::signing::SignError;
+use jj_tandem_jj::git_object::{self, Kind};
+use jj_tandem_jj::ids::is_root_operation_hex;
+use jj_tandem_jj::{proto_convert, protos};
 use jj_tandem_protocol::forge::{CompactResponse, StorageStatsResponse};
-use jj_tandem_protocol::object_stream::Answer;
 use jj_tandem_storage::nvme_cache::NvmeCache;
 use jj_tandem_storage::segments::{segment_key, SegmentBuilder, SegmentReader};
 use jj_tandem_storage::{CasError, ObjectStore};
@@ -39,9 +41,9 @@ use jj_tandem_wal as wal;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    from_hex, to_hex, write_bytes_if_missing, HeadsMetadata, Repository, RAW_GIT_COMMIT_MAGIC,
-};
+use super::closure::{ObjectKey, Walk};
+use super::record::{is_loss, missing};
+use super::{from_hex, to_hex, write_bytes_if_missing, HeadsMetadata, Repository};
 
 // ─── Record kinds (match wal::RecordKind) ─────────────────────────────────────
 
@@ -100,6 +102,15 @@ pub struct CheckpointPayload {
     pub segments: Vec<String>,
     #[serde(default)]
     pub object_index: Vec<ObjectSegmentRef>,
+    /// Commits and trees in the segments that may name an object which the
+    /// bucket does not have. `None` in old checkpoints: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Vec<(u8, String)>>,
+    /// Commits and trees whose packed record gives another id: jj can read it,
+    /// but nobody can write the object from it. `None` in old checkpoints: not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lossy: Option<Vec<(u8, String)>>,
     #[serde(default)]
     pub jj_index_files: Vec<(String, Vec<u8>)>,
     #[serde(default)]
@@ -114,7 +125,7 @@ impl jj_lib::content_hash::ContentHash for RawHashBytes<'_> {
     }
 }
 
-fn blake2b_256_hex(data: &[u8]) -> String {
+pub(super) fn blake2b_256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
     let digest = jj_lib::content_hash::blake2b_hash(&RawHashBytes(data));
     let mut out = String::with_capacity(64);
@@ -122,6 +133,32 @@ fn blake2b_256_hex(data: &[u8]) -> String {
         write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
     }
     out
+}
+
+pub(super) fn catalog_kind(kind: wal::RecordKind) -> u8 {
+    match kind {
+        wal::RecordKind::File => KIND_FILE,
+        wal::RecordKind::Symlink => KIND_SYMLINK,
+        wal::RecordKind::Tree => KIND_TREE,
+        wal::RecordKind::Commit => KIND_COMMIT,
+        wal::RecordKind::View => KIND_VIEW,
+        wal::RecordKind::Operation => KIND_OPERATION,
+    }
+}
+
+/// Where jj says which index segment an operation has.
+const OP_LINKS: &str = "op_links/";
+
+fn decode_keys(keys: &[(u8, String)]) -> Result<HashSet<ObjectKey>> {
+    let key = |(kind, id): &(u8, String)| {
+        let kind = match *kind {
+            KIND_TREE => wal::RecordKind::Tree,
+            KIND_COMMIT => wal::RecordKind::Commit,
+            other => bail!("a checkpoint cannot list an object of kind {other}"),
+        };
+        Ok((kind, from_hex(id)?))
+    };
+    keys.iter().map(key).collect()
 }
 
 // ─── Segment catalog ──────────────────────────────────────────────────────────
@@ -132,6 +169,12 @@ pub struct SegmentCatalog {
     index: RwLock<HashMap<(u8, Vec<u8>), String>>,
     live_segments: RwLock<Vec<String>>,
     checkpoint_id: Mutex<Option<String>>,
+    /// The operation heads that the checkpoint restores.
+    op_heads: Mutex<Vec<String>>,
+    /// See [`CheckpointPayload::incomplete`].
+    incomplete: RwLock<Option<HashSet<ObjectKey>>>,
+    /// See [`CheckpointPayload::lossy`].
+    lossy: Mutex<Option<Arc<HashSet<ObjectKey>>>>,
 }
 
 impl fmt::Debug for SegmentCatalog {
@@ -151,6 +194,9 @@ impl SegmentCatalog {
             index: RwLock::new(HashMap::new()),
             live_segments: RwLock::new(Vec::new()),
             checkpoint_id: Mutex::new(None),
+            op_heads: Mutex::default(),
+            incomplete: RwLock::default(),
+            lossy: Mutex::new(Some(Arc::default())),
         }
     }
 
@@ -158,10 +204,14 @@ impl SegmentCatalog {
         &self,
         checkpoint_id: String,
         segments: Vec<String>,
-        entries: &[ObjectSegmentRef],
+        payload: &CheckpointPayload,
     ) -> Result<()> {
-        let mut index = HashMap::with_capacity(entries.len());
-        for entry in entries {
+        let decode = |keys: &Option<Vec<_>>| keys.as_deref().map(decode_keys).transpose();
+        let incomplete =
+            decode(&payload.incomplete).context("decode the incomplete objects of a checkpoint")?;
+        let lossy = decode(&payload.lossy).context("decode the lossy objects of a checkpoint")?;
+        let mut index = HashMap::with_capacity(payload.object_index.len());
+        for entry in &payload.object_index {
             let id = from_hex(&entry.id_hex)
                 .with_context(|| format!("decode checkpoint object id {}", entry.id_hex))?;
             index.insert((entry.kind, id), entry.segment_id.clone());
@@ -175,6 +225,18 @@ impl SegmentCatalog {
             .write()
             .map_err(|e| anyhow!("live segments lock: {e}"))? = segments;
         *self
+            .op_heads
+            .lock()
+            .map_err(|e| anyhow!("checkpoint heads lock: {e}"))? = payload.op_heads.clone();
+        *self
+            .incomplete
+            .write()
+            .map_err(|e| anyhow!("incomplete objects lock: {e}"))? = incomplete;
+        *self
+            .lossy
+            .lock()
+            .map_err(|e| anyhow!("lossy objects lock: {e}"))? = lossy.map(Arc::new);
+        *self
             .checkpoint_id
             .lock()
             .map_err(|e| anyhow!("checkpoint id lock: {e}"))? = Some(checkpoint_id);
@@ -186,6 +248,77 @@ impl SegmentCatalog {
             .read()
             .map(|index| index.contains_key(&(kind, id.to_vec())))
             .unwrap_or(false)
+    }
+
+    /// Whether the segments hold this object with all that it names.
+    pub(super) fn is_complete(&self, key: &ObjectKey) -> bool {
+        self.contains(catalog_kind(key.0), &key.1)
+            && (matches!(key.0, wal::RecordKind::File | wal::RecordKind::Symlink)
+                || self.incomplete.read().is_ok_and(|incomplete| {
+                    incomplete.as_ref().is_some_and(|ids| !ids.contains(key))
+                }))
+    }
+
+    /// The objects with a lossy record, or the result of `find` if the
+    /// checkpoint does not list them. `find` runs once for each checkpoint.
+    pub(super) fn lossy_or_find(
+        &self,
+        find: impl FnOnce() -> Result<HashSet<ObjectKey>>,
+    ) -> Result<Arc<HashSet<ObjectKey>>> {
+        let mut slot = self
+            .lossy
+            .lock()
+            .map_err(|e| anyhow!("lossy objects lock: {e}"))?;
+        if let Some(lossy) = &*slot {
+            return Ok(lossy.clone());
+        }
+        let lossy = Arc::new(find()?);
+        *slot = Some(lossy.clone());
+        Ok(lossy)
+    }
+
+    /// Give `visit` each packed tree and commit, and read each segment once.
+    pub(super) fn visit_trees_and_commits(
+        &self,
+        mut visit: impl FnMut(wal::WalRecord) -> Result<()>,
+    ) -> Result<()> {
+        let mut by_segment: BTreeMap<String, Vec<(wal::RecordKind, u8, Vec<u8>)>> = BTreeMap::new();
+        {
+            let index = self
+                .index
+                .read()
+                .map_err(|e| anyhow!("segment index lock: {e}"))?;
+            for ((kind, id), segment) in index.iter() {
+                let record_kind = match *kind {
+                    KIND_TREE => wal::RecordKind::Tree,
+                    KIND_COMMIT => wal::RecordKind::Commit,
+                    _ => continue,
+                };
+                let objects = by_segment.entry(segment.clone()).or_default();
+                objects.push((record_kind, *kind, id.clone()));
+            }
+        }
+        for (segment, objects) in by_segment {
+            let reader = self.read_segment(&segment)?;
+            for (record_kind, kind, id) in objects {
+                let data = reader.get(kind, &id)?.with_context(|| {
+                    format!("segment {segment} does not hold object {}", to_hex(&id))
+                })?;
+                visit(wal::WalRecord {
+                    kind: record_kind,
+                    id,
+                    data,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the checkpoint says which of its objects are complete.
+    pub fn knows_completeness(&self) -> bool {
+        self.incomplete
+            .read()
+            .is_ok_and(|incomplete| incomplete.is_some())
     }
 
     pub fn segment_count(&self) -> usize {
@@ -203,6 +336,14 @@ impl SegmentCatalog {
         self.checkpoint_id.lock().ok().and_then(|slot| slot.clone())
     }
 
+    /// The operation heads that the checkpoint restores.
+    pub fn op_heads(&self) -> Vec<String> {
+        self.op_heads
+            .lock()
+            .map(|heads| heads.clone())
+            .unwrap_or_default()
+    }
+
     pub fn live_segments(&self) -> Vec<String> {
         self.live_segments
             .read()
@@ -211,9 +352,13 @@ impl SegmentCatalog {
     }
 
     pub fn fetch(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(bytes) = self.nvme.get(kind, id) {
-            return Ok(Some(bytes));
+        match self.nvme.get(kind, id) {
+            Some(bytes) => Ok(Some(bytes)),
+            None => self.fetch_from_segment(kind, id),
         }
+    }
+
+    fn fetch_from_segment(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
         let segment_id = {
             let index = self
                 .index
@@ -327,101 +472,229 @@ impl DemandPagedBackend {
         }
     }
 
-    fn decode_tree_bytes(id: &TreeId, bytes: &[u8]) -> BackendResult<Tree> {
-        let proto = protos::simple_store::Tree::decode(bytes).map_err(|err| {
-            Self::read_error(
-                "tree",
-                id.hex(),
-                anyhow!("decode tree proto {}: {err}", id.hex()),
-            )
-        })?;
-        Ok(proto_convert::tree_from_proto(proto))
+    /// A raw tree goes to the local Git repository, where jj reads it.
+    async fn decode_tree_payload(&self, id: &TreeId, bytes: &[u8]) -> BackendResult<Tree> {
+        let read_error = |err| Self::read_error("tree", id.hex(), err);
+        let Some(raw) = git_object::raw_contents(Kind::Tree, bytes) else {
+            let proto = protos::simple_store::Tree::decode(bytes)
+                .with_context(|| format!("decode tree proto {}", id.hex()))
+                .map_err(read_error)?;
+            return Ok(proto_convert::tree_from_proto(proto));
+        };
+        match self.inner.read_tree(RepoPath::root(), id).await {
+            Err(BackendError::ObjectNotFound { .. }) => {
+                self.write_raw(Kind::Tree, id.as_bytes(), raw)
+                    .map_err(read_error)?;
+                self.inner.read_tree(RepoPath::root(), id).await
+            }
+            result => result,
+        }
+    }
+
+    /// Put an object from the bucket into the local Git repository.
+    fn write_raw(&self, kind: Kind, id: &[u8], raw: &[u8]) -> Result<()> {
+        let written = git_object::write_raw(&self.inner.git_repo(), kind, raw)?;
+        anyhow::ensure!(
+            written.as_bytes() == id,
+            "raw Git {kind} replayed as {written}"
+        );
+        Ok(())
+    }
+
+    fn commit_error(id: &CommitId, err: anyhow::Error) -> BackendError {
+        Self::read_error("commit", id.hex(), err)
+    }
+
+    fn decode_commit_proto(id: &CommitId, bytes: &[u8]) -> BackendResult<Commit> {
+        let proto = protos::simple_store::Commit::decode(bytes)
+            .with_context(|| format!("decode commit proto {}", id.hex()))
+            .map_err(|err| Self::commit_error(id, err))?;
+        Ok(proto_convert::commit_from_proto(proto))
     }
 
     async fn decode_commit_payload(&self, id: &CommitId, bytes: &[u8]) -> BackendResult<Commit> {
-        if let Some(raw) = bytes.strip_prefix(RAW_GIT_COMMIT_MAGIC) {
-            let git_id = Repository::write_raw_git_commit(&self.inner, raw).map_err(|err| {
-                Self::read_error(
-                    "commit",
-                    id.hex(),
-                    err.context(format!("materialize raw Git commit {}", id.hex())),
-                )
-            })?;
-            if git_id != id.as_bytes() {
-                return Err(Self::read_error(
-                    "commit",
-                    id.hex(),
-                    anyhow!(
-                        "raw Git commit replayed as {} instead of {}",
-                        to_hex(&git_id),
-                        id.hex()
-                    ),
-                ));
+        let Some(raw) = git_object::raw_contents(Kind::Commit, bytes) else {
+            return Self::decode_commit_proto(id, bytes);
+        };
+        match self.inner.read_commit(id).await {
+            Err(BackendError::ObjectNotFound { .. }) => {
+                self.write_raw_history(id, raw.to_vec()).await?;
+                self.inner.read_commit(id).await
             }
-            // GitBackend's read_commit imports jj extra metadata by walking the
-            // Git ancestor chain, so materialize raw imported parents too before
-            // asking the inner backend to decode this commit.
-            let mut pending = raw_git_commit_parents(raw);
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            seen.insert(id.as_bytes().to_vec());
-            while let Some(parent) = pending.pop() {
-                if parent == *self.inner.root_commit_id()
-                    || !seen.insert(parent.as_bytes().to_vec())
-                {
+            result => result,
+        }
+    }
+
+    /// Put a raw commit into the local Git repository, with as much of its
+    /// history as jj needs to read it.
+    ///
+    /// For a commit without its own metadata, jj goes down the Git parents
+    /// until it finds commits that have metadata, and records all on the way.
+    /// So the walk here ends at commits that the backend writes itself.
+    async fn write_raw_history(&self, id: &CommitId, raw: Vec<u8>) -> BackendResult<()> {
+        let mut pending = vec![(id.clone(), raw)];
+        let mut seen: HashSet<CommitId> = HashSet::from([id.clone()]);
+        while let Some((id, raw)) = pending.pop() {
+            self.write_raw(Kind::Commit, id.as_bytes(), &raw)
+                .map_err(|err| Self::commit_error(&id, err))?;
+            let parents =
+                git_object::raw_commit_parents(&raw).map_err(|err| Self::commit_error(&id, err))?;
+            for parent in parents {
+                if parent == *self.inner.root_commit_id() || !seen.insert(parent.clone()) {
                     continue;
                 }
-                let Some(payload) = self
+                let payload = self
                     .catalog
                     .fetch(KIND_COMMIT, parent.as_bytes())
-                    .map_err(|e| Self::read_error("commit", parent.hex(), e))?
-                else {
-                    continue;
-                };
-                let Some(parent_raw) = payload.strip_prefix(RAW_GIT_COMMIT_MAGIC) else {
-                    continue;
-                };
-                let parent_git_id = Repository::write_raw_git_commit(&self.inner, parent_raw)
-                    .map_err(|err| {
-                        Self::read_error(
-                            "commit",
-                            parent.hex(),
-                            err.context(format!("materialize raw Git commit {}", parent.hex())),
-                        )
-                    })?;
-                if parent_git_id != parent.as_bytes() {
-                    return Err(Self::read_error(
-                        "commit",
-                        parent.hex(),
-                        anyhow!(
-                            "raw Git commit replayed as {} instead of {}",
-                            to_hex(&parent_git_id),
-                            parent.hex()
-                        ),
-                    ));
+                    .map_err(|err| Self::commit_error(&parent, err))?;
+                match payload {
+                    Some(payload) => match git_object::raw_contents(Kind::Commit, &payload) {
+                        Some(raw) => pending.push((parent, raw.to_vec())),
+                        None => {
+                            let raw = self.materialize(&parent, &payload).await?;
+                            pending.extend(raw.map(|raw| (parent, raw)));
+                        }
+                    },
+                    // Not compacted yet, or lost. A replay that has only the
+                    // Git object still has to go on below it.
+                    None => {
+                        let local = local_git_object(&self.inner, Kind::Commit, parent.as_bytes());
+                        if let Some(raw) = local {
+                            pending.push((parent, raw));
+                        }
+                    }
                 }
-                pending.extend(raw_git_commit_parents(parent_raw));
             }
-            return self.inner.read_commit(id).await;
         }
-        let proto = protos::simple_store::Commit::decode(bytes).map_err(|err| {
-            Self::read_error(
-                "commit",
-                id.hex(),
-                anyhow!("decode commit proto {}: {err}", id.hex()),
-            )
-        })?;
-        Ok(proto_convert::commit_from_proto(proto))
+        Ok(())
+    }
+
+    /// The id that jj gives `commit` when it writes it, or `None` if it cannot.
+    /// This asks jj itself, and leaves no commit behind: jj shows the bytes to
+    /// the signer before it stores anything, and this signer refuses.
+    pub(super) async fn id_when_written(&self, commit: &Commit) -> BackendResult<Option<CommitId>> {
+        if !has_git_form(commit) {
+            return Ok(None);
+        }
+        self.bring_first_side(commit).await?;
+        let mut bytes = None;
+        let mut signer = |data: &[u8]| {
+            bytes = Some(data.to_vec());
+            Err(SignError::InvalidSignatureFormat)
+        };
+        let result = self.inner.write_commit(commit.clone(), Some(&mut signer));
+        let result = result.await;
+        let Some(bytes) = bytes else {
+            return result.map(|(id, _)| Some(id));
+        };
+        let id =
+            git_object::id(Kind::Commit, &bytes).map_err(|err| BackendError::Other(err.into()))?;
+        Ok(Some(CommitId::from_bytes(id.as_bytes())))
+    }
+
+    /// Git stores a conflicted commit under a tree that copies the entries of
+    /// the first side, and jj looks for that side only on the local disk. It
+    /// may still be only in the bucket.
+    async fn bring_first_side(&self, commit: &Commit) -> BackendResult<()> {
+        if commit.root_tree.is_resolved() {
+            return Ok(());
+        }
+        let side = commit.root_tree.first();
+        let is_there = || local_git_object(&self.inner, Kind::Tree, side.as_bytes()).is_some();
+        let tree = self.read_tree(RepoPath::root(), side).await?;
+        // A raw tree is there now. jj would write it under another id.
+        if is_there() || self.inner.write_tree(RepoPath::root(), &tree).await? == *side {
+            return Ok(());
+        }
+        // The cache can have the record of an old segment, and a newer segment
+        // the original.
+        let packed = self
+            .catalog
+            .fetch_from_segment(KIND_TREE, side.as_bytes())
+            .map_err(|err| Self::read_error("tree", side.hex(), err))?;
+        if let Some(bytes) = packed {
+            self.decode_tree_payload(side, &bytes).await?;
+        }
+        if is_there() {
+            return Ok(());
+        }
+        Err(Self::only_as_read("tree", side.hex()))
+    }
+
+    /// An old segment has the object as jj reads it, and nobody has the
+    /// original.
+    fn only_as_read(object_type: &str, hash: String) -> BackendError {
+        BackendError::ObjectNotFound {
+            object_type: object_type.to_string(),
+            hash,
+            source: Some("only what jj reads in it is left".into()),
+        }
+    }
+
+    /// Move the time of a new commit, as jj does, while its id is the one of a
+    /// commit with other predecessors: an id does not cover them. jj looks only
+    /// at the local disk, and the other commit can be in a segment.
+    async fn avoid_packed_ids(&self, commit: &mut Commit) -> BackendResult<()> {
+        while let Some(id) = self.id_when_written(commit).await? {
+            let payload = self
+                .catalog
+                .fetch(KIND_COMMIT, id.as_bytes())
+                .map_err(|err| Self::commit_error(&id, err))?;
+            let Some(payload) = payload else {
+                break;
+            };
+            let predecessors = match git_object::raw_contents(Kind::Commit, &payload) {
+                Some(_) => Vec::new(),
+                None => Self::decode_commit_proto(&id, &payload)?.predecessors,
+            };
+            if predecessors == commit.predecessors {
+                break;
+            }
+            commit.committer.timestamp.timestamp.0 -= 1000;
+        }
+        Ok(())
+    }
+
+    /// Make sure that jj can read a commit which a segment has in jj's form. The
+    /// result is the local Git object if the commit is not jj's own: an old
+    /// segment has the form that jj read, and a WAL entry gave the original.
+    /// jj has recorded nothing about that one, so its parents matter too.
+    async fn materialize(&self, id: &CommitId, payload: &[u8]) -> BackendResult<Option<Vec<u8>>> {
+        let commit = Self::decode_commit_proto(id, payload)?;
+        if let Some(raw) = local_git_object(&self.inner, Kind::Commit, id.as_bytes()) {
+            let is_own = matches!(self.id_when_written(&commit).await, Ok(Some(own)) if own == *id);
+            return Ok((!is_own).then_some(raw));
+        }
+        let (written, _) = self.write_commit(commit, None).await?;
+        if written != *id {
+            return Err(Self::only_as_read("commit", id.hex()));
+        }
+        Ok(None)
     }
 }
 
-pub(super) fn raw_git_commit_parents(raw: &[u8]) -> Vec<CommitId> {
-    raw.split(|&byte| byte == b'\n')
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.strip_prefix(b"parent "))
-        .filter_map(|hex| std::str::from_utf8(hex).ok())
-        .filter_map(|hex| from_hex(hex).ok())
-        .map(CommitId::new)
-        .collect()
+/// Whether jj has a Git form for the signatures of a commit. It panics on some
+/// of the others when it signs a commit.
+fn has_git_form(commit: &Commit) -> bool {
+    let is_header = |text: &String| !text.contains(['<', '>', '\n']);
+    let mut signatures = [&commit.author, &commit.committer].into_iter();
+    signatures.all(|signature| {
+        is_header(&signature.name)
+            && is_header(&signature.email)
+            && signature.timestamp.tz_offset.unsigned_abs() < 100 * 60
+    })
+}
+
+/// The bytes of an object that the local Git repository has.
+pub(super) fn local_git_object(
+    backend: &jj_lib::git_backend::GitBackend,
+    kind: Kind,
+    id: &[u8],
+) -> Option<Vec<u8>> {
+    let oid = gix_hash::ObjectId::try_from(id).ok()?;
+    let git_repo = backend.git_repo();
+    let object = git_repo.try_find_object(oid).ok()??;
+    (object.kind == kind).then(|| object.data.clone())
 }
 
 #[async_trait]
@@ -550,7 +823,7 @@ impl Backend for DemandPagedBackend {
 
     async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
         if let Some(bytes) = self.catalog.nvme.get(KIND_TREE, id.as_bytes()) {
-            return Self::decode_tree_bytes(id, &bytes);
+            return self.decode_tree_payload(id, &bytes).await;
         }
         match self.inner.read_tree(path, id).await {
             Ok(tree) => Ok(tree),
@@ -562,7 +835,7 @@ impl Backend for DemandPagedBackend {
                 else {
                     return Err(err);
                 };
-                Self::decode_tree_bytes(id, &bytes)
+                self.decode_tree_payload(id, &bytes).await
             }
             Err(err) => Err(err),
         }
@@ -582,14 +855,20 @@ impl Backend for DemandPagedBackend {
         match self.inner.read_commit(id).await {
             Ok(commit) => Ok(commit),
             Err(err @ BackendError::ObjectNotFound { .. }) => {
-                let Some(bytes) = self
+                let payload = self
                     .catalog
                     .fetch(KIND_COMMIT, id.as_bytes())
-                    .map_err(|e| Self::read_error("commit", id.hex(), e))?
-                else {
+                    .map_err(|e| Self::commit_error(id, e))?;
+                if let Some(bytes) = payload {
+                    return self.decode_commit_payload(id, &bytes).await;
+                }
+                // The object that jj did not find can be an ancestor.
+                let local = local_git_object(&self.inner, Kind::Commit, id.as_bytes());
+                let Some(raw) = local else {
                     return Err(err);
                 };
-                self.decode_commit_payload(id, &bytes).await
+                self.write_raw_history(id, raw).await?;
+                self.inner.read_commit(id).await
             }
             Err(err) => Err(err),
         }
@@ -597,16 +876,12 @@ impl Backend for DemandPagedBackend {
 
     async fn write_commit(
         &self,
-        contents: Commit,
+        mut contents: Commit,
         sign_with: Option<&mut SigningFn>,
     ) -> BackendResult<(CommitId, Commit)> {
-        if !contents.root_tree.is_resolved() {
-            // Git stores a conflicted commit under a tree that copies the
-            // entries of the first side, and the inner backend looks for that
-            // side only on local disk. It may still be only in the bucket.
-            let side = contents.root_tree.first();
-            let tree = self.read_tree(RepoPath::root(), side).await?;
-            self.inner.write_tree(RepoPath::root(), &tree).await?;
+        self.bring_first_side(&contents).await?;
+        if sign_with.is_none() {
+            self.avoid_packed_ids(&mut contents).await?;
         }
         let (id, stored) = self.inner.write_commit(contents, sign_with).await?;
         let encoded = proto_convert::commit_to_proto(&stored).encode_to_vec();
@@ -792,7 +1067,7 @@ pub(crate) fn store_factories(
 
 // ─── Checkpoint restoration and compaction ────────────────────────────────────
 
-fn write_bytes_overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_bytes_overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
     let Some(parent) = path.parent() else {
         bail!(
             "cannot write {} — it has no parent directory",
@@ -815,34 +1090,6 @@ fn write_bytes_overwrite(path: &Path, bytes: &[u8]) -> Result<()> {
             let _ = fs::remove_file(&scratch);
             Err(err).with_context(|| format!("rename into {}", path.display()))
         }
-    }
-}
-
-fn raw_git_commit_has_change_id(raw: &[u8]) -> bool {
-    raw.split(|&byte| byte == b'\n')
-        .take_while(|line| !line.is_empty())
-        .any(|line| line.starts_with(b"change-id "))
-}
-
-fn collect_view_commit_ids(view: &View, out: &mut Vec<CommitId>) {
-    out.extend(view.wc_commit_ids.values().cloned());
-    out.extend(view.head_ids.iter().cloned());
-    for target in view.local_bookmarks.values() {
-        out.extend(target.present_adds().cloned());
-    }
-    for target in view.local_tags.values() {
-        out.extend(target.present_adds().cloned());
-    }
-    for remote_view in view.remote_views.values() {
-        for bookmark in remote_view.bookmarks.values() {
-            out.extend(bookmark.target.present_adds().cloned());
-        }
-        for tag in remote_view.tags.values() {
-            out.extend(tag.target.present_adds().cloned());
-        }
-    }
-    for target in view.git_refs.values().chain(view.git_heads.values()) {
-        out.extend(target.present_adds().cloned());
     }
 }
 
@@ -882,11 +1129,38 @@ fn collect_index_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
+/// What a checkpoint adds to the segments.
+#[derive(Default)]
+struct CheckpointContents {
+    segment: SegmentBuilder,
+    /// Objects that the segments then hold with all that they name.
+    complete: HashSet<ObjectKey>,
+    /// Objects that nobody can give a better record than the lossy one that
+    /// the segments have.
+    lossy: Vec<ObjectKey>,
+    /// Keys of the WAL entries that no replay needs after the checkpoint.
+    superseded_entries: Vec<String>,
+}
+
 impl Repository {
-    pub(super) fn load_checkpoint_catalog(
-        &self,
-        manifest: &StorageManifest,
-    ) -> Result<CheckpointPayload> {
+    /// Read the checkpoint that the bucket names now, unless the catalog has it
+    /// already.
+    pub(super) fn load_new_checkpoint(&self) -> Result<Option<CheckpointPayload>> {
+        let Some(bytes) = self
+            .bucket
+            .get(MANIFEST_KEY)
+            .context("read Storage v2 manifest")?
+        else {
+            return Ok(None);
+        };
+        let manifest = StorageManifest::decode(&bytes)?;
+        if self.catalog.checkpoint_id().as_ref() == Some(&manifest.checkpoint_id) {
+            return Ok(None);
+        }
+        self.load_checkpoint_catalog(&manifest).map(Some)
+    }
+
+    fn load_checkpoint_catalog(&self, manifest: &StorageManifest) -> Result<CheckpointPayload> {
         let key = checkpoint_key(&manifest.checkpoint_id);
         let compressed = self
             .bucket
@@ -907,11 +1181,8 @@ impl Repository {
         } else {
             manifest.live_segments.clone()
         };
-        self.catalog.install_from_checkpoint(
-            manifest.checkpoint_id.clone(),
-            segments,
-            &payload.object_index,
-        )?;
+        self.catalog
+            .install_from_checkpoint(manifest.checkpoint_id.clone(), segments, &payload)?;
 
         Ok(payload)
     }
@@ -931,6 +1202,13 @@ impl Repository {
             {
                 bail!("invalid checkpoint index path: {relative}");
             }
+            // The other operations get their link to the shared index below.
+            if relative
+                .strip_prefix(OP_LINKS)
+                .is_some_and(|operation| !payload.op_heads.iter().any(|head| head == operation))
+            {
+                continue;
+            }
             write_bytes_overwrite(&index_dir.join(relative_path), bytes)?;
         }
 
@@ -949,6 +1227,7 @@ impl Repository {
             let path = self.op_store_path.join(subdir).join(hex_id);
             write_bytes_if_missing(&path, bytes)?;
         }
+        self.share_checkpoint_index(&index_dir, payload)?;
 
         self.set_op_heads_exact(&payload.op_heads)?;
         self.clear_bootstrap_heads()?;
@@ -959,7 +1238,51 @@ impl Repository {
         Ok(())
     }
 
-    fn set_op_heads_exact(&self, target_hex: &[String]) -> Result<()> {
+    /// Give all operations of the checkpoint one index with the commits of all
+    /// its heads.
+    ///
+    /// jj builds the index of a later operation from only one operation below
+    /// it, and reads the commits of the others again. An old release may have
+    /// lost one that only an operation names. Then the index is all that is left
+    /// of it, and no later operation would load.
+    fn share_checkpoint_index(&self, index_dir: &Path, payload: &CheckpointPayload) -> Result<()> {
+        let links: BTreeMap<&str, &[u8]> = payload
+            .jj_index_files
+            .iter()
+            .filter_map(|(path, link)| Some((path.strip_prefix(OP_LINKS)?, &link[..])))
+            .collect();
+        let (index_store, store) = (self.repo_loader.index_store(), self.repo_loader.store());
+        let mut shared: Option<(jj_lib::operation::Operation, Box<dyn MutableIndex>)> = None;
+        for head in &payload.op_heads {
+            if !links.contains_key(&head[..]) {
+                continue;
+            }
+            let id = OperationId::new(from_hex(head)?);
+            let operation = pollster::block_on(self.repo_loader.load_operation(&id))
+                .with_context(|| format!("read checkpoint operation {head}"))?;
+            let index = pollster::block_on(index_store.get_index_at_op(&operation, store))
+                .with_context(|| format!("read the index of checkpoint operation {head}"))?;
+            match &mut shared {
+                None => shared = Some((operation, index.start_modification())),
+                Some((_, shared)) => shared.merge_in(&*index)?,
+            }
+        }
+        let links_dir = index_dir.join(OP_LINKS);
+        let new_link = match shared {
+            Some((operation, index)) => {
+                index_store.write_index(index, &operation)?;
+                Some(fs::read(links_dir.join(operation.id().hex()))?)
+            }
+            None => None,
+        };
+        for (operation, link) in links {
+            let link = new_link.as_deref().unwrap_or(link);
+            write_bytes_overwrite(&links_dir.join(operation), link)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_op_heads_exact(&self, target_hex: &[String]) -> Result<()> {
         let mut target: Vec<String> = target_hex.to_vec();
         target.sort();
         target.dedup();
@@ -1016,261 +1339,33 @@ impl Repository {
         Ok(())
     }
 
+    /// Pack what the segments do not have yet, and write a checkpoint of the
+    /// indexed heads. With `gc`, remove the WAL entries and the checkpoint that
+    /// the new one makes unnecessary.
     pub fn compact_sync(&self, gc: bool) -> Result<CompactResponse> {
-        let _guard = self.acquire_lock("compact")?;
-
-        let local_meta = self.read_heads_metadata()?;
-        let (existing_manifest, existing_manifest_etag) =
-            match self.bucket.get_with_etag(MANIFEST_KEY)? {
-                Some((bytes, etag)) => (Some(StorageManifest::decode(&bytes)?), Some(etag)),
-                None => (None, None),
-            };
-
-        let index = match self.bucket.get(wal::INDEX_KEY)? {
-            Some(bytes) => wal::IndexObject::decode(&bytes).context("decode bucket index")?,
-            None => wal::IndexObject {
-                version: local_meta.version,
-                op_heads: self.read_jj_op_heads()?,
-                workspace_heads: local_meta.workspace_heads.clone(),
-            },
+        let _guard = self.begin_publish("compact")?;
+        // Read before the index, like in `follow_index`.
+        let previous = self.bucket.get_with_etag(MANIFEST_KEY)?;
+        let (previous, previous_etag) = match previous {
+            Some((bytes, etag)) => (Some(StorageManifest::decode(&bytes)?), Some(etag)),
+            None => (None, None),
         };
-
-        let mut live_objects: BTreeMap<(u8, Vec<u8>), Vec<u8>> = BTreeMap::new();
-        let mut head_ops_and_views: Vec<(u8, String, Vec<u8>)> = Vec::new();
-        let mut seen_head_views: HashSet<String> = HashSet::new();
-        let current_heads: HashSet<String> = index.op_heads.iter().cloned().collect();
-
-        let mut seen_ops: HashSet<String> = HashSet::new();
-        let mut op_stack: Vec<String> = index.op_heads.clone();
-        let mut commit_ids: Vec<CommitId> = Vec::new();
-
-        while let Some(op_hex) = op_stack.pop() {
-            if jj_tandem_jj::ids::is_root_operation_hex(&op_hex) || !seen_ops.insert(op_hex.clone())
-            {
-                continue;
-            }
-            let op_bytes = from_hex(&op_hex)
-                .and_then(|id| self.get_operation_sync(&id))
-                .with_context(|| format!("read operation {op_hex} for compaction"))?;
-            let op_proto = protos::simple_op_store::Operation::decode(op_bytes.as_slice())
-                .with_context(|| format!("decode operation {op_hex}"))?;
-            let operation = proto_convert::operation_from_proto(op_proto)
-                .with_context(|| format!("convert operation {op_hex}"))?;
-            live_objects.insert((KIND_OPERATION, from_hex(&op_hex)?), op_bytes.clone());
-
-            let view_hex = operation.view_id.hex();
-            let view_bytes = if operation.view_id.as_bytes().iter().all(|&byte| byte == 0) {
-                None
-            } else {
-                Some(
-                    self.get_view_sync(operation.view_id.as_bytes())
-                        .with_context(|| format!("read view {view_hex} for compaction"))?,
-                )
-            };
-            if let Some(view_bytes) = &view_bytes {
-                live_objects.insert(
-                    (KIND_VIEW, operation.view_id.as_bytes().to_vec()),
-                    view_bytes.clone(),
-                );
-                let view_proto = protos::simple_op_store::View::decode(view_bytes.as_slice())
-                    .with_context(|| format!("decode view {view_hex}"))?;
-                let view = proto_convert::view_from_proto(view_proto)
-                    .with_context(|| format!("convert view {view_hex}"))?;
-                collect_view_commit_ids(&view, &mut commit_ids);
-            }
-
-            if current_heads.contains(&op_hex) {
-                head_ops_and_views.push((KIND_OPERATION, op_hex.clone(), op_bytes));
-                if let Some(view_bytes) = &view_bytes {
-                    if seen_head_views.insert(view_hex.clone()) {
-                        head_ops_and_views.push((KIND_VIEW, view_hex.clone(), view_bytes.clone()));
-                    }
-                }
-            }
-            for parent in &operation.parents {
-                op_stack.push(parent.hex());
+        if let Some(manifest) = &previous {
+            if self.catalog.checkpoint_id().as_ref() != Some(&manifest.checkpoint_id) {
+                self.load_checkpoint_catalog(manifest)?;
             }
         }
+        let index = self.follow_new_index()?;
 
-        // Workspace shard metadata also names commits that the global view may
-        // not reference (for example, a mutable workspace snapshot).
-        for key in self.bucket.list_prefix("workspaces/")? {
-            let Some(rest) = key.strip_prefix("workspaces/") else {
-                continue;
-            };
-            let Some(stem) = rest.strip_suffix(".json") else {
-                continue;
-            };
-            if stem.is_empty() || stem.contains('/') {
-                continue;
-            }
-            let Some(bytes) = self.bucket.get(&key)? else {
-                continue;
-            };
-            let shard: crate::WorkspaceShard = serde_json::from_slice(&bytes)
-                .with_context(|| format!("decode workspace shard metadata {key}"))?;
-            for hex in [&shard.commit_id, &shard.base_commit_id] {
-                if hex.is_empty() {
-                    continue;
-                }
-                if let Ok(id_bytes) = from_hex(hex) {
-                    commit_ids.push(CommitId::new(id_bytes));
-                }
-            }
-        }
-        {
-            let shards = self
-                .workspace_shards
-                .lock()
-                .map_err(|e| anyhow!("workspace shards lock: {e}"))?;
-            for shard in shards.values() {
-                for hex in [&shard.commit_id, &shard.base_commit_id] {
-                    if hex.is_empty() {
-                        continue;
-                    }
-                    if let Ok(id_bytes) = from_hex(hex) {
-                        commit_ids.push(CommitId::new(id_bytes));
-                    }
-                }
-            }
-        }
-
-        let root_commit_id = self.store.root_commit_id().clone();
-        let mut seen_commits: HashSet<Vec<u8>> = HashSet::new();
-        let mut seen_trees: HashSet<Vec<u8>> = HashSet::new();
-        let mut seen_files: HashSet<(u8, Vec<u8>)> = HashSet::new();
-        let mut pending_commits = commit_ids;
-        while let Some(commit_id) = pending_commits.pop() {
-            if commit_id == root_commit_id || !seen_commits.insert(commit_id.as_bytes().to_vec()) {
-                continue;
-            }
-            let commit = self
-                .store
-                .get_commit(&commit_id)
-                .map_err(|e| anyhow!("read commit {} for compaction: {e}", commit_id.hex()))?;
-            let commit_bytes = match self.raw_git_commit_bytes(&commit_id) {
-                Ok(raw) if !raw_git_commit_has_change_id(&raw) => {
-                    let mut data = Vec::with_capacity(RAW_GIT_COMMIT_MAGIC.len() + raw.len());
-                    data.extend_from_slice(RAW_GIT_COMMIT_MAGIC);
-                    data.extend_from_slice(&raw);
-                    data
-                }
-                _ => self
-                    .get_object_sync("commit", commit_id.as_bytes())
-                    .with_context(|| format!("read commit {} for compaction", commit_id.hex()))?,
-            };
-            live_objects.insert((KIND_COMMIT, commit_id.as_bytes().to_vec()), commit_bytes);
-
-            for parent in commit.parent_ids() {
-                if parent != &root_commit_id {
-                    pending_commits.push(parent.clone());
-                }
-            }
-            let mut trees: Vec<TreeId> = commit.tree_ids().iter().cloned().collect();
-            while let Some(tree_id) = trees.pop() {
-                if !seen_trees.insert(tree_id.as_bytes().to_vec()) {
-                    continue;
-                }
-                // Checks the id while the original Git tree may still be here.
-                let answer = self
-                    .read_object("tree", tree_id.as_bytes())
-                    .with_context(|| format!("read tree {} for compaction", tree_id.hex()))?;
-                let tree_bytes = match answer {
-                    Answer::Found(data) | Answer::NormalizedTree(data) => data,
-                    // Never an empty tree: what it names would be collected.
-                    Answer::Missing | Answer::Unavailable => {
-                        bail!("tree {} is missing, cannot compact", tree_id.hex())
-                    }
-                };
-                let tree_proto = protos::simple_store::Tree::decode(tree_bytes.as_slice())
-                    .with_context(|| format!("decode tree {} for compaction", tree_id.hex()))?;
-                let tree = proto_convert::tree_from_proto(tree_proto);
-                live_objects.insert((KIND_TREE, tree_id.as_bytes().to_vec()), tree_bytes);
-                for entry in tree.entries() {
-                    match entry.value() {
-                        TreeValue::Tree(child) => trees.push(child.clone()),
-                        TreeValue::File { id, .. } => {
-                            let key = (KIND_FILE, id.as_bytes().to_vec());
-                            if seen_files.insert(key.clone()) {
-                                let data =
-                                    self.get_object_sync("file", id.as_bytes()).with_context(
-                                        || format!("read file {} for compaction", id.hex()),
-                                    )?;
-                                live_objects.insert(key, data);
-                            }
-                        }
-                        TreeValue::Symlink(id) => {
-                            let key = (KIND_SYMLINK, id.as_bytes().to_vec());
-                            if seen_files.insert(key.clone()) {
-                                let data = self
-                                    .get_object_sync("symlink", id.as_bytes())
-                                    .with_context(|| {
-                                        format!("read symlink {} for compaction", id.hex())
-                                    })?;
-                                live_objects.insert(key, data);
-                            }
-                        }
-                        TreeValue::GitSubmodule(_) => {}
-                    }
-                }
-            }
-        }
-
-        // A publish drains uploads from all clients. Another operation may
-        // first reference one of those objects after this checkpoint, even if
-        // the draining operation is still a head or GC is disabled.
-        let mut sweepable_wal_keys: Vec<(String, String)> = Vec::new();
-        for key in self.bucket.list_prefix("wal/")? {
-            let Some(op_hex) = key.strip_prefix("wal/") else {
-                continue;
-            };
-            if !seen_ops.contains(op_hex) {
-                continue;
-            }
-            let Some(entry) = self.read_wal_entry(&key, op_hex)? else {
-                continue;
-            };
-            for record in entry.records {
-                let kind = match record.kind {
-                    wal::RecordKind::File => KIND_FILE,
-                    wal::RecordKind::Symlink => KIND_SYMLINK,
-                    wal::RecordKind::Tree => KIND_TREE,
-                    wal::RecordKind::Commit => KIND_COMMIT,
-                    wal::RecordKind::View => KIND_VIEW,
-                    wal::RecordKind::Operation => KIND_OPERATION,
-                };
-                if !self.catalog.contains(kind, &record.id) {
-                    live_objects.entry((kind, record.id)).or_insert(record.data);
-                }
-            }
-            if gc && !current_heads.contains(op_hex) {
-                let op_hex = op_hex.to_owned();
-                sweepable_wal_keys.push((key, op_hex));
-            }
-        }
-
-        let mut builder = SegmentBuilder::new();
-        for ((kind, id), data) in &live_objects {
-            if self.catalog.contains(*kind, id) {
-                continue;
-            }
-            builder.insert(*kind, id.clone(), data.clone());
-        }
-        let packed_objects = builder.len();
-        let packed_raw_bytes = builder.raw_bytes();
-        let mut live_segments = existing_manifest
-            .as_ref()
-            .map(|manifest| manifest.live_segments.clone())
-            .unwrap_or_default();
-        for segment in self.catalog.live_segments() {
-            if !live_segments.contains(&segment) {
-                live_segments.push(segment);
-            }
-        }
+        let mut contents = self.collect_contents(&index.op_heads)?;
+        let packed_objects = contents.segment.len();
+        let packed_raw_bytes = contents.segment.raw_bytes();
+        let mut live_segments = self.catalog.live_segments();
         let mut new_segment_id = None;
-        let mut packed_compressed_bytes = 0u64;
-        if !builder.is_empty() {
-            let (segment_id, segment_bytes, _raw_bytes) = builder.finish()?;
+        let mut packed_compressed_bytes = 0;
+        let segment = std::mem::take(&mut contents.segment);
+        if !segment.is_empty() {
+            let (segment_id, segment_bytes, _) = segment.finish()?;
             packed_compressed_bytes = segment_bytes.len() as u64;
             let key = segment_key(&segment_id);
             self.bucket
@@ -1282,82 +1377,25 @@ impl Repository {
             new_segment_id = Some(segment_id);
         }
 
-        self.load_head_repo()?;
-        let jj_index_files = collect_index_files(&self.repo_dir.join("index"))?;
+        let payload = self.checkpoint_payload(&index, live_segments, &contents)?;
+        let checkpoint_id = self.write_checkpoint(&payload, previous_etag.as_deref())?;
 
-        let mut segment_object_map: BTreeMap<(u8, Vec<u8>), String> = BTreeMap::new();
-        for segment_id in &live_segments {
-            let reader = self.catalog.read_segment(segment_id)?;
-            for (kind, id) in reader.iter_keys() {
-                segment_object_map.insert((kind, id.to_vec()), segment_id.clone());
-            }
-        }
-        let object_index: Vec<ObjectSegmentRef> = segment_object_map
-            .into_iter()
-            .map(|((kind, id), segment_id)| ObjectSegmentRef {
-                kind,
-                id_hex: to_hex(&id),
-                segment_id,
-            })
-            .collect();
-
-        let payload = CheckpointPayload {
-            version: index.version,
-            op_heads: index.op_heads.clone(),
-            workspace_heads: index.workspace_heads.clone(),
-            segments: live_segments.clone(),
-            object_index,
-            jj_index_files,
-            head_ops_and_views,
-        };
-        let payload_json =
-            serde_json::to_vec(&payload).context("encode checkpoint payload JSON")?;
-        let checkpoint_bytes =
-            zstd::bulk::compress(&payload_json, 3).context("compress checkpoint payload")?;
-        let checkpoint_id = blake2b_256_hex(&checkpoint_bytes);
-        let checkpoint_bucket_key = checkpoint_key(&checkpoint_id);
-        self.bucket
-            .put_immutable(&checkpoint_bucket_key, &checkpoint_bytes)
-            .with_context(|| format!("write checkpoint {checkpoint_bucket_key}"))?;
-
-        let updated_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let manifest = StorageManifest {
-            version: index.version,
-            checkpoint_id: checkpoint_id.clone(),
-            checkpoint_op_heads: index.op_heads.clone(),
-            live_segments: live_segments.clone(),
-            updated_at,
-        };
-        let manifest_bytes = manifest.encode()?;
-        self.write_storage_manifest(&manifest_bytes, existing_manifest_etag.as_deref())?;
-        self.catalog.install_from_checkpoint(
-            checkpoint_id.clone(),
-            live_segments.clone(),
-            &payload.object_index,
-        )?;
-
-        let mut swept_wal_entries = 0usize;
-        let mut swept_checkpoints = 0usize;
+        let mut swept_wal_entries = 0;
+        let mut swept_checkpoints = 0;
         if gc {
             // All previously live segments are retained by incremental packing.
             // Unlisted objects may be staged by another compactor before its
             // manifest CAS. Only the superseded checkpoint is ours to delete.
-            if let Some(previous) = existing_manifest {
-                if previous.checkpoint_id != checkpoint_id {
-                    let key = checkpoint_key(&previous.checkpoint_id);
-                    self.bucket
-                        .delete(&key)
-                        .with_context(|| format!("delete stale checkpoint {key}"))?;
-                    swept_checkpoints += 1;
-                }
-            }
-            // Only delete entries whose records were covered by this checkpoint.
-            for (key, _) in sweepable_wal_keys {
+            if let Some(previous) = previous.filter(|old| old.checkpoint_id != checkpoint_id) {
+                let key = checkpoint_key(&previous.checkpoint_id);
                 self.bucket
                     .delete(&key)
+                    .with_context(|| format!("delete stale checkpoint {key}"))?;
+                swept_checkpoints = 1;
+            }
+            for key in &contents.superseded_entries {
+                self.bucket
+                    .delete(key)
                     .with_context(|| format!("delete stale WAL entry {key}"))?;
                 swept_wal_entries += 1;
             }
@@ -1369,11 +1407,248 @@ impl Repository {
             packed_objects,
             packed_raw_bytes,
             packed_compressed_bytes,
-            live_segments: live_segments.len(),
+            live_segments: payload.segments.len(),
             swept_wal_entries,
             swept_segments: 0,
             swept_checkpoints,
         })
+    }
+
+    /// Read what a checkpoint of `heads` has to add to the segments.
+    fn collect_contents(&self, heads: &[String]) -> Result<CheckpointContents> {
+        let mut contents = CheckpointContents::default();
+        let mut seen: HashSet<OperationId> = HashSet::new();
+        let mut shown: Vec<CommitId> = Vec::new();
+        let mut others: BTreeSet<CommitId> = BTreeSet::new();
+        for head in heads {
+            if is_root_operation_hex(head) {
+                continue;
+            }
+            let head = OperationId::new(from_hex(head)?);
+            for operation in self.operations_below(&head, |id| seen.contains(id))? {
+                let id = operation.id();
+                if !self.catalog.contains(KIND_OPERATION, id.as_bytes()) {
+                    let data = self.get_operation_sync(id.as_bytes())?;
+                    contents.segment.insert(KIND_OPERATION, id.to_bytes(), data);
+                }
+                let view_id = operation.view_id();
+                if !self.catalog.contains(KIND_VIEW, view_id.as_bytes()) {
+                    if let Some(data) = self.view_data(view_id)? {
+                        contents.segment.insert(KIND_VIEW, view_id.to_bytes(), data);
+                    }
+                }
+                let view = pollster::block_on(operation.view())
+                    .map_err(|e| anyhow!("read view {} for compaction: {e}", view_id.hex()))?;
+                shown.extend(view.store_view().head_ids.iter().cloned());
+                others.extend(self.commits_named_by(&operation)?);
+                seen.insert(id.clone());
+            }
+        }
+
+        self.collect_commits(shown, &mut contents)
+            .context("read the history for compaction")?;
+        // The heads of a view have all commits that jj shows below them. For the
+        // others, such as predecessors, the old side of a conflicted bookmark
+        // and saved workspaces, a loss in an old bucket is tolerated.
+        others.extend(self.workspace_commits()?);
+        for commit in others {
+            match self.collect_commits([commit.clone()], &mut contents) {
+                Err(error) if is_loss(&error) => {
+                    tracing::warn!(
+                        commit = %commit.hex(),
+                        error = format!("{error:#}"),
+                        "a commit that is below no head of a view has lost an object"
+                    );
+                }
+                result => result?,
+            }
+        }
+
+        // An entry can hold more: what is left of a commit that has lost a
+        // part, and in old entries the uploads of other clients, which a later
+        // operation may refer to.
+        for key in self.bucket.list_prefix("wal/")? {
+            let Some(op_hex) = key.strip_prefix("wal/") else {
+                continue;
+            };
+            if !from_hex(op_hex).is_ok_and(|id| seen.contains(&OperationId::new(id))) {
+                continue;
+            }
+            let Some(entry) = self.read_wal_entry(&key, op_hex)? else {
+                continue;
+            };
+            for record in entry.records {
+                let kind = catalog_kind(record.kind);
+                let key = (record.kind, record.id);
+                if contents.segment.contains(kind, &key.1) || self.is_packed(&key) {
+                    continue;
+                }
+                let record = wal::WalRecord {
+                    kind: key.0,
+                    id: key.1,
+                    data: record.data,
+                };
+                if let Some(record) = self.usable_form(record)? {
+                    contents.segment.insert(kind, record.id, record.data);
+                }
+            }
+            if !heads.iter().any(|head| head == op_hex) {
+                contents.superseded_entries.push(key);
+            }
+        }
+        let lossy = self.lossy_objects()?;
+        for key in self.repairable(&lossy, |_| true)? {
+            let record = self.read_record(&key)?.ok_or_else(|| missing(&key))?;
+            let kind = catalog_kind(key.0);
+            contents.segment.insert(kind, record.id, record.data);
+        }
+        let is_left = |key: &&ObjectKey| !contents.segment.contains(catalog_kind(key.0), &key.1);
+        contents.lossy = lossy.iter().filter(is_left).cloned().collect();
+        contents.lossy.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(contents)
+    }
+
+    /// `None` for the view of the root operation, which is in no store.
+    fn view_data(&self, id: &ViewId) -> Result<Option<Vec<u8>>> {
+        if id.as_bytes().iter().all(|&byte| byte == 0) {
+            return Ok(None);
+        }
+        self.get_view_sync(id.as_bytes()).map(Some)
+    }
+
+    /// Add `roots` with all that they need. What can be read is added also when
+    /// this fails with the first object that is lost.
+    fn collect_commits(
+        &self,
+        roots: impl IntoIterator<Item = CommitId>,
+        contents: &mut CheckpointContents,
+    ) -> Result<()> {
+        let complete = &contents.complete;
+        let delta = Walk::new(self, |key: &ObjectKey| {
+            Ok(complete.contains(key) || self.is_complete(key))
+        })
+        .extend(roots)?;
+        let mut lost = delta.missing.first().map(missing);
+        for key in delta.objects.iter().filter(|key| !self.is_packed(key)) {
+            match self.read_record(key) {
+                Ok(Some(record)) => {
+                    let kind = catalog_kind(key.0);
+                    contents.segment.insert(kind, record.id, record.data);
+                }
+                Ok(None) => {
+                    lost.get_or_insert_with(|| missing(key));
+                }
+                Err(error) if is_loss(&error) => {
+                    lost.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match lost {
+            Some(error) => Err(error),
+            None => {
+                contents.complete.extend(delta.objects);
+                Ok(())
+            }
+        }
+    }
+
+    /// The checkpoint of the indexed heads over these segments.
+    fn checkpoint_payload(
+        &self,
+        index: &wal::IndexObject,
+        segments: Vec<String>,
+        contents: &CheckpointContents,
+    ) -> Result<CheckpointPayload> {
+        let mut head_ops_and_views = BTreeSet::new();
+        for head in index.op_heads.iter().filter(|h| !is_root_operation_hex(h)) {
+            let id = OperationId::new(from_hex(head)?);
+            let operation = pollster::block_on(self.repo_loader.load_operation(&id))
+                .map_err(|e| anyhow!("read operation {head} for compaction: {e}"))?;
+            let data = self.get_operation_sync(id.as_bytes())?;
+            head_ops_and_views.insert((KIND_OPERATION, head.clone(), data));
+            let view_id = operation.view_id();
+            if let Some(data) = self.view_data(view_id)? {
+                head_ops_and_views.insert((KIND_VIEW, view_id.hex(), data));
+            }
+        }
+
+        // Loading brings the index files up to the heads.
+        self.load_head_repo()?;
+        let jj_index_files = collect_index_files(&self.repo_dir.join("index"))?;
+
+        let mut segment_of: BTreeMap<(u8, Vec<u8>), &String> = BTreeMap::new();
+        for segment_id in &segments {
+            for (kind, id) in self.catalog.read_segment(segment_id)?.iter_keys() {
+                segment_of.insert((kind, id.to_vec()), segment_id);
+            }
+        }
+        let mut incomplete = Vec::new();
+        for (kind, id) in segment_of.keys() {
+            let record_kind = match *kind {
+                KIND_COMMIT => wal::RecordKind::Commit,
+                KIND_TREE => wal::RecordKind::Tree,
+                _ => continue,
+            };
+            let key = (record_kind, id.clone());
+            if !contents.complete.contains(&key) && !self.catalog.is_complete(&key) {
+                incomplete.push((*kind, to_hex(id)));
+            }
+        }
+        let lossy = contents.lossy.iter();
+        let lossy = lossy.map(|(kind, id)| (catalog_kind(*kind), to_hex(id)));
+        let object_index = segment_of
+            .iter()
+            .map(|((kind, id), segment_id)| ObjectSegmentRef {
+                kind: *kind,
+                id_hex: to_hex(id),
+                segment_id: segment_id.to_string(),
+            })
+            .collect();
+        Ok(CheckpointPayload {
+            version: index.version,
+            op_heads: index.op_heads.clone(),
+            workspace_heads: index.workspace_heads.clone(),
+            segments,
+            object_index,
+            incomplete: Some(incomplete),
+            lossy: Some(lossy.collect()),
+            jj_index_files,
+            head_ops_and_views: head_ops_and_views.into_iter().collect(),
+        })
+    }
+
+    /// Write the checkpoint, let the manifest name it, and serve from it.
+    fn write_checkpoint(
+        &self,
+        payload: &CheckpointPayload,
+        previous_etag: Option<&str>,
+    ) -> Result<String> {
+        let json = serde_json::to_vec(payload).context("encode checkpoint payload JSON")?;
+        let bytes = zstd::bulk::compress(&json, 3).context("compress checkpoint payload")?;
+        let checkpoint_id = blake2b_256_hex(&bytes);
+        let key = checkpoint_key(&checkpoint_id);
+        self.bucket
+            .put_immutable(&key, &bytes)
+            .with_context(|| format!("write checkpoint {key}"))?;
+        let updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let manifest = StorageManifest {
+            version: payload.version,
+            checkpoint_id: checkpoint_id.clone(),
+            checkpoint_op_heads: payload.op_heads.clone(),
+            live_segments: payload.segments.clone(),
+            updated_at,
+        };
+        self.write_storage_manifest(&manifest.encode()?, previous_etag)?;
+        self.catalog.install_from_checkpoint(
+            checkpoint_id.clone(),
+            payload.segments.clone(),
+            payload,
+        )?;
+        Ok(checkpoint_id)
     }
 
     pub fn needs_background_compaction(&self) -> Result<bool> {
@@ -1413,47 +1688,7 @@ impl Repository {
             }
         }
 
-        for key in self.bucket.list_prefix("workspaces/")? {
-            let Some(rest) = key.strip_prefix("workspaces/") else {
-                continue;
-            };
-            let Some(stem) = rest.strip_suffix(".json") else {
-                continue;
-            };
-            if stem.is_empty() || stem.contains('/') {
-                continue;
-            }
-            let Some(bytes) = self.bucket.get(&key)? else {
-                continue;
-            };
-            let shard: crate::WorkspaceShard = serde_json::from_slice(&bytes)
-                .with_context(|| format!("decode workspace shard metadata {key}"))?;
-            if !shard.commit_id.is_empty() {
-                if let Ok(id_bytes) = from_hex(&shard.commit_id) {
-                    if !self.catalog.contains(KIND_COMMIT, &id_bytes) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-
-        {
-            let shards = self
-                .workspace_shards
-                .lock()
-                .map_err(|e| anyhow!("workspace shards lock: {e}"))?;
-            for shard in shards.values() {
-                if !shard.commit_id.is_empty() {
-                    if let Ok(id_bytes) = from_hex(&shard.commit_id) {
-                        if !self.catalog.contains(KIND_COMMIT, &id_bytes) {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(false)
+        self.has_unpacked_workspace()
     }
 
     pub fn storage_stats_sync(&self) -> Result<StorageStatsResponse> {
@@ -1482,6 +1717,7 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jj_lib::backend::TreeValue;
     use jj_lib::settings::UserSettings;
     use jj_tandem_protocol::forge::{
         DiffFileStatus, FileChange, FileChangeAction, NewCommitRequest, SnapshotRequest,
@@ -1817,7 +2053,7 @@ mod tests {
     }
 
     #[test]
-    fn gc_preserves_file_staged_before_an_unrelated_publish() {
+    fn gc_preserves_file_uploaded_before_an_unrelated_publish() {
         let (root, repo) = test_repo("gc-staged");
         let bytes = b"delayed file\x00\xff";
         let (file, _) = repo.put_object_sync("file", bytes).unwrap();
@@ -1825,11 +2061,6 @@ mod tests {
         let initial = repo.read_jj_op_heads().unwrap().remove(0);
         let (b1, _) = publish_file(&repo, &initial, &other);
         let key = wal::wal_key(&b1);
-        let entry = wal::WalEntry::decode(&repo.bucket.get(&key).unwrap().unwrap()).unwrap();
-        assert!(entry
-            .records
-            .iter()
-            .any(|r| r.id == file && r.data == bytes));
         let (b2, _) = publish_file(&repo, &b1, &other);
         repo.compact_sync(true).unwrap();
         assert!(!repo.bucket.exists(&key).unwrap());
@@ -1838,38 +2069,6 @@ mod tests {
         drop(repo);
         let cold = cold_repo(&root);
         assert_eq!(cold.read_file_sync(&commit, "note").unwrap().3, bytes);
-    }
-
-    #[test]
-    fn compact_preserves_file_staged_before_head_publish_with_and_without_gc() {
-        for gc in [false, true] {
-            let label = if gc {
-                "compact-head-gc"
-            } else {
-                "compact-head-no-gc"
-            };
-            let (root, repo) = test_repo(label);
-            let bytes = b"delayed head file\x00\xfe";
-            let (file, _) = repo.put_object_sync("file", bytes).unwrap();
-            let (other, _) = repo.put_object_sync("file", b"unrelated head").unwrap();
-            let initial = repo.read_jj_op_heads().unwrap().remove(0);
-            let (head_op, _) = publish_file(&repo, &initial, &other);
-            let key = wal::wal_key(&head_op);
-            let entry = wal::WalEntry::decode(&repo.bucket.get(&key).unwrap().unwrap()).unwrap();
-            assert!(entry
-                .records
-                .iter()
-                .any(|r| r.id == file && r.data == bytes));
-
-            // Compact while head_op is still the head; its WAL entry is kept.
-            repo.compact_sync(gc).unwrap();
-            assert!(repo.bucket.exists(&key).unwrap());
-
-            let (_, commit) = publish_file(&repo, &head_op, &file);
-            drop(repo);
-            let cold = cold_repo(&root);
-            assert_eq!(cold.read_file_sync(&commit, "note").unwrap().3, bytes);
-        }
     }
 
     #[test]
@@ -1923,7 +2122,6 @@ mod tests {
         let op_id = repo.put_operation_sync(&operation.encode_to_vec()).unwrap();
         let result = repo
             .update_op_heads_sync(
-                operation.parents,
                 op_id,
                 repo.get_heads_sync().unwrap().version,
                 None,
@@ -1967,7 +2165,7 @@ mod tests {
         .unwrap()
     }
 
-    // Publish a reference to a previously uploaded file without staging it again.
+    // Publish a reference to a previously uploaded file.
     fn publish_file(repo: &Repository, parent: &str, file: &[u8]) -> (String, String) {
         let tree = Tree::from_sorted_entries(vec![(
             jj_lib::repo_path::RepoPathComponentBuf::new("note".to_owned()).unwrap(),
@@ -2001,7 +2199,6 @@ mod tests {
         let id = repo.put_operation_sync(&operation.encode_to_vec()).unwrap();
         let result = repo
             .update_op_heads_sync(
-                operation.parents,
                 id.clone(),
                 repo.get_heads_sync().unwrap().version,
                 None,
@@ -2516,7 +2713,10 @@ mod tests {
         .unwrap();
         let id = from_hex(tree).unwrap();
         let warm = imported.read_object("tree", &id).unwrap();
-        assert!(matches!(warm, Answer::NormalizedTree(_)));
+        assert!(matches!(
+            warm,
+            jj_tandem_protocol::object_stream::Answer::NormalizedTree(_)
+        ));
         imported.compact_sync(true).unwrap();
         drop(imported);
 

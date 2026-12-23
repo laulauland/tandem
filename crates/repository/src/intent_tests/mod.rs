@@ -2,10 +2,11 @@
 //! file holds the short names for the calls that build commits.
 
 mod concurrency;
+mod entries;
 mod heads;
+mod in_step;
 mod land;
 mod properties;
-mod staging;
 mod workspace_properties;
 mod workspaces;
 
@@ -23,8 +24,10 @@ use jj_tandem_jj::proto_convert::commit_to_proto;
 use jj_tandem_protocol::forge::{
     FileChange, FileChangeAction, LandRequest, LandResponse, NewCommitRequest, SnapshotRequest,
 };
+use jj_tandem_wal::{RecordKind, WalEntry, WalRecord};
 use prost::Message as _;
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub(super) const ADMIN: PublishAuthority = PublishAuthority::Admin;
@@ -56,14 +59,24 @@ impl Bucket {
     }
 
     pub(super) fn open(&self) -> TestRepo {
+        self.caches.set(self.caches.get() + 1);
+        self.reopen()
+    }
+
+    /// A new process on the disk of the last one.
+    pub(super) fn reopen(&self) -> TestRepo {
+        let cache = format!("cache-{}", self.caches.get());
+        self.open_at(&self.root.path().join(cache))
+    }
+
+    pub(super) fn open_at(&self, cache: &std::path::Path) -> TestRepo {
         let budget = Arc::new(StagingBudget::default());
-        let cache = self.caches.replace(self.caches.get() + 1);
         let faults = Arc::new(FaultPoints::default());
         let settings =
             UserSettings::from_config_and_home_dir(StackedConfig::with_defaults(), None).unwrap();
         let repo = Repository::new_with_faults_and_budget(
             &settings,
-            self.root.path().join(format!("cache-{cache}")),
+            cache.to_path_buf(),
             Some(self.root.path().join("bucket").to_str().unwrap()),
             faults.clone(),
             budget.clone(),
@@ -92,10 +105,44 @@ impl std::ops::Deref for TestRepo {
 }
 
 impl TestRepo {
-    /// Lower the staging limit, so that a test need not write 56 MiB.
-    pub(super) fn limit_staging(&self, encoded_bytes: usize) {
-        let mut pending = self.pending_blobs.lock().unwrap();
-        pending.set_encoded_limit(encoded_bytes);
+    /// Lower what an entry may carry, so that a test need not write 56 MiB.
+    pub(super) fn limit_entries(&self, encoded_bytes: usize) {
+        self.entry_limit.store(encoded_bytes, Ordering::Relaxed);
+    }
+
+    /// Every WAL entry in the bucket by operation id.
+    pub(super) fn wal_entries(&self) -> BTreeMap<String, WalEntry> {
+        let keys = self.bucket.list_prefix("wal/").unwrap();
+        keys.iter()
+            .map(|key| {
+                let bytes = self.bucket.get(key).unwrap().unwrap();
+                let entry = WalEntry::decode(&bytes).unwrap();
+                (encode_hex(&entry.op_id), entry)
+            })
+            .collect()
+    }
+
+    /// The entries that `publish` adds to the bucket, parents first.
+    pub(super) fn entries_added_by(&self, publish: impl FnOnce()) -> Vec<WalEntry> {
+        let before = self.wal_entries();
+        publish();
+        let mut added = self.wal_entries();
+        added.retain(|id, _| !before.contains_key(id));
+        let mut ordered: Vec<WalEntry> = Vec::new();
+        while !added.is_empty() {
+            let next = added
+                .iter()
+                .find(|(_, entry)| {
+                    !entry
+                        .parents
+                        .iter()
+                        .any(|id| added.contains_key(&encode_hex(id)))
+                })
+                .map(|(id, _)| id.clone())
+                .unwrap();
+            ordered.extend(added.remove(&next));
+        }
+        ordered
     }
 
     /// A commit on `parents` (the root commit when empty) with `changes`
@@ -205,8 +252,7 @@ impl TestRepo {
         id
     }
 
-    /// Publish an operation on `base` as a client does, with every upload that
-    /// waits for one. Returns the operation's id.
+    /// Publish an operation on `base` as a client does. Returns its id.
     pub(super) fn publish_as_client(
         &self,
         base: &Arc<ReadonlyRepo>,
@@ -221,7 +267,7 @@ impl TestRepo {
             .clone();
         let version = self.get_heads_sync().unwrap().version;
         let response = self
-            .update_op_heads_sync(vec![], operation.id().to_bytes(), version, None, &ADMIN)
+            .update_op_heads_sync(operation.id().to_bytes(), version, None, &ADMIN)
             .unwrap();
         assert!(response.ok);
         operation.id().hex()
@@ -261,6 +307,12 @@ impl TestRepo {
             })
             .collect()
     }
+}
+
+/// The objects of an entry, without its view and operation.
+pub(super) fn objects(entry: &WalEntry) -> Vec<WalRecord> {
+    let is_object = |r: &&WalRecord| !matches!(r.kind, RecordKind::View | RecordKind::Operation);
+    entry.records.iter().filter(is_object).cloned().collect()
 }
 
 pub(super) fn land_request(source: &str) -> LandRequest {

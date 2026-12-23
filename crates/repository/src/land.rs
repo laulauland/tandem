@@ -44,8 +44,8 @@ fn plan_landing(
     message: Option<&str>,
 ) -> Result<Landing> {
     // A scratch transaction, never written. It indexes the source commits,
-    // which may exist only in a workspace shard; the published index must not
-    // name them, because a commit it names counts as durable.
+    // which may exist only in a workspace shard, so the published index need not
+    // have them.
     let mut scratch = repo.start_transaction();
     let scratch = scratch.repo_mut();
     pollster::block_on(scratch.add_head(source)).map_err(|e| anyhow!("index land source: {e}"))?;
@@ -334,7 +334,7 @@ impl Repository {
             .as_ref()
             .map(|lock| lock.lock().map_err(|e| anyhow!("workspace lock: {e}")))
             .transpose()?;
-        let _guard = self.acquire_lock("land")?;
+        let _guard = self.begin_publish("land")?;
         let (heads, head_repo) = self.load_heads()?;
         let source = self.resolve_rev_to_commit(&req.source)?;
         let target = self.bookmark_commit(&head_repo, target_bookmark)?;
@@ -366,7 +366,6 @@ impl Repository {
             }));
         }
 
-        let objects = self.stage_commits(&tip, head_repo.as_ref())?;
         let mut tx = head_repo.start_transaction();
         pollster::block_on(tx.repo_mut().add_head(&tip))
             .map_err(|e| anyhow!("index landed commit: {e}"))?;
@@ -374,12 +373,8 @@ impl Repository {
             RefName::new(target_bookmark),
             RefTarget::normal(tip.id().clone()),
         );
-        response.head_version = self.publish_transaction_sync(
-            tx,
-            &format!("land onto {target_bookmark}"),
-            objects,
-            &heads,
-        )?;
+        response.head_version =
+            self.publish_transaction_sync(tx, &format!("land onto {target_bookmark}"), &heads)?;
         let _ = self.forge_events.send(ForgeEvent::RepoLanded {
             target_bookmark: response.target_bookmark.clone(),
             landed_commit_id: response.landed_commit_id.clone(),

@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,7 @@ struct Inner {
     publish_hold: Histograms<1>,
 
     bucket_duration: Histograms<2>,
+    bucket_failures: AtomicU64,
     bucket_bytes: Counters<2>,
     wal_entry_bytes: Histogram,
 
@@ -106,6 +108,8 @@ struct SampledGauges {
     staged_bytes: Gauge,
     staged_bytes_limit: Gauge,
     cache_used_bytes: Gauge,
+    damaged_caches: Gauge,
+    repositories_behind: Gauges<1>,
 }
 
 /// Values that another part of the host already owns, read at scrape time
@@ -118,6 +122,17 @@ pub struct HostSample {
     pub staged_bytes: usize,
     pub staged_bytes_limit: usize,
     pub cache_used_bytes: u64,
+    pub damaged_caches: usize,
+    pub repositories_behind: RepositoriesBehind,
+}
+
+/// How many open repositories take no writes, by the cause. Each can still
+/// answer reads, and the other repositories are not affected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepositoriesBehind {
+    pub behind: usize,
+    pub blocked: usize,
+    pub poisoned: usize,
 }
 
 impl fmt::Debug for Metrics {
@@ -147,17 +162,28 @@ impl Default for Metrics {
             staged_bytes: gauge(
                 r,
                 "staged_bytes",
-                "Uploaded or landing bytes that no publish has made durable",
+                "Object bytes that running publishes hold in memory",
             ),
             staged_bytes_limit: gauge(
                 r,
                 "staged_bytes_limit",
-                "Staged bytes at which uploads and landings are refused",
+                "Staged bytes at which publishes are refused",
             ),
             cache_used_bytes: gauge(
                 r,
                 "cache_used_bytes",
                 "Object cache bytes on local disk for the open repositories",
+            ),
+            damaged_caches: gauge(
+                r,
+                "damaged_caches",
+                "Repository caches moved aside that wait for an operator",
+            ),
+            repositories_behind: register(
+                r,
+                "repositories_behind",
+                "Open repositories that have not applied the last index of the bucket",
+                Family::default(),
             ),
         };
 
@@ -234,6 +260,7 @@ impl Default for Metrics {
                 "bucket_operation_duration_seconds",
                 "Bucket calls by outcome; conflict is a lost compare-and-swap",
             ),
+            bucket_failures: AtomicU64::new(0),
             bucket_bytes: register(
                 r,
                 "bucket_bytes",
@@ -348,6 +375,22 @@ impl Metrics {
             .staged_bytes_limit
             .set(sample.staged_bytes_limit as i64);
         gauges.cache_used_bytes.set(sample.cache_used_bytes as i64);
+        gauges.damaged_caches.set(sample.damaged_caches as i64);
+        let RepositoriesBehind {
+            behind,
+            blocked,
+            poisoned,
+        } = sample.repositories_behind;
+        for (state, count) in [
+            ("behind", behind),
+            ("blocked", blocked),
+            ("poisoned", poisoned),
+        ] {
+            gauges
+                .repositories_behind
+                .get_or_create(&[("state", state.into())])
+                .set(count as i64);
+        }
 
         let mut page = String::new();
         prometheus_text::encode(&mut page, &self.0.registry)
@@ -392,6 +435,16 @@ impl Metrics {
             .bucket_duration
             .get_or_create(&[("operation", operation.into()), ("outcome", outcome.into())])
             .observe(elapsed.as_secs_f64());
+        if outcome == "error" {
+            self.0.bucket_failures.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How many bucket calls of this host have failed. jj turns the error of a
+    /// call into text, so a caller that must know if the bucket was the cause
+    /// compares this number from before and after its work.
+    pub fn bucket_failures(&self) -> u64 {
+        self.0.bucket_failures.load(Ordering::SeqCst)
     }
 
     pub(crate) fn bucket_bytes(&self, key_class: &'static str, direction: &'static str, n: usize) {
@@ -694,6 +747,12 @@ mod tests {
             staged_bytes: 3,
             staged_bytes_limit: 4,
             cache_used_bytes: 5,
+            damaged_caches: 9,
+            repositories_behind: RepositoriesBehind {
+                behind: 6,
+                blocked: 7,
+                poisoned: 8,
+            },
         });
         for line in [
             "tandem_ready 1",
@@ -702,6 +761,10 @@ mod tests {
             "tandem_staged_bytes 3",
             "tandem_staged_bytes_limit 4",
             "tandem_cache_used_bytes 5",
+            "tandem_damaged_caches 9",
+            "tandem_repositories_behind{state=\"behind\"} 6",
+            "tandem_repositories_behind{state=\"blocked\"} 7",
+            "tandem_repositories_behind{state=\"poisoned\"} 8",
             concat!(
                 "tandem_build_info{version=\"",
                 env!("CARGO_PKG_VERSION"),
@@ -955,6 +1018,7 @@ mod tests {
                             staged_bytes: n,
                             staged_bytes_limit: n,
                             cache_used_bytes: n as u64,
+                            ..HostSample::default()
                         });
                         for name in ["resident_engines", "staged_bytes", "cache_used_bytes"] {
                             assert_line(&page, &format!("tandem_{name} {n}"));

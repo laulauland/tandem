@@ -95,57 +95,6 @@ fn index(cluster: &Cluster) -> Result<Option<wal::IndexObject>> {
     }
 }
 
-/// Assert that some WAL entry carries these bytes.
-///
-/// The oracle's index/WAL check asks whether every head has an entry. That says
-/// nothing about what is *inside* an entry, and one object has no head of its
-/// own: an object staged between two attempts of a retried publish belongs to
-/// whichever publish comes next, and if that publish does not carry it, it is
-/// durable nowhere while the head that reaches it is acknowledged. Nothing but
-/// reading the entries finds that.
-pub fn assert_bytes_in_some_wal_entry(cluster: &Cluster, bytes: &[u8], what: &str) -> Result<()> {
-    let dir = cluster.bucket.join("wal");
-    let mut names = Vec::new();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            bail!("{what} is in no WAL entry: the bucket has no WAL directory at all")
-        }
-        Err(err) => return Err(err).context("list the bucket's WAL directory"),
-    };
-    for entry in entries {
-        let entry = entry.context("read a WAL directory entry")?;
-        let raw = std::fs::read(entry.path()).context("read a WAL entry")?;
-        if contains(&raw, bytes) {
-            return Ok(());
-        }
-        if let Ok(decoded) = wal::WalEntry::decode(&raw) {
-            if decoded
-                .records
-                .iter()
-                .any(|record| contains(&record.data, bytes))
-            {
-                return Ok(());
-            }
-        }
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    names.sort();
-    bail!(
-        "{what} ({} bytes) is in none of the {} WAL entries, so it is durable nowhere: {names:?}",
-        bytes.len(),
-        names.len()
-    )
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && needle.len() <= haystack.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-}
-
 /// Assert every invariant. `context` names the step that led here, so a
 /// failure says which one, not just that one of them did.
 pub fn check(cluster: &Cluster, agents: &[Agent], context: &str) -> Result<()> {

@@ -10,16 +10,21 @@
 //! of the heads. Siblings hold the rest: `heads` reads the heads, `bucket` is
 //! the durability half — WAL entries, the index object, and the recovery
 //! that replays them — `repair` puts back a workspace a merge
-//! settled on an interrupted clone's placeholder, `intent` publishes the
-//! operations the server makes itself, `land` is one of them, and `authority`
+//! settled on an interrupted clone's placeholder, `closure` decides which
+//! objects a publish has to write and `restorable` writes them, `intent`
+//! publishes the operations the server makes itself, `land` is one of them, and `authority`
 //! enforces publish scope using the caller's already-authenticated identity.
 
 mod prepared;
+mod publish;
 pub use prepared::PreparedPublishError;
 mod authority;
 mod bucket;
 mod checks;
+mod closure;
 pub mod compat_v0_5;
+#[cfg(test)]
+mod durability_tests;
 mod faults;
 mod forge_api;
 mod git_bundle;
@@ -30,14 +35,20 @@ mod intent_tests;
 mod land;
 mod mirror;
 pub mod object_transfer;
+mod record;
 mod repair;
+mod restorable;
 mod scope;
+mod shards;
 pub mod storage_v2;
 mod trees;
 
 pub use faults::{CrashWindow, FaultPoints};
 pub use forge_api::WorkspaceShard;
+pub use publish::Lag;
 pub use scope::ScopeDenied;
+
+use publish::PhaseClock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::io::Cursor;
@@ -49,7 +60,7 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -57,14 +68,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
 pub use self::bucket::StagingBudget;
-use self::bucket::{record_kind_for_object, DurableOps, PendingBlobs};
+use jj_tandem_jj::git_object::{self, Kind};
 pub use jj_tandem_jj::protos;
 use jj_tandem_jj::{ids, proto_convert};
 use jj_tandem_protocol::forge::ForgeEvent;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::metrics::Metrics;
 use jj_tandem_storage::{self as object_store, AccessFailure, ObjectStore};
-use jj_tandem_wal as wal;
+use jj_tandem_wal::RecordKind;
 
 // ─── Repository state ─────────────────────────────────────────────────────────────
 
@@ -77,6 +88,7 @@ const HEADS_EVENT_BUFFER: usize = 64;
 /// What the repositories of one host share.
 #[derive(Clone, Default)]
 pub struct HostResources {
+    /// The memory that all publishes on this host may use for object data.
     pub staging_budget: Arc<StagingBudget>,
     pub metrics: Metrics,
 }
@@ -114,12 +126,13 @@ pub struct Repository {
     bucket: Arc<dyn ObjectStore>,
     /// Whether the bucket was proven to enforce conditional puts at startup.
     bucket_conditional_put: bool,
-    /// Etag of the index object as this server last saw it.
-    index_etag: Mutex<Option<String>>,
-    /// Objects written since the last publish, drained into the next WAL entry.
-    pending_blobs: Mutex<PendingBlobs>,
-    /// Operation ids this process has already written a WAL entry for.
-    durable_ops: Mutex<DurableOps>,
+    /// The index object as this server last saw it.
+    index_seen: Mutex<publish::IndexSeen>,
+    /// What the bucket is known to hold. Built by the first publish.
+    evidence: Mutex<Option<restorable::Evidence>>,
+    /// Object bytes that one WAL entry may carry, if a test makes it smaller.
+    #[cfg(test)]
+    entry_limit: std::sync::atomic::AtomicUsize,
     /// Whether this process created the repo directory it is serving. An empty
     /// disk has no local state worth comparing against the bucket.
     bootstrapped: bool,
@@ -140,6 +153,8 @@ pub struct Repository {
     /// Durable per-workspace shard metadata, mirrored from
     /// `workspaces/<name>.json` in the bucket.
     workspace_shards: Mutex<BTreeMap<String, WorkspaceShard>>,
+    /// Commits that have a shard, as have all unpublished commits below them.
+    stored_shards: Mutex<HashSet<CommitId>>,
     /// Serializes check metadata read-modify-write when the bucket has no CAS.
     checks_lock: Mutex<()>,
     /// Serializes GitHub mirror metadata read-modify-write when the bucket has no CAS.
@@ -240,6 +255,43 @@ impl std::fmt::Display for NotFound {
 }
 
 impl std::error::Error for NotFound {}
+
+/// A publish names an object that neither the bucket nor this server has.
+///
+/// The upload did not arrive, or it was lost with the disk of an earlier
+/// server. Nothing was published. The client has the object and sends it again
+/// when the user repeats the command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingObject {
+    pub kind: &'static str,
+    pub id: String,
+}
+
+impl std::fmt::Display for MissingObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "nothing was published: the server does not have {} {}; \
+             run the command again to upload it",
+            self.kind, self.id
+        )
+    }
+}
+
+impl std::error::Error for MissingObject {}
+
+/// The host has no memory left for the objects of this publish. Nothing was
+/// published, and the same request can succeed later.
+#[derive(Debug)]
+pub struct HostBusy(pub String);
+
+impl std::fmt::Display for HostBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HostBusy {}
 
 /// The id a read was given cannot name an object in this backend.
 ///
@@ -359,13 +411,44 @@ const MAX_OPERATION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OPERATION_PARENTS: usize = 1024;
 const MAX_OPERATION_PARENT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Marks a WAL commit record whose remaining bytes are a raw Git commit object.
-///
-/// Imported Git commits have no jj `change-id` header, so writing them back
-/// through jj's Git backend would add one and change their content hash. The
-/// marker keeps the original bytes so a cold replay restores the same commit
-/// IDs. A leading zero byte cannot start a valid protobuf commit record.
-const RAW_GIT_COMMIT_MAGIC: &[u8] = b"\0tandem-raw-git-commit\0";
+const OPERATION_ID_BYTES: usize = 64;
+const COMMIT_ID_BYTES: usize = 20;
+
+fn check_operation_id(id: &OperationId) -> Result<()> {
+    check_id_length("operation", id.as_bytes(), OPERATION_ID_BYTES)
+}
+
+fn check_id_length(what: &str, id: &[u8], expected: usize) -> Result<()> {
+    if id.len() == expected {
+        return Ok(());
+    }
+    Err(InvalidRequest(format!(
+        "{what} ID `{}` has {} bytes instead of {expected}",
+        to_hex(id),
+        id.len()
+    ))
+    .into())
+}
+
+/// Refuse an operation that a rebuild from the bucket could not follow. The
+/// root is synthetic, so each stored operation has a parent.
+fn check_operation(operation: &jj_lib::op_store::Operation) -> Result<()> {
+    if operation.parents.is_empty() {
+        return Err(InvalidRequest("operation has no parents".to_string()).into());
+    }
+    operation
+        .commit_predecessors
+        .iter()
+        .flatten()
+        .flat_map(|(commit, predecessors)| predecessors.iter().chain([commit]))
+        .try_for_each(|id| check_id_length("commit", id.as_bytes(), COMMIT_ID_BYTES))
+}
+
+fn check_view(view: jj_lib::op_store::View) -> Result<()> {
+    jj_lib::view::View::new(view, false)
+        .all_referenced_commit_ids()
+        .try_for_each(|id| check_id_length("commit", id.as_bytes(), COMMIT_ID_BYTES))
+}
 
 fn validate_operation_publish_size(
     data: &[u8],
@@ -397,7 +480,7 @@ fn validate_operation_publish_size(
 impl Repository {
     fn acquire_lock(&self, operation: &'static str) -> Result<RepositoryLockGuard<'_>> {
         let started = std::time::Instant::now();
-        let guard = self.lock.lock().map_err(|e| anyhow!("lock: {e}"))?;
+        let guard = self.lock.lock().map_err(|_| publish::poisoned())?;
         let waited = started.elapsed();
         self.host.metrics.repository_lock_waited(operation, waited);
         tracing::debug!(
@@ -422,6 +505,11 @@ impl Repository {
         &self.host.staging_budget
     }
 
+    /// The local directory of this repository, which also names it in the log.
+    pub fn repo_dir(&self) -> &Path {
+        &self.repo_dir
+    }
+
     /// Whether this repository's bucket can be written and read now.
     pub fn check_bucket_access(&self) -> std::result::Result<(), AccessFailure> {
         object_store::check_access(self.bucket.as_ref())
@@ -444,8 +532,7 @@ impl Repository {
             .first()
             .context("new repository has no operation head")?;
         let head_bytes = from_hex(head).context("decode initial operation head")?;
-        let result =
-            self.update_op_heads_sync(Vec::new(), head_bytes, 0, None, &PublishAuthority::Admin)?;
+        let result = self.update_op_heads_sync(head_bytes, 0, None, &PublishAuthority::Admin)?;
         if !result.ok {
             bail!("initial repository publication lost a bucket race");
         }
@@ -556,7 +643,7 @@ impl Repository {
 
     /// Construct the server over a repo directory and bucket without replaying
     /// the bucket. Ordinary startup calls `recover_from_bucket` next; local Git
-    /// import seeds the freshly created bucket from the imported history instead.
+    /// import calls `seed_empty_bucket` instead.
     fn open_with_faults_and_budget(
         settings: &jj_lib::settings::UserSettings,
         repo: PathBuf,
@@ -690,18 +777,20 @@ impl Repository {
             nvme_cache_max_bytes,
             bucket,
             bucket_conditional_put,
-            index_etag: Mutex::new(None),
-            pending_blobs: Mutex::new(PendingBlobs::new(host.staging_budget.clone())),
-            durable_ops: Mutex::new(DurableOps::default()),
+            index_seen: Mutex::default(),
+            evidence: Mutex::new(None),
+            merged_heads: Mutex::new(None),
+            #[cfg(test)]
+            entry_limit: std::sync::atomic::AtomicUsize::new(bucket::ENTRY_OBJECT_LIMIT),
             bootstrapped,
             bootstrap_op_heads: Mutex::new(Vec::new()),
             boot_replay: Mutex::new(bucket::BootReplay::default()),
             faults,
             host,
             lock: Mutex::new(()),
-            merged_heads: Mutex::new(None),
             workspace_locks: Mutex::new(HashMap::new()),
             workspace_shards: Mutex::new(BTreeMap::new()),
+            stored_shards: Mutex::new(HashSet::new()),
             checks_lock: Mutex::new(()),
             mirror_lock: Mutex::new(()),
             heads_events: broadcast::channel(HEADS_EVENT_BUFFER).0,
@@ -917,7 +1006,7 @@ impl Repository {
 
         let repo =
             Self::open_with_faults_and_budget(settings, repo_dir, bucket_spec, faults, host)?;
-        repo.seed_imported_bucket()?;
+        repo.seed_empty_bucket()?;
         let summary = ImportLocalGitSummary {
             imported_bookmarks,
             head_commit_id: tip_commit_id.as_ref().map(|id| id.hex()),
@@ -1258,7 +1347,8 @@ impl Repository {
                 if tree.entries().any(|entry| {
                     matches!(entry.value(), jj_lib::backend::TreeValue::GitSubmodule(_))
                 }) {
-                    bail!("tree {} contains a Git submodule", to_hex(id));
+                    let message = format!("tree {} contains a Git submodule", to_hex(id));
+                    return Err(InvalidRequest(message).into());
                 }
                 let proto = proto_convert::tree_to_proto(&tree);
                 Ok(proto.encode_to_vec())
@@ -1292,22 +1382,32 @@ impl Repository {
         }
     }
 
-    /// Write an object and stage it for the next WAL entry.
+    /// How many encoded bytes of objects one WAL entry may carry.
+    fn entry_limit(&self) -> usize {
+        #[cfg(test)]
+        return self.entry_limit.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        bucket::ENTRY_OBJECT_LIMIT
+    }
+
+    /// Write an uploaded object to the local store. The publish that names it
+    /// makes it durable; until then only this disk has it.
     pub fn put_object_sync(&self, kind: &str, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         self.faults.hold_object_write_if_armed();
-        let (id, normalized) = self.write_object_sync(kind, data)?;
-        if let Some(record_kind) = record_kind_for_object(kind) {
-            self.pending_blobs
-                .lock()
-                .map_err(|e| anyhow!("pending blobs lock: {e}"))?
-                .stage(wal::WalRecord {
-                    kind: record_kind,
-                    id: id.clone(),
-                    data: normalized.clone(),
-                })
-                .context("stage the object for the next WAL entry")?;
+        let limit = self.entry_limit() - bucket::RECORD_FRAME_BYTES;
+        anyhow::ensure!(
+            data.len() <= limit,
+            "a {kind} of {} bytes is too large to publish (limit {limit})",
+            data.len()
+        );
+        if let ("commit", Some(raw)) = (kind, git_object::raw_contents(Kind::Commit, data)) {
+            git_object::check_raw_commit(raw)?;
         }
-        Ok((id, normalized))
+        if kind == "tree" && git_object::raw_contents(Kind::Tree, data).is_some() {
+            // Clients send what jj wrote. Raw trees come from an import.
+            return Err(InvalidRequest("a raw Git tree cannot be uploaded".to_string()).into());
+        }
+        self.write_object_sync(kind, data)
     }
 
     /// Write an object to the local git backend. Content-addressed, so writing
@@ -1323,6 +1423,11 @@ impl Repository {
                 Ok((file_id.as_bytes().to_vec(), data.to_vec()))
             }
             "tree" => {
+                if let Some(raw) = git_object::raw_contents(Kind::Tree, data) {
+                    let git_repo = self.git_backend()?.git_repo();
+                    let id = git_object::write_raw(&git_repo, Kind::Tree, raw)?;
+                    return Ok((id.as_bytes().to_vec(), data.to_vec()));
+                }
                 let proto = jj_tandem_jj::protos::simple_store::Tree::decode(data)
                     .context("decode tree proto")?;
                 proto_convert::validate_git_tree(&proto)?;
@@ -1333,10 +1438,10 @@ impl Repository {
                 Ok((tree_id.as_bytes().to_vec(), data.to_vec()))
             }
             "commit" => {
-                if let Some(raw) = data.strip_prefix(RAW_GIT_COMMIT_MAGIC) {
-                    let git_backend = self.git_backend()?;
-                    let id = Self::write_raw_git_commit(git_backend, raw)?;
-                    return Ok((id, data.to_vec()));
+                if let Some(raw) = git_object::raw_contents(Kind::Commit, data) {
+                    let git_repo = self.git_backend()?.git_repo();
+                    let id = git_object::write_raw(&git_repo, Kind::Commit, raw)?;
+                    return Ok((id.as_bytes().to_vec(), data.to_vec()));
                 }
                 let proto = jj_tandem_jj::protos::simple_store::Commit::decode(data)
                     .context("decode commit proto")?;
@@ -1344,7 +1449,7 @@ impl Repository {
                 let commit = proto_convert::commit_from_proto(proto);
                 let (commit_id, stored_commit) =
                     pollster::block_on(backend.write_commit(commit, None))
-                        .map_err(|e| anyhow!("write commit: {e}"))?;
+                        .map_err(record::commit_write_error)?;
                 // Re-encode the stored commit (may have normalized fields)
                 let stored_proto = jj_tandem_jj::proto_convert::commit_to_proto(&stored_commit);
                 let normalized_data = stored_proto.encode_to_vec();
@@ -1365,68 +1470,15 @@ impl Repository {
         }
     }
 
-    fn git_backend(&self) -> Result<&jj_lib::git_backend::GitBackend> {
+    fn demand_paged(&self) -> Result<&storage_v2::DemandPagedBackend> {
         let backend = self.store.backend();
         backend
-            .downcast_ref::<storage_v2::DemandPagedBackend>()
-            .map(|backend| backend.git_backend())
-            .or_else(|| backend.downcast_ref::<jj_lib::git_backend::GitBackend>())
+            .downcast_ref()
             .context("Git operation requires the Git backend")
     }
 
-    /// Read the raw Git commit bytes for an imported commit.
-    fn raw_git_commit_bytes(&self, id: &CommitId) -> Result<Vec<u8>> {
-        let backend = self.git_backend()?;
-        let git_repo = backend.git_repo();
-        let oid = gix_hash::ObjectId::from_hex(id.hex().as_bytes())
-            .map_err(|e| anyhow!("invalid Git commit id {}: {e}", id.hex()))?;
-        let object = git_repo
-            .find_object(oid)
-            .map_err(|e| anyhow!("read raw Git commit {}: {e}", id.hex()))?;
-        Ok(object.data.clone())
-    }
-
-    pub(crate) fn write_raw_git_commit(
-        git_backend: &jj_lib::git_backend::GitBackend,
-        raw: &[u8],
-    ) -> Result<Vec<u8>> {
-        use std::io::Write as _;
-        use std::process::Stdio;
-        let git_dir = git_backend.git_repo_path();
-        let mut child = std::process::Command::new("git")
-            .args([
-                "--git-dir",
-                &git_dir.to_string_lossy(),
-                "hash-object",
-                "-w",
-                "-t",
-                "commit",
-                "--stdin",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("run git hash-object for raw commit replay")?;
-        {
-            let mut stdin = child.stdin.take().context("open git hash-object stdin")?;
-            stdin
-                .write_all(raw)
-                .context("write raw Git commit to git hash-object")?;
-        }
-        let output = child
-            .wait_with_output()
-            .context("wait for git hash-object")?;
-        if !output.status.success() {
-            bail!(
-                "git hash-object failed while replaying a raw commit: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        let hex =
-            String::from_utf8(output.stdout).context("git hash-object output is not UTF-8")?;
-        let hex = hex.trim();
-        from_hex(hex).with_context(|| format!("decode Git object id {hex:?}"))
+    fn git_backend(&self) -> Result<&jj_lib::git_backend::GitBackend> {
+        Ok(self.demand_paged()?.git_backend())
     }
 
     // ─── Operation/View operations ────────────────────────────────────
@@ -1453,6 +1505,7 @@ impl Repository {
     pub fn put_operation_sync(&self, data: &[u8]) -> Result<Vec<u8>> {
         let (id, operation) = ids::operation_with_id(data)?;
         validate_operation_publish_size(data, &operation)?;
+        check_operation(&operation)?;
         let hex = to_hex(&id);
 
         let dir = self.op_store_path.join("operations");
@@ -1475,6 +1528,7 @@ impl Repository {
         let (view_id, _) = ids::view_with_id(view)?;
         let (_, operation_contents) = ids::operation_with_id(operation)?;
         validate_operation_publish_size(operation, &operation_contents)?;
+        check_operation(&operation_contents)?;
         anyhow::ensure!(
             operation_contents.view_id.as_bytes() == view_id,
             "operation references another view"
@@ -1506,7 +1560,8 @@ impl Repository {
             "view needs {} bytes (limit {MAX_VIEW_BYTES}); reduce view metadata",
             data.len()
         );
-        let (id, _) = ids::view_with_id(data)?;
+        let (id, view) = ids::view_with_id(data)?;
+        check_view(view)?;
         let hex = to_hex(&id);
 
         let dir = self.op_store_path.join("views");
@@ -1551,14 +1606,11 @@ impl Repository {
 
     /// Read the head state. A read only reads: it does not reconcile.
     ///
-    /// Reconciling here used to mint a merge operation, bump the version and
-    /// write the index, all inside a call a client makes in the middle of a
-    /// command. The command that then published its own operation found the
-    /// version moved, retried its transaction, and rewrote the same change a
-    /// second time — which is how a change id ends up divergent. Multiple heads
-    /// are not an error state: every jj client resolves them itself and
-    /// publishes the merge back through `update_op_heads`, where the head set
-    /// is reconciled on the write path, in the bucket, before the ack.
+    /// A client reads the heads in the middle of a command. A merge here would
+    /// move the version under that command, which then has to repeat its
+    /// transaction and rewrites the same change a second time: the change ID
+    /// becomes divergent. Several heads are a normal state. Each jj client
+    /// merges them and publishes the merge.
     pub fn get_heads_sync(&self) -> Result<HeadsState> {
         let _guard = self.acquire_lock("get_heads")?;
         let metadata = self.read_heads_metadata()?;
@@ -1577,26 +1629,15 @@ impl Repository {
 
     pub fn update_op_heads_sync(
         &self,
-        old_ids: Vec<Vec<u8>>,
         new_id: Vec<u8>,
         expected_version: u64,
         workspace_id: Option<String>,
         authority: &PublishAuthority,
     ) -> Result<UpdateResult> {
-        self.faults.refuse_if_halted()?;
-        let _guard = self.acquire_lock("update_heads")?;
-        let mut profile_checkpoint = std::time::Instant::now();
-        macro_rules! profile_phase {
-            ($phase:literal) => {{
-                let now = std::time::Instant::now();
-                tracing::debug!(
-                    profile_phase = $phase,
-                    duration_us = now.duration_since(profile_checkpoint).as_micros() as u64,
-                    "host publish phase"
-                );
-                profile_checkpoint = now;
-            }};
-        }
+        let new_op_id = OperationId::new(new_id);
+        check_operation_id(&new_op_id)?;
+        let _guard = self.begin_publish("update_heads")?;
+        let mut clock = PhaseClock::start();
         let metadata = self.read_heads_metadata()?;
 
         if metadata.version != expected_version {
@@ -1617,31 +1658,24 @@ impl Repository {
             });
         }
 
-        let provided_old_op_ids: Vec<jj_lib::op_store::OperationId> = old_ids
-            .into_iter()
-            .map(jj_lib::op_store::OperationId::new)
-            .collect();
-        let new_op_id = jj_lib::op_store::OperationId::new(new_id.clone());
-
-        let mut old_op_ids = match pollster::block_on(
-            self.repo_loader.op_store().read_operation(&new_op_id),
-        ) {
-            Ok(new_op) => new_op.parents,
-            Err(err) => {
-                tracing::warn!(
-                    new_id = %new_op_id.hex(),
-                    error = %err,
-                    "could not read new operation parents; falling back to client-provided old_ids"
-                );
-                provided_old_op_ids.clone()
-            }
-        };
-
-        if old_op_ids.is_empty() {
-            old_op_ids = provided_old_op_ids;
+        // An operation below the present heads must not become a head again:
+        // its WAL entry can be gone, and a merge would bring back an old state.
+        // The client only repeats a publish whose answer it did not get.
+        let heads = self.read_jj_op_heads()?;
+        if !heads.contains(&new_op_id.hex()) && self.is_operation_published(&new_op_id)? {
+            tracing::debug!(operation = %new_op_id.hex(), "operation is already published");
+            return Ok(UpdateResult {
+                ok: true,
+                heads: head_ids_for_wire(&heads),
+                version: metadata.version,
+                workspace_heads: metadata.workspace_heads,
+            });
         }
 
-        old_op_ids.retain(|id| id != &new_op_id);
+        // Only its parents: a head that the client wants to drop for another
+        // reason, as `jj op abandon` does, may hold what the bucket has nowhere
+        // else.
+        let replaced = self.operation_parents(&new_op_id)?;
 
         // ── The scope check ──
         //
@@ -1653,141 +1687,26 @@ impl Repository {
             self.check_publish_scope(scoped_workspace, &new_op_id)?;
         }
 
-        let new_hex = to_hex(&new_id);
-        let next_workspace_heads =
-            updated_workspace_heads(&metadata.workspace_heads, workspace_id.as_deref(), &new_hex);
-        let next_version = metadata
-            .version
-            .checked_add(1)
-            .context("heads version exhausted")?;
-
-        // ── Durable before ack ──
-        //
-        // 1. The WAL entry: this operation, its view, and every blob written
-        //    since the last publish.
-        profile_phase!("validation");
-        self.faults.crash(CrashWindow::BeforeWalWrite)?;
-        let pending_publish = self
-            .write_publish_wal_entry(&new_hex)
-            .context("write WAL entry before acknowledging head update")?;
-
-        // 2. The index object, naming the head set this update produces. The
-        //    set is computed before the local apply so the bucket commits
-        //    first: a crash after this point is replayed at the next start.
-        profile_phase!("wal");
-        self.faults.crash(CrashWindow::AfterWalWrite)?;
-        let prospective_heads = self.prospective_op_heads(&old_op_ids, &new_op_id)?;
-        if self.inject_index_conflict()
-            || !self.publish_index(next_version, &prospective_heads, &next_workspace_heads)?
-        {
-            return self.index_conflict_result(metadata);
-        }
-
-        if let Some(publish) = pending_publish {
-            publish.mark_index_committed()?;
-        }
-
-        profile_phase!("index_commit");
-        self.faults.crash(CrashWindow::AfterIndexWrite)?;
-
-        // ── Local apply ──
-        //
-        // This is the last step that may still fail the RPC, and it is the
-        // boundary on purpose. The bucket has committed, so nothing is lost:
-        // the failure leaves exactly the state the crash window leaves, which
-        // the next start replays. Acknowledging instead would promise a head
-        // the local repo cannot serve, since recovery runs only at startup.
-        pollster::block_on(self.op_heads_store.update_op_heads(&old_op_ids, &new_op_id))
-            .map_err(|e| anyhow!("update op heads via jj-lib: {e}"))?;
-
-        // A crash here is past the point of no return, which is exactly why it
-        // is worth generating: the process cannot promise not to die, so the
-        // next start has to make the same state converge anyway.
-        profile_phase!("local_apply");
-        self.faults.crash(CrashWindow::AfterLocalApply)?;
-
-        // ── Past the point of no return ──
-        //
-        // The update is durable in the bucket and applied to the local repo.
-        // Everything below only tidies up, so nothing below may return an
-        // error: the client would see a failed RPC for an operation that had
-        // already landed, retry its transaction, and rewrite the same change —
-        // which is how a change id goes divergent. Each step degrades to the
-        // last state known to be both durable and correct, and says so.
-        let reconciled = match self.reconcile_jj_op_heads(&next_workspace_heads, Some(&new_op_id)) {
-            Ok(heads) => heads,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "could not reconcile heads after publishing; acknowledging the unmerged set"
-                );
-                self.read_jj_op_heads().unwrap_or_else(|err| {
-                    tracing::warn!(
-                        error = %err,
-                        "could not re-read op heads after publishing; acknowledging the published set"
-                    );
-                    prospective_heads.clone()
-                })
-            }
-        };
-
-        // Whoever made the merge — this server just now, this server on an
-        // earlier publish, or the client that published `new_op_id` — a head
-        // that settled a workspace on an interrupted clone's empty commit is
-        // repaired before it is served. See `repair_merged_workspace_pointers`.
-        let next_heads = self.repair_placeholder_merges(&reconciled);
-
-        let next_metadata = HeadsMetadata {
-            version: next_version,
-            workspace_heads: next_workspace_heads.clone(),
-        };
-        if let Err(err) = self.write_heads_metadata(&next_metadata) {
-            // The bucket index carries this version already, and recovery reads
-            // the version from the bucket, so the local file is a cache of it.
-            tracing::error!(
-                version = next_version,
-                error = %err,
-                "could not record the new heads metadata locally; the bucket index still holds it"
-            );
-        }
-
-        self.faults.crash(CrashWindow::AfterMetadataWrite)?;
-
-        // Reconciling divergent heads mints a merge operation the index does
-        // not know about yet. Make it durable, then mirror the settled head set
-        // back. If it cannot be made durable, acknowledge the set the index
-        // already committed rather than a head the bucket has never seen.
-        let acked_heads = if next_heads != prospective_heads {
-            self.publish_derived_heads(
-                next_version,
-                &next_heads,
-                &prospective_heads,
-                &next_workspace_heads,
-            )
-        } else {
-            next_heads
-        };
-
-        tracing::debug!(
-            previous_version = metadata.version,
-            new_version = next_metadata.version,
-            heads = acked_heads.len(),
-            workspace_heads = next_workspace_heads.len(),
-            "updated heads state"
+        let next_workspace_heads = updated_workspace_heads(
+            &metadata.workspace_heads,
+            workspace_id.as_deref(),
+            &new_op_id.hex(),
         );
+        clock.finish("validation");
+        self.commit_operation(metadata, &replaced, &new_op_id, next_workspace_heads)
+    }
 
-        let heads_bytes = head_ids_for_wire(&acked_heads);
-
-        self.notify_watchers(next_metadata.version);
-
-        profile_phase!("post_apply_ack_prepare");
-        let _ = profile_checkpoint;
-        Ok(UpdateResult {
-            ok: true,
-            heads: heads_bytes,
-            version: next_metadata.version,
-            workspace_heads: next_workspace_heads,
-        })
+    /// The parents of an uploaded operation, as its file names them.
+    fn operation_parents(&self, id: &OperationId) -> Result<Vec<OperationId>> {
+        let data = self.get_operation_sync(id.as_bytes()).map_err(|error| {
+            match error.is::<NotFound>() {
+                true => record::missing(&(RecordKind::Operation, id.to_bytes())),
+                false => error,
+            }
+        })?;
+        let (_, operation) = ids::operation_with_id(&data)?;
+        check_operation(&operation)?;
+        Ok(operation.parents)
     }
 
     /// A new subscriber on `/api/events`.
@@ -1836,11 +1755,12 @@ impl Repository {
     }
 
     fn write_heads_metadata(&self, metadata: &HeadsMetadata) -> Result<()> {
-        fs::write(
-            self.tandem_dir.join("heads.json"),
-            serde_json::to_vec_pretty(metadata)?,
-        )?;
-        Ok(())
+        // A full disk must not leave half a file: nothing can follow the bucket
+        // without it.
+        storage_v2::write_bytes_overwrite(
+            &self.tandem_dir.join("heads.json"),
+            &serde_json::to_vec_pretty(metadata)?,
+        )
     }
 }
 

@@ -283,18 +283,17 @@ fn wal_put_attempts(log: &Path) -> (usize, usize) {
     (written, already_present)
 }
 
-fn maximum_history_work(log: &Path) -> usize {
+/// How many operations of the history the server verified.
+fn verified_operations(log: &Path) -> u64 {
     std::fs::read_to_string(log)
         .expect("read server log")
         .lines()
         .filter_map(|line| {
             let event: serde_json::Value =
                 serde_json::from_str(line).expect("structured server log event");
-            event["fields"]["history_operations"].as_u64()
+            event["fields"]["verified_operations"].as_u64()
         })
-        .map(|value| usize::try_from(value).expect("history work fits usize"))
-        .max()
-        .expect("publish emitted structured history work")
+        .sum()
 }
 
 /// The ancestry walk must ask the bucket, not only this process's cache.
@@ -360,8 +359,10 @@ fn publishing_after_a_restart_does_not_rewalk_the_history() {
     );
 }
 
+/// The first publish after a restart verifies each operation that is newer than
+/// the checkpoint, and it does this once. The history below costs nothing.
 #[test]
-fn warm_restart_work_stays_bounded_as_history_grows() {
+fn restart_work_is_bounded_by_the_checkpoint() {
     if using_s3() {
         eprintln!("skipping: this test counts bucket writes from filesystem logs");
         return;
@@ -369,7 +370,6 @@ fn warm_restart_work_stays_bounded_as_history_grows() {
     let mut harness = Harness::new("history-growth");
     harness.start_server();
     let ws = harness.init_workspace("agent-a");
-    let mut measurements = Vec::new();
     for target in [4usize, 16, 40] {
         while harness.wal_entries().len() < target {
             let next = harness.wal_entries().len();
@@ -378,29 +378,36 @@ fn warm_restart_work_stays_bounded_as_history_grows() {
                 "grow durable history",
             );
         }
-        let history = harness.wal_entries().len();
-        harness.stop_server();
-        let log = harness.tmp.path().join(format!("restart-{target}.log"));
-        harness.start_server_logging(Some(&log));
-        common::assert_ok(
-            &harness.run(&ws, &["describe", "-m", &format!("after {target}")]),
-            "small publish after warm restart",
-        );
-        let (written, already_present) = wal_put_attempts(&log);
-        let history_work = maximum_history_work(&log);
-        measurements.push((history, written, already_present, history_work));
-        assert_eq!(
-            already_present, 0,
-            "history was reuploaded: {measurements:?}"
-        );
-        assert!(
-            written <= 3,
-            "warm work grew with history: {measurements:?}"
-        );
-        assert!(
-            history_work <= 1,
-            "ancestry work grew with history: {measurements:?}"
-        );
+        for compacted in [false, true] {
+            if compacted {
+                let compact = ["repo", "compact", "--server", &harness.addr];
+                common::assert_ok(&harness.run(&ws, &compact), "compact");
+            }
+            let history = harness.wal_entries().len() as u64;
+            harness.stop_server();
+            let log = harness
+                .tmp
+                .path()
+                .join(format!("restart-{target}-{compacted}.log"));
+            harness.start_server_logging(Some(&log));
+            for publish in ["first", "second"] {
+                common::assert_ok(
+                    &harness.run(&ws, &["describe", "-m", &format!("{publish} {target}")]),
+                    "small publish after a warm restart",
+                );
+            }
+            let (written, already_present) = wal_put_attempts(&log);
+            assert_eq!(already_present, 0, "history {history} was written again");
+            assert!(written <= 6, "{written} entries for history {history}");
+            let verified = verified_operations(&log);
+            if compacted {
+                assert_eq!(verified, 0, "verified history below the checkpoint");
+            } else {
+                assert!(
+                    (1..=history).contains(&verified),
+                    "verified {verified} of {history} operations"
+                );
+            }
+        }
     }
-    assert_eq!(measurements.len(), 3);
 }

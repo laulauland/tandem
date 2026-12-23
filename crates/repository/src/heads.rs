@@ -95,7 +95,7 @@ impl Repository {
             .map_err(|e| anyhow!("merged heads lock: {e}"))
     }
 
-    fn load_repo_at(&self, op_id: &OperationId) -> Result<Arc<ReadonlyRepo>> {
+    pub(super) fn load_repo_at(&self, op_id: &OperationId) -> Result<Arc<ReadonlyRepo>> {
         pollster::block_on(async {
             let operation = self.repo_loader.load_operation(op_id).await?;
             self.repo_loader.load_at(&operation).await

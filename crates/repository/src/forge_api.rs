@@ -6,7 +6,7 @@
 //! workspace mutations use a per-workspace lock and never touch the global
 //! operation index or `heads.json`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,9 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use futures::StreamExt as _;
-use jj_lib::backend::{
-    self, ChangeId, CommitId, CopyId, FileId, Signature, SymlinkId, TreeId, TreeValue,
-};
+use jj_lib::backend::{self, ChangeId, CommitId, CopyId, FileId, Signature, SymlinkId, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::matchers::{EverythingMatcher, Matcher, PrefixMatcher};
 use jj_lib::merge::Merge;
@@ -26,7 +24,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{RefName, WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
-use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use jj_lib::repo_path::RepoPathBuf;
 use jj_tandem_protocol::forge::{
     validate_workspace_name, CommitSummary, DescribeRequest, DiffFileEntry, DiffFileStatus,
     DiffResponse, FileChange, FileChangeAction, ForgeEvent, ListBookmarksResponse,
@@ -34,16 +32,14 @@ use jj_tandem_protocol::forge::{
     SearchResponse, SnapshotRequest, SnapshotResponse, SquashRequest, TreeEntry, TreeEntryKind,
     TreeListResponse, WorkspaceSummary,
 };
-use jj_tandem_wal as wal;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    from_hex, to_hex, InvalidRequest, NotFound, PublishAuthority, Repository, ScopeDenied,
-    ShardConflict,
+    from_hex, InvalidRequest, NotFound, PublishAuthority, Repository, ScopeDenied, ShardConflict,
 };
 
-const WORKSPACE_KEY_PREFIX: &str = "workspaces/";
-const SHARD_KEY_PREFIX: &str = "shards/";
+pub(super) const WORKSPACE_KEY_PREFIX: &str = "workspaces/";
+pub(super) const SHARD_KEY_PREFIX: &str = "shards/";
 const PATCH_MAX_BYTES: usize = 256 * 1024;
 const SEARCH_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 const LOG_MAX_LIMIT: usize = 500;
@@ -80,10 +76,6 @@ impl Repository {
 
     fn workspace_key(workspace: &str) -> String {
         format!("{WORKSPACE_KEY_PREFIX}{workspace}.json")
-    }
-
-    fn shard_key(commit_hex: &str) -> String {
-        format!("{SHARD_KEY_PREFIX}{commit_hex}")
     }
 
     /// The merged files of `parents`, any of which may exist only in a
@@ -373,95 +365,6 @@ impl Repository {
         pollster::block_on(builder.write_tree()).map_err(|e| anyhow!("write shard tree: {e}"))
     }
 
-    fn gather_shard_entry(&self, commit: &Commit) -> Result<wal::WalEntry> {
-        let mut records = Vec::new();
-        let mut seen: HashSet<(u8, Vec<u8>)> = HashSet::new();
-
-        // Files and symlinks first, then trees, then the commit itself.
-        let mut file_records = Vec::new();
-        let mut tree_records = Vec::new();
-        let mut trees: Vec<TreeId> = commit.tree_ids().iter().cloned().collect();
-        let backend = self.store.backend();
-        let mut seen_trees: HashSet<Vec<u8>> = HashSet::new();
-        while let Some(tree_id) = trees.pop() {
-            if !seen_trees.insert(tree_id.as_bytes().to_vec()) {
-                continue;
-            }
-            if seen.insert((1, tree_id.as_bytes().to_vec())) {
-                let data = self
-                    .get_object_sync("tree", tree_id.as_bytes())
-                    .with_context(|| format!("read tree {}", tree_id.hex()))?;
-                tree_records.push(wal::WalRecord {
-                    kind: wal::RecordKind::Tree,
-                    id: tree_id.as_bytes().to_vec(),
-                    data,
-                });
-            }
-            let tree = pollster::block_on(backend.read_tree(RepoPath::root(), &tree_id))
-                .map_err(|e| anyhow!("read tree {}: {e}", tree_id.hex()))?;
-            for entry in tree.entries() {
-                match entry.value() {
-                    TreeValue::Tree(child) => trees.push(child.clone()),
-                    TreeValue::File { id, .. } => {
-                        if seen.insert((2, id.as_bytes().to_vec())) {
-                            let data = self
-                                .get_object_sync("file", id.as_bytes())
-                                .with_context(|| format!("read file {}", id.hex()))?;
-                            file_records.push(wal::WalRecord {
-                                kind: wal::RecordKind::File,
-                                id: id.as_bytes().to_vec(),
-                                data,
-                            });
-                        }
-                    }
-                    TreeValue::Symlink(id) => {
-                        if seen.insert((3, id.as_bytes().to_vec())) {
-                            let data = self
-                                .get_object_sync("symlink", id.as_bytes())
-                                .with_context(|| format!("read symlink {}", id.hex()))?;
-                            file_records.push(wal::WalRecord {
-                                kind: wal::RecordKind::Symlink,
-                                id: id.as_bytes().to_vec(),
-                                data,
-                            });
-                        }
-                    }
-                    TreeValue::GitSubmodule(_) => {}
-                }
-            }
-        }
-
-        let commit_data = self
-            .get_object_sync("commit", commit.id().as_bytes())
-            .with_context(|| format!("read commit {}", commit.id().hex()))?;
-        records.extend(file_records);
-        records.extend(tree_records);
-        records.push(wal::WalRecord {
-            kind: wal::RecordKind::Commit,
-            id: commit.id().as_bytes().to_vec(),
-            data: commit_data,
-        });
-        Ok(wal::WalEntry {
-            op_id: commit.id().as_bytes().to_vec(),
-            parents: commit
-                .parent_ids()
-                .iter()
-                .map(|id| id.as_bytes().to_vec())
-                .collect(),
-            records,
-        })
-    }
-
-    fn put_shard_entry(&self, commit: &Commit) -> Result<()> {
-        let entry = self.gather_shard_entry(commit)?;
-        let encoded = entry.encode()?;
-        let key = Self::shard_key(&commit.id().hex());
-        self.bucket
-            .put_immutable(&key, &encoded)
-            .with_context(|| format!("write workspace shard {key}"))?;
-        Ok(())
-    }
-
     pub(super) fn persist_workspace_commit(
         &self,
         workspace: &str,
@@ -474,9 +377,9 @@ impl Repository {
         let current = self.check_expected_shard_version(workspace, expected_version)?;
         let actual = current.as_ref().map_or(0, |shard| shard.shard_version);
         let next_version = actual.checked_add(1).context("shard version exhausted")?;
-        // The immutable shard bundle is written before the CAS'd workspace
-        // pointer, so a crash can leave only an unreferenced shard behind.
-        self.put_shard_entry(commit)?;
+        // The immutable shards are written before the CAS'd workspace pointer,
+        // so a crash can leave only unreferenced shards behind.
+        self.store_shards(commit.id())?;
 
         let shard = WorkspaceShard {
             name: workspace.to_string(),
@@ -556,7 +459,7 @@ impl Repository {
     ) -> Result<SnapshotResponse> {
         let actual = stored.as_ref().map_or(0, |shard| shard.shard_version);
         if let Some(shard) = stored {
-            self.recover_workspace_commit_chain(&shard.commit_id, &mut HashSet::new())?;
+            self.recover_workspace_commit_chain(&shard.commit_id)?;
             self.workspace_shards
                 .lock()
                 .map_err(|e| anyhow!("workspace shards lock: {e}"))?
@@ -577,133 +480,6 @@ impl Repository {
         let commit = self.initial_base_commit()?;
         let base_commit_id = commit.id().hex();
         Ok((commit, base_commit_id, Vec::new()))
-    }
-
-    // ─── Durable shard recovery ───────────────────────────────────────────────
-
-    fn backend_has_commit(&self, id: &CommitId) -> Result<bool> {
-        if id == self.store.backend().root_commit_id() {
-            return Ok(true);
-        }
-        match pollster::block_on(self.store.backend().read_commit(id)) {
-            Ok(_) => Ok(true),
-            Err(jj_lib::backend::BackendError::ObjectNotFound { .. }) => Ok(false),
-            Err(err) => Err(anyhow!("read commit {}: {err}", id.hex())),
-        }
-    }
-
-    fn read_shard_entry(&self, commit_hex: &str) -> Result<Option<wal::WalEntry>> {
-        let key = Self::shard_key(commit_hex);
-        let Some(bytes) = self
-            .bucket
-            .get(&key)
-            .with_context(|| format!("read workspace shard {key}"))?
-        else {
-            return Ok(None);
-        };
-        let entry = wal::WalEntry::decode(&bytes)
-            .with_context(|| format!("decode workspace shard {key}"))?;
-        anyhow::ensure!(
-            entry.op_id == from_hex(commit_hex)?,
-            "workspace shard {key} does not match its commit header"
-        );
-        Ok(Some(entry))
-    }
-
-    pub(super) fn recover_workspace_commit_chain(
-        &self,
-        head_hex: &str,
-        seen: &mut HashSet<String>,
-    ) -> Result<()> {
-        enum Step {
-            Visit(String),
-            Apply(String),
-        }
-        let mut entries: HashMap<String, wal::WalEntry> = HashMap::new();
-        let mut stack = vec![Step::Visit(head_hex.to_string())];
-        while let Some(step) = stack.pop() {
-            match step {
-                Step::Visit(hex) => {
-                    if !seen.insert(hex.clone()) {
-                        continue;
-                    }
-                    let id = CommitId::new(
-                        from_hex(&hex)
-                            .with_context(|| format!("decode shard commit id `{hex}`"))?,
-                    );
-                    if self.backend_has_commit(&id)? {
-                        continue;
-                    }
-                    let entry = self.read_shard_entry(&hex)?.ok_or_else(|| {
-                        anyhow!(
-                            "workspace references commit {hex}, but its shard {} is missing",
-                            Self::shard_key(&hex)
-                        )
-                    })?;
-                    // A shard holds the complete trees of its commit.
-                    let entry = self
-                        .replay_and_drop_contents(entry)
-                        .with_context(|| format!("replay the contents of shard {hex}"))?;
-                    let parents: Vec<String> =
-                        entry.parents.iter().map(|parent| to_hex(parent)).collect();
-                    entries.insert(hex.clone(), entry);
-                    stack.push(Step::Apply(hex));
-                    for parent in parents {
-                        stack.push(Step::Visit(parent));
-                    }
-                }
-                Step::Apply(hex) => {
-                    let entry = entries.remove(&hex).ok_or_else(|| {
-                        anyhow!("internal error: missing cached workspace shard {hex}")
-                    })?;
-                    self.replay_commits(&entry.records)
-                        .with_context(|| format!("replay workspace shard {hex}"))?;
-                    let id = CommitId::new(from_hex(&hex)?);
-                    self.store
-                        .get_commit(&id)
-                        .with_context(|| format!("verify recovered shard commit {hex}"))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn recover_workspace_shards(&self) -> Result<()> {
-        let keys = self
-            .bucket
-            .list_prefix(WORKSPACE_KEY_PREFIX)
-            .context("list workspace shards in bucket")?;
-        let mut recovered = BTreeMap::new();
-        for key in keys {
-            let Some(rest) = key.strip_prefix(WORKSPACE_KEY_PREFIX) else {
-                continue;
-            };
-            let Some(stem) = rest.strip_suffix(".json") else {
-                continue;
-            };
-            if stem.is_empty() || stem.contains('/') {
-                continue;
-            }
-            let bytes = self
-                .bucket
-                .get(&key)
-                .with_context(|| format!("read workspace shard metadata {key}"))?
-                .ok_or_else(|| anyhow!("workspace shard metadata {key} disappeared"))?;
-            let shard: WorkspaceShard = serde_json::from_slice(&bytes)
-                .with_context(|| format!("decode workspace shard metadata {key}"))?;
-            let mut seen = HashSet::new();
-            self.recover_workspace_commit_chain(&shard.commit_id, &mut seen)
-                .with_context(|| format!("recover workspace `{}` shard chain", shard.name))?;
-            recovered.insert(shard.name.clone(), shard);
-        }
-        let mut shards = self
-            .workspace_shards
-            .lock()
-            .map_err(|e| anyhow!("workspace shards lock: {e}"))?;
-        for (name, shard) in recovered {
-            shards.insert(name, shard);
-        }
-        Ok(())
     }
 
     // ─── Revision resolution ──────────────────────────────────────────────────
@@ -1787,10 +1563,9 @@ impl Repository {
     ) -> Result<()> {
         Self::validate_bookmark_name(name)?;
         Self::ensure_bookmark_authority(authority, name)?;
-        let _guard = self.acquire_lock("set_bookmark")?;
+        let _guard = self.begin_publish("set_bookmark")?;
         let (heads, head_repo) = self.load_heads()?;
         let target_commit = self.resolve_rev_to_commit(rev)?;
-        let objects = self.stage_commits(&target_commit, head_repo.as_ref())?;
         let mut tx = head_repo.start_transaction();
         {
             let repo_mut = tx.repo_mut();
@@ -1801,14 +1576,14 @@ impl Repository {
                 RefTarget::normal(target_commit.id().clone()),
             );
         }
-        self.publish_transaction_sync(tx, &format!("set bookmark {name}"), objects, &heads)?;
+        self.publish_transaction_sync(tx, &format!("set bookmark {name}"), &heads)?;
         Ok(())
     }
 
     pub fn delete_bookmark_sync(&self, name: &str, authority: &PublishAuthority) -> Result<()> {
         Self::validate_bookmark_name(name)?;
         Self::ensure_bookmark_authority(authority, name)?;
-        let _guard = self.acquire_lock("delete_bookmark")?;
+        let _guard = self.begin_publish("delete_bookmark")?;
         let (heads, head_repo) = self.load_heads()?;
         let existing = head_repo
             .view()
@@ -1823,12 +1598,7 @@ impl Repository {
         let mut tx = head_repo.start_transaction();
         tx.repo_mut()
             .set_local_bookmark_target(RefName::new(name), RefTarget::absent());
-        self.publish_transaction_sync(
-            tx,
-            &format!("delete bookmark {name}"),
-            self.empty_batch()?,
-            &heads,
-        )?;
+        self.publish_transaction_sync(tx, &format!("delete bookmark {name}"), &heads)?;
         Ok(())
     }
 }
@@ -2034,11 +1804,17 @@ mod tests {
         first
             .set_bookmark_sync("first", &snap.commit_id, &admin)
             .unwrap();
-        stale.publish_derived_heads(0, &heads, &heads, &BTreeMap::new());
-        assert!(stale
+        let metadata = stale.read_heads_metadata().unwrap();
+        stale.publish_derived_heads(&heads, &metadata).unwrap_err();
+        stale
             .set_bookmark_sync("second", &snap.commit_id, &admin)
-            .is_err());
-        assert_eq!(stale.read_file_sync("first", "file").unwrap().3, b"saved");
+            .unwrap();
+        let cold = open_repo(&settings, root.path().join("cold"), &spec);
+        for repo in [&stale, &cold] {
+            for rev in ["first", "second"] {
+                assert_eq!(repo.read_file_sync(rev, "file").unwrap().3, b"saved");
+            }
+        }
     }
 
     #[test]
@@ -2059,7 +1835,7 @@ mod tests {
         first
             .set_bookmark_sync("first", &snap.commit_id, &admin)
             .unwrap();
-        let key = wal::wal_key(&first.read_jj_op_heads().unwrap()[0]);
+        let key = jj_tandem_wal::wal_key(&first.read_jj_op_heads().unwrap()[0]);
         let original = first.bucket.get(&key).unwrap().unwrap();
         first.bucket.delete(&key).unwrap();
         let retry = || stale.set_bookmark_sync("second", &snap.commit_id, &admin);
@@ -2069,7 +1845,6 @@ mod tests {
             "never CAS using an unadopted index's etag"
         );
         first.bucket.put_immutable(&key, &original).unwrap();
-        assert!(retry().is_err());
         retry().unwrap();
         let cold = open_repo(&settings, root.path().join("cold"), &spec);
         for rev in ["first", "second"] {
@@ -2154,7 +1929,7 @@ mod tests {
         repo.write_heads_metadata(&metadata).unwrap();
         let head = from_hex(&repo.read_jj_op_heads().unwrap()[0]).unwrap();
         let err = repo
-            .update_op_heads_sync(Vec::new(), head, u64::MAX, None, &admin)
+            .update_op_heads_sync(head, u64::MAX, None, &admin)
             .err()
             .unwrap();
         assert!(err.to_string().contains("version exhausted"));

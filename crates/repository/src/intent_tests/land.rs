@@ -1,6 +1,6 @@
 //! What `land` puts on the target, by exact bytes and commit metadata.
 
-use super::{files, land_request, remove, write, Bucket, TestRepo, ADMIN};
+use super::{files, land_request, objects, remove, write, Bucket, TestRepo, ADMIN};
 use crate::land::{landed_from, record_of};
 use crate::trees::same_files;
 use crate::{InvalidRequest, LandConflict};
@@ -374,11 +374,13 @@ fn replay_accepts_a_conflicted_commit_recorded_before_its_trees() {
     });
     let merge = repo.commit(&[&sides[0], &sides[1]], "merge", vec![]);
     assert!(commit(&repo, &merge).has_conflict());
-    let head_repo = repo.load_head_repo().unwrap();
-    let batch = repo
-        .stage_commits(&commit(&repo, &merge), &head_repo)
-        .unwrap();
-    let mut records = batch.records().to_vec();
+    let entries = repo.entries_added_by(|| {
+        repo.set_bookmark_sync("merge", &merge, &ADMIN).unwrap();
+    });
+    let [entry] = &entries[..] else {
+        panic!("one entry, not {}", entries.len());
+    };
+    let mut records = objects(entry);
     records.sort_by_key(|record| record.kind != jj_tandem_wal::RecordKind::Commit);
 
     let other = Bucket::new();
@@ -664,8 +666,14 @@ fn landed_commits_do_not_need_their_sources() {
         &repo,
         &repo.commit(&[&two], "three", vec![write("f", b"3")]),
     );
-    let head = repo.load_head_repo().unwrap();
-    let three_objects = repo.stage_commits(&three, &head).unwrap();
+    let mut client_objects = vec![("file", b"3".to_vec())];
+    for source in [&one, &two, &three.id().hex()] {
+        let source = commit(&repo, source);
+        let read = |kind, id: &[u8]| (kind, repo.get_object_sync(kind, id).unwrap());
+        let trees = source.tree_ids();
+        client_objects.extend(trees.iter().map(|tree| read("tree", tree.as_bytes())));
+        client_objects.push(read("commit", source.id().as_bytes()));
+    }
     let [one_id, two_id] = [&one, &two].map(|id| commit(&repo, id).id().clone());
     drop(repo);
     bucket.forget_workspaces();
@@ -689,9 +697,8 @@ fn landed_commits_do_not_need_their_sources() {
     assert_eq!(evolution.len(), 2);
     assert_eq!(repo.files("main")["f"], b"2");
 
-    for record in three_objects.records() {
-        let kind = crate::bucket::object_kind_for_record(record.kind).unwrap();
-        repo.put_object_sync(kind, &record.data).unwrap();
+    for (kind, bytes) in &client_objects {
+        repo.put_object_sync(kind, bytes).unwrap();
     }
     repo.land(&three.id().hex());
     assert_eq!(repo.files("main")["f"], b"3");

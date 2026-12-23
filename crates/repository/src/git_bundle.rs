@@ -19,11 +19,12 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::settings::UserSettings;
 use prost::Message as _;
 
+use jj_tandem_jj::git_object::{self, Kind};
 use jj_tandem_jj::{proto_convert, protos};
 
 use super::{
-    storage_v2, FaultPoints, HostResources, ImportLocalGitSummary, InvalidRequest, Repository,
-    RAW_GIT_COMMIT_MAGIC,
+    storage_v2, to_hex, FaultPoints, HostResources, ImportLocalGitSummary, InvalidRequest,
+    Repository,
 };
 
 impl Repository {
@@ -202,9 +203,25 @@ impl Repository {
             .load_repo(self.repo_loader.settings(), &export_dir.join(".jj/repo"))
             .context("load temporary Git export repository")?;
         let export_backend = export_loader.store().backend();
+        let source_git = self.git_backend()?;
         let export_git_backend = export_backend
             .downcast_ref::<jj_lib::git_backend::GitBackend>()
             .context("temporary export backend is not a Git backend")?;
+
+        // The exact bytes, which jj may not write again. Only an object in jj's
+        // own form can be without a local copy after it was read.
+        let copy_raw = |kind, id: &[u8]| -> Result<bool> {
+            let Some(raw) = storage_v2::local_git_object(source_git, kind, id) else {
+                return Ok(false);
+            };
+            let written = git_object::write_raw(&export_git_backend.git_repo(), kind, &raw)?;
+            anyhow::ensure!(
+                written.as_bytes() == id,
+                "exported {kind} {} hashed as {written}",
+                to_hex(id)
+            );
+            Ok(true)
+        };
 
         let commits = self.collect_commits_topological(
             target_refs.iter().map(|(_, id)| id.clone()),
@@ -278,6 +295,9 @@ impl Repository {
                         TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => {}
                     }
                 }
+                if copy_raw(Kind::Tree, tree_id.as_bytes())? {
+                    continue;
+                }
                 let written_tree =
                     pollster::block_on(export_backend.write_tree(RepoPath::root(), &tree))
                         .map_err(|e| anyhow!("write tree {} to export repo: {e}", tree_id.hex()))?;
@@ -289,23 +309,10 @@ impl Repository {
                 );
             }
 
-            let raw_bytes = self
-                .catalog
-                .fetch(storage_v2::KIND_COMMIT, commit_id.as_bytes())
-                .with_context(|| format!("fetch commit {} from segment catalog", commit_id.hex()))?
-                .and_then(|bytes| bytes.strip_prefix(RAW_GIT_COMMIT_MAGIC).map(|s| s.to_vec()))
-                .or_else(|| self.raw_git_commit_bytes(commit_id).ok());
-
-            if let Some(raw) = raw_bytes {
-                let written = Self::write_raw_git_commit(export_git_backend, &raw)
-                    .with_context(|| format!("write raw Git commit {}", commit_id.hex()))?;
-                anyhow::ensure!(
-                    written == commit_id.as_bytes(),
-                    "exported raw commit {} hashed as {}",
-                    commit_id.hex(),
-                    super::to_hex(&written)
-                );
-            } else {
+            // With a conflict, the commit names a Git tree that only jj knows
+            // how to make. To write the commit makes that tree too.
+            let copied = copy_raw(Kind::Commit, commit_id.as_bytes())?;
+            if !copied || !commit.tree_ids().is_resolved() {
                 let commit_bytes = self
                     .get_object_sync("commit", commit_id.as_bytes())
                     .with_context(|| format!("read commit {} for export", commit_id.hex()))?;
@@ -317,7 +324,7 @@ impl Repository {
                 )
                 .map_err(|e| anyhow!("write commit {} to export repo: {e}", commit_id.hex()))?;
                 anyhow::ensure!(
-                    written_id == *commit_id,
+                    copied || written_id == *commit_id,
                     "exported commit {} hashed as {}",
                     commit_id.hex(),
                     written_id.hex()

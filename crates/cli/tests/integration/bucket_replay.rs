@@ -445,7 +445,7 @@ fn up_on_an_empty_directory_materializes_and_serves() {
 /// How many WAL entries a boot pulled out of the bucket.
 fn replayed_entries(log: &Path) -> usize {
     let text = std::fs::read_to_string(log).expect("read server log");
-    text.matches("replaying a WAL entry").count()
+    text.matches("reading a WAL entry").count()
 }
 
 /// Replay is a gap-filler, not a rebuild. A warm boot — the same disk, nothing

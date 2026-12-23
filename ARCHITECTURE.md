@@ -90,12 +90,82 @@ The bucket stores compressed history segments, periodic checkpoints, and
 trailing write-ahead entries. Changes are persisted to the bucket before being
 acknowledged; the bounded local NVMe cache only accelerates reads.
 
-An operation that the server makes itself, such as a land, publishes only the
-objects it collected; a failed one leaves nothing behind. Client uploads wait in
-a separate buffer for their publish.
+One rule protects every publish: before the index names a head, the bucket holds
+every object that the head reaches. Uploads, saves, imports, lands, merges, and
+bookmark changes all go through the same step
+(`crates/repository/src/restorable.rs`), and `publish_index` accepts only its
+result.
+
+- The step walks from the new operations to the commits that the bucket is known
+  to hold, and writes the difference. Each operation gets one entry with the
+  objects that the bucket does not have, so it can depend on the entries of its
+  ancestors and of the other indexed heads.
+- "Known to hold" means the checkpoint, or the entries of operations that the
+  index names. A file on the local disk or an entry that no indexed operation
+  reaches is not evidence. After opening, the first publish reads the entries
+  after the checkpoint once.
+- Data goes to the bucket and does not leave it. A compaction removes only
+  entries whose contents are in a segment. `jj op abandon` makes operations
+  invisible, but does not remove their data.
+- An upload is not durable. It waits on the local disk for its publish. If an
+  object of a publish cannot be found, the publish fails with HTTP 422, names
+  the object, and changes no head. The same command uploads it again.
+- Objects that do not fit in one entry continue in further operations with the
+  same view, on top of the published one. The last one becomes the head. One
+  object that does not fit in an entry is refused.
+- An object is stored in a form that comes back with the same ID. For a Git
+  commit or tree that jj would write differently, for example with headers or
+  old file modes that jj does not keep, that is its raw bytes. An object that
+  could only come back under another ID is refused, and so is a tree with a
+  submodule or with the same name twice.
+- One check decides if a stored record is good: it replays to its ID
+  (`crates/repository/src/record.rs`). Publishes, shards, compactions and cold
+  starts all use it. A record that fails it counts as absent. If the local disk
+  has the object, the next publish writes it again in a new entry. A cold start
+  uses a good record from any later entry or segment.
+- A workspace snapshot is a commit that no operation names. Before its pointer
+  is written, it and each commit below it that the bucket cannot restore yet have
+  a shard in the bucket (`crates/repository/src/shards.rs`), or the snapshot
+  fails with HTTP 422. A shard with a bad record is written again. A workspace
+  whose shards are lost or damaged fails alone: the server logs an
+  error, opens the repository, and compacts it without that workspace.
+- Buckets that a release up to v0.5.0 wrote stay readable, but are looser. An
+  entry holds whatever was uploaded since the previous publish, so an object can
+  be in the entry of an unrelated operation, or in none. Checkpoints do not say
+  which objects are incomplete. Objects of indexed operations can thus
+  be missing: the next publish writes those that the local disk still has. For
+  the others the server logs a warning, and refuses only new commits that need
+  them. A compaction fails while a commit below a head of a view needs one of
+  them, until a client uploads it.
+- Those releases also stored trees with old file modes, and some Git commits, in
+  jj's form. jj can read such a record, but it does not replay to its ID.
+  "Packed" is thus not enough: a checkpoint lists these objects, and a checkpoint
+  without the list is scanned once. The next publish or snapshot writes the
+  originals that the local disk still has. If nobody has the original, commits
+  can still use the tree. Only what cannot replay without it is refused: a
+  conflicted commit that has the tree as its first side, and a commit in Git's
+  form above such a commit.
+
+A second rule protects the heads: no publish starts from local heads that are
+behind the bucket (`crates/repository/src/publish.rs`). From each index write
+until its result is applied here, the repository counts as behind. If a local
+step fails, or the index write gives no answer, the caller gets an error although
+the publish may be committed. The next publish of any kind, compaction, or a
+background repair then applies the index of the bucket again, with the newest
+checkpoint if another host has compacted. While that is not possible, this
+repository answers reads and refuses writes with HTTP 503; other repositories are
+not affected. An index that is lost or has gone back to an older version blocks
+writes until the server opens the repository again: after a restart, or after it
+closed the repository because nobody used it.
+
+A head goes away only in favour of its child: a publish replaces the parents of
+its operation, whatever the client asks. A repeated publish of an operation below
+the heads changes nothing and gets the present heads.
 
 On a cold start with an empty disk, the forge installs the latest checkpoint
-and replays only newer entries (or full history without a checkpoint).
+and replays only newer entries (or full history without a checkpoint). It gives
+all operations of the checkpoint one common jj index, so that a later operation
+does not read history again that an old release may have lost.
 [Automatic maintenance](docs/operations.md#storage-administration) runs hourly
 by default. Like a manual `td repo compact --gc`, it packs reachable data into
 fresh segments and makes the checkpoint manifest durable before sweeping
