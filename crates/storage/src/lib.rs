@@ -208,6 +208,9 @@ const STALE_ETAG: &str = "\"tandem-deliberately-stale-etag\"";
 /// Config is not evidence: a store that silently ignores `If-Match` would let
 /// a lost update through unnoticed, so the probe writes a canary, then asserts
 /// that a stale etag is rejected and a fresh one is accepted.
+///
+/// An error proves nothing about the bucket. A caller must not read it as
+/// "unsupported": that would switch off the protection against a second host.
 pub fn probe_conditional_put(store: &dyn ObjectStore) -> Result<bool> {
     let etag = store
         .put_overwrite(PROBE_KEY, b"tandem conditional put probe\n")

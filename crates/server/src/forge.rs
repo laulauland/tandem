@@ -134,17 +134,8 @@ impl ForgeServer {
         let resources = HostResources::default();
         let bucket = jj_tandem_storage::open(&bucket_spec, &resources.metrics)
             .with_context(|| format!("open forge bucket {bucket_spec}"))?;
-        let conditional_put = match jj_tandem_storage::probe_conditional_put(bucket.as_ref()) {
-            Ok(supported) => supported,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    bucket = %bucket.describe(),
-                    "conditional-put probe failed; using unconditional catalog writes"
-                );
-                false
-            }
-        };
+        let conditional_put = jj_tandem_storage::probe_conditional_put(bucket.as_ref())
+            .with_context(|| format!("probe forge bucket {}", bucket.describe()))?;
         if !conditional_put {
             tracing::warn!(
                 bucket = %bucket.describe(),
@@ -3254,6 +3245,29 @@ mod tests {
         assert!(server.mark_ready("pending", current_id).unwrap());
         assert!(server.mark_ready("pending", current_id).unwrap());
         assert!(!server.mark_ready("pending", &old_id).unwrap());
+    }
+
+    /// A bucket that cannot answer the probe is not a bucket without
+    /// conditional writes.
+    #[test]
+    fn a_forge_does_not_start_when_the_conditional_write_probe_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        let start = || {
+            ForgeServer::new(
+                dir.path().join("cache"),
+                bucket.to_string_lossy().to_string(),
+                AuthMode::None,
+            )
+        };
+        // A directory in the place of the probe object makes the write fail.
+        let object = bucket.join("_tandem/conditional-put-probe");
+        std::fs::create_dir_all(&object).unwrap();
+        let error = start().err().expect("the probe cannot succeed");
+        assert!(error.to_string().contains("probe forge bucket"), "{error}");
+
+        std::fs::remove_dir(&object).unwrap();
+        assert!(start().unwrap().conditional_put);
     }
 
     #[test]

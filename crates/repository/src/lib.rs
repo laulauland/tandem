@@ -632,17 +632,8 @@ impl Repository {
                 .context("open repo-local bucket")?,
         };
 
-        let bucket_conditional_put = match object_store::probe_conditional_put(bucket.as_ref()) {
-            Ok(supported) => supported,
-            Err(err) => {
-                tracing::warn!(
-                    bucket = %bucket.describe(),
-                    error = %err,
-                    "conditional-put probe failed; assuming unsupported"
-                );
-                false
-            }
-        };
+        let bucket_conditional_put = object_store::probe_conditional_put(bucket.as_ref())
+            .with_context(|| format!("probe bucket {}", bucket.describe()))?;
         tracing::info!(
             bucket = %bucket.describe(),
             backend = bucket.backend_name(),
@@ -2008,6 +1999,26 @@ mod tests {
         assert!(
             validate_operation_publish_size(&vec![0; MAX_OPERATION_BYTES + 1], &operation).is_err()
         );
+    }
+
+    #[test]
+    fn a_repository_does_not_open_when_the_conditional_write_probe_fails() {
+        let dir = TestTempDir::new("probe-failure");
+        let bucket = dir.path().join("bucket");
+        // A directory in the place of the probe object makes the write fail.
+        let object = bucket.join("_tandem/conditional-put-probe");
+        fs::create_dir_all(&object).unwrap();
+        let settings = jj_lib::settings::UserSettings::from_config_and_home_dir(
+            jj_lib::config::StackedConfig::with_defaults(),
+            None,
+        )
+        .unwrap();
+        let open = || Repository::new(&settings, dir.path().join("repo"), bucket.to_str());
+        let error = open().err().expect("the probe cannot succeed");
+        assert!(error.to_string().contains("probe bucket"), "{error}");
+
+        fs::remove_dir(&object).unwrap();
+        assert!(open().unwrap().bucket_conditional_put);
     }
 
     /// A head id that will not parse is dropped, not sent as an empty id.
