@@ -166,6 +166,19 @@ impl FaultPoints {
         self.wal_gate.1.notify_all();
     }
 
+    /// Release the held WAL write and hold the one after it. In two calls, the
+    /// next write could pass between them.
+    pub fn release_wal_write_and_hold_next(&self) {
+        let mut gate = self.wal_gate.0.lock().unwrap();
+        assert!(gate.entered, "no WAL write is held");
+        gate.armed = true;
+        gate.released = true;
+        self.wal_gate.1.notify_all();
+        while gate.released {
+            gate = self.wal_gate.1.wait(gate).unwrap();
+        }
+    }
+
     pub(super) fn hold_wal_write_if_armed(&self) {
         let mut gate = self.wal_gate.0.lock().unwrap();
         if !gate.armed {
@@ -178,6 +191,7 @@ impl FaultPoints {
             gate = self.wal_gate.1.wait(gate).unwrap();
         }
         gate.entered = false;
+        gate.released = false;
         self.wal_gate.1.notify_all();
     }
 

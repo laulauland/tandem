@@ -46,9 +46,10 @@ fn a_publish_that_is_overtaken_each_time_is_a_conflict() {
             other.catch_up().unwrap();
             let (_, rev) = save_note(&other, &start, 1 + turn, &theirs);
             revs.push((rev, b"theirs".to_vec()));
-            faults.release_wal_write();
             if turn < MAX_PLANS as u8 {
-                faults.hold_next_wal_write();
+                faults.release_wal_write_and_hold_next();
+            } else {
+                faults.release_wal_write();
             }
         }
         publish.join().unwrap()

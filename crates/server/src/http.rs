@@ -1698,11 +1698,19 @@ mod admission_tests {
         (directory, router(Arc::new(server)))
     }
 
-    /// With a bucket of its own, and under these faults.
     fn faulty_router(
         bodies: crate::BodyAdmission,
         faults: &Arc<jj_tandem_repository::FaultPoints>,
     ) -> (tempfile::TempDir, Router) {
+        let (directory, server) = faulty_server(bodies, faults);
+        (directory, router(server))
+    }
+
+    /// With a bucket of its own, and under these faults.
+    fn faulty_server(
+        bodies: crate::BodyAdmission,
+        faults: &Arc<jj_tandem_repository::FaultPoints>,
+    ) -> (tempfile::TempDir, Arc<Server>) {
         let directory = tempfile::tempdir().unwrap();
         let bucket = directory.path().join("bucket");
         let server = super::super::Server::new_with_faults_and_budget(
@@ -1715,7 +1723,7 @@ mod admission_tests {
         )
         .unwrap();
         server.durably_initialize().unwrap();
-        (directory, router(Arc::new(server)))
+        (directory, Arc::new(server))
     }
 
     async fn publish_child(router: Router, description: &str) -> StatusCode {
@@ -2424,11 +2432,15 @@ mod admission_tests {
         let refusal = loop {
             let (request, mut entered, release) = gated_request("/api/bookmarks/b");
             let router = router.clone();
-            waiting.spawn(async move { router.oneshot(request).await.unwrap() });
+            waiting.spawn(async move {
+                let answer = router.oneshot(request).await.unwrap();
+                (answer, entered.try_recv().is_ok())
+            });
             releases.push(release);
+            // The refused one is not always the one that was sent last.
             if releases.len() > share {
-                let refusal = waiting.join_next().await.unwrap().unwrap();
-                assert!(entered.try_recv().is_err());
+                let (refusal, was_read) = waiting.join_next().await.unwrap().unwrap();
+                assert!(!was_read);
                 break refusal;
             }
         };
@@ -2566,7 +2578,8 @@ mod admission_tests {
     async fn saves_that_wait_for_a_land_delay_no_other_repository() {
         let bodies = crate::BodyAdmission::default();
         let faults = jj_tandem_repository::FaultPoints::inert();
-        let (_slow_directory, slow) = faulty_router(bodies.clone(), &faults);
+        let (_slow_directory, slow_server) = faulty_server(bodies.clone(), &faults);
+        let slow = router(Arc::clone(&slow_server));
         let (_directory, other) = test_router(bodies);
         let send = |path: &str, body: &'static str| {
             let (entered, was_read) = tokio::sync::oneshot::channel();
@@ -2587,10 +2600,17 @@ mod admission_tests {
         let second = r#"{"description":"e","changes":[{"path":"b","action":"upsert","contentBase64":"Yg=="}]}"#;
         assert_eq!(save(first).0.await, StatusCode::OK);
         let held = hold_a_publish(&slow, &faults).await;
+        let (land, _) = send("/api/land", r#"{"source":"workspace:w1"}"#);
+        let land = tokio::spawn(land);
+        // A land in the queue has the lock. One whose body was read may not have
+        // it yet, and a save that comes first ends and gives its memory back.
+        let queued = "tandem_publish_queued{repository=\"single\"} 1\n";
+        let metrics = slow_server.repository.metrics();
+        while !metrics.render(slow_server.sample(true)).contains(queued) {
+            assert!(!land.is_finished(), "the land does not wait");
+            tokio::task::yield_now().await;
+        }
         let mut work = tokio::task::JoinSet::new();
-        let (land, was_read) = send("/api/land", r#"{"source":"workspace:w1"}"#);
-        work.spawn(land);
-        was_read.await.unwrap();
         for _ in 0..2 {
             let (save, was_read) = save(second);
             work.spawn(save);
@@ -2602,7 +2622,9 @@ mod admission_tests {
         let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
         let is_last_read = last_was_read.try_recv().is_ok();
         faults.release_wal_write();
-        work.join_all().await;
+        let saves = work.join_all().await;
+        assert_eq!(saves, [StatusCode::OK; 3]);
+        assert_eq!(land.await.unwrap(), StatusCode::OK);
         assert_eq!(held.await.unwrap(), StatusCode::OK);
         assert_eq!(answer, Ok(StatusCode::OK));
         assert!(!is_last_read, "the memory of the repository is full");
