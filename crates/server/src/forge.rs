@@ -3218,7 +3218,8 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if record(server, "cancel-me").is_none() {
+            // The task frees the gate after its last write to the catalog.
+            if record(server, "cancel-me").is_none() && !gate.state.lock().unwrap().exclusive {
                 break;
             }
             assert!(
@@ -3227,7 +3228,6 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(!gate.state.lock().unwrap().exclusive);
         assert_eq!(gate.state.lock().unwrap().active_users, 0);
         assert!(!server.repo_cache_dir(&storage).exists());
     }
