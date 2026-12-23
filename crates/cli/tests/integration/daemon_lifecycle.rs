@@ -145,6 +145,22 @@ fn a_signal_does_not_undo_the_work_before_it() {
     wait_for_exit(&mut server, Duration::from_secs(10), "final SIGTERM");
 }
 
+/// A failed test does not stop its server.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_server_does_not_outlive_its_test() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = (tmp.path().join("forge"), common::isolated_home(tmp.path()));
+    let failed_test = std::thread::spawn(move || {
+        let addr = common::free_addr();
+        let mut server = common::spawn_forge_server(&repo, &addr, &[], &[], &home);
+        common::wait_for_forge_server(&addr, &mut server);
+        server
+    });
+    let mut server = failed_test.join().unwrap();
+    wait_for_exit(&mut server, Duration::from_secs(10), "the server of a test");
+}
+
 /// Only after a clean stop can the next server trust the caches on a new boot.
 #[test]
 #[cfg(target_os = "linux")]
@@ -182,7 +198,8 @@ fn a_forge_notes_a_clean_stop_in_its_caches() {
         assert!(writer().is_object());
 
         signal(&forge, sig);
-        wait_for_exit(&mut forge, Duration::from_secs(10), "a forge");
+        // The stop flushes the whole file system, also the data of other programs.
+        wait_for_exit(&mut forge, Duration::from_secs(60), "a forge");
         assert_eq!(writer().is_null(), clean);
     }
 }

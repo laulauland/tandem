@@ -64,6 +64,11 @@ fn up_status_down() {
     let parsed: serde_json::Value = serde_json::from_str(json_str.trim())
         .unwrap_or_else(|e| panic!("invalid JSON: {e}\nraw: {json_str}"));
     assert_eq!(parsed["running"], true);
+    let args = ["server", "status", "--control-socket", sock_str];
+    let status_out = common::run_tandem_in(tmp.path(), &args, &home);
+    common::assert_ok(&status_out, "tandem status as text");
+    let text = common::stdout_str(&status_out);
+    assert!(text.contains("Role:     active\n"), "{text}");
 
     // tandem down
     let down_out =

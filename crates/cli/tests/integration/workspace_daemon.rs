@@ -87,7 +87,7 @@ impl DaemonProcess {
             .stderr(Stdio::piped());
         common::isolate_env(&mut cmd, home);
         cmd.envs(env.iter().copied());
-        let mut child = cmd.spawn().expect("spawn tandem daemon");
+        let mut child = common::spawn_with_test(&mut cmd);
 
         let mut daemon = Self {
             out: Lines::from(child.stdout.take().expect("daemon stdout")),

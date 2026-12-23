@@ -20,6 +20,7 @@ mod cache_mark;
 mod cache_root;
 mod directory;
 mod disk;
+pub mod guard;
 mod measured;
 pub mod metrics;
 pub mod nvme_cache;
@@ -38,6 +39,7 @@ use std::sync::Arc;
 pub use cache_mark::{enter_cache, mark_clean_stop, UntrustedCache, CACHE_MARK};
 pub use cache_root::hold_cache_root;
 pub use directory::{sync_dir, FsObjectStore};
+use guard::Guard;
 use metrics::Metrics;
 
 // ─── Trait ────────────────────────────────────────────────────────────────────
@@ -140,22 +142,24 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
 ///   * `/path/to/dir` or `file:///path/to/dir` — a directory as a bucket
 ///   * `s3://<bucket>[/<prefix>][?endpoint=..&region=..&anonymous=true]`
 ///
-/// Every call through the returned store is reported to `metrics`.
-pub fn open(spec: &str, metrics: &Metrics) -> Result<Arc<dyn ObjectStore>> {
+/// Every call through the returned store is reported to `metrics`, and is sent
+/// only while `guard` is open. A guard with a deadline is for a server that has, or
+/// wants, the lease in this bucket: it does not create the bucket.
+pub fn open(spec: &str, metrics: &Metrics, guard: &Guard) -> Result<Arc<dyn ObjectStore>> {
     let spec = spec.trim();
     if spec.is_empty() {
         bail!("empty bucket specification");
     }
     let inner = if let Some(rest) = spec.strip_prefix("s3://") {
-        open_s3(rest)
+        open_s3(rest, guard)
     } else if let Some(rest) = spec.strip_prefix("file://") {
-        open_filesystem(Path::new(rest))
+        open_filesystem(Path::new(rest), guard)
     } else if spec.contains("://") {
         bail!("unsupported bucket scheme: {spec}");
     } else {
-        open_filesystem(Path::new(spec))
+        open_filesystem(Path::new(spec), guard)
     }?;
-    Ok(measured::wrap(inner, repository_of(spec), metrics))
+    Ok(measured::wrap(inner, repository_of(spec), metrics, guard))
 }
 
 /// The repository that a forge keeps at `<root>/repos/<name>`, for the logs.
@@ -168,22 +172,28 @@ fn repository_of(spec: &str) -> Option<String> {
 }
 
 #[cfg(feature = "s3")]
-fn open_s3(rest: &str) -> Result<Arc<dyn ObjectStore>> {
-    Ok(Arc::new(S3ObjectStore::open(rest)?))
+fn open_s3(rest: &str, guard: &Guard) -> Result<Arc<dyn ObjectStore>> {
+    Ok(Arc::new(S3ObjectStore::open(rest, guard)?))
 }
 
 #[cfg(not(feature = "s3"))]
-fn open_s3(_rest: &str) -> Result<Arc<dyn ObjectStore>> {
+fn open_s3(_rest: &str, _guard: &Guard) -> Result<Arc<dyn ObjectStore>> {
     bail!("S3 bucket support is not enabled in this build")
 }
 
-fn open_filesystem(root: &Path) -> Result<Arc<dyn ObjectStore>> {
-    Ok(Arc::new(FsObjectStore::open(root)?))
+fn open_filesystem(root: &Path, guard: &Guard) -> Result<Arc<dyn ObjectStore>> {
+    let opened = match guard.time_left() {
+        Some(_) => FsObjectStore::open_existing(root),
+        None => FsObjectStore::open(root),
+    };
+    Ok(Arc::new(opened.context(BucketUnavailable)?))
 }
 
 /// The directory bucket of a server that has no `--bucket` argument.
 pub fn open_directory(root: &Path, metrics: &Metrics) -> Result<Arc<dyn ObjectStore>> {
-    Ok(measured::wrap(open_filesystem(root)?, None, metrics))
+    let guard = Guard::default();
+    let inner = open_filesystem(root, &guard)?;
+    Ok(measured::wrap(inner, None, metrics, &guard))
 }
 
 /// The object that [`check_access`] writes and reads back. No other code uses
@@ -323,6 +333,7 @@ pub struct S3ObjectStore {
     runtime: Option<tokio::runtime::Runtime>,
     prefix: String,
     description: String,
+    guard: Guard,
 }
 
 /// Shut the private runtime down without waiting for it.
@@ -424,7 +435,7 @@ fn parse_bool(value: &str) -> Result<bool> {
 
 #[cfg(feature = "s3")]
 impl S3ObjectStore {
-    fn open(rest: &str) -> Result<Self> {
+    fn open(rest: &str, guard: &Guard) -> Result<Self> {
         let spec = parse_s3_spec(rest)?;
 
         let mut builder = object_store::aws::AmazonS3Builder::from_env()
@@ -469,6 +480,7 @@ impl S3ObjectStore {
             runtime: Some(runtime),
             prefix: spec.prefix,
             description,
+            guard: guard.clone(),
         })
     }
 
@@ -480,16 +492,26 @@ impl S3ObjectStore {
         )))
     }
 
-    /// Run a future on the private runtime and block until it finishes.
+    /// Run a request on the private runtime and block until it finishes, or
+    /// until the guard closes.
     ///
     /// `std::sync::mpsc::Receiver::recv` is used on purpose: tokio's blocking
     /// receivers panic when called from inside a runtime, and the server's
     /// publish path always is.
-    fn block_on<F, T>(&self, future: F) -> T
+    fn block_on<F, T>(&self, request: F) -> object_store::Result<T>
     where
-        F: std::future::Future<Output = T> + Send + 'static,
+        F: std::future::Future<Output = object_store::Result<T>> + Send + 'static,
         T: Send + 'static,
     {
+        let guard = self.guard.clone();
+        let request = async move {
+            guard.run(request).await.unwrap_or_else(|closed| {
+                Err(object_store::Error::Generic {
+                    store: "tandem",
+                    source: closed.into(),
+                })
+            })
+        };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let runtime = self
             .runtime
@@ -498,7 +520,7 @@ impl S3ObjectStore {
         use tracing::{instrument::WithSubscriber, Instrument};
         runtime.spawn(
             async move {
-                let _ = tx.send(http_trace::observe(future).await);
+                let _ = tx.send(http_trace::observe(request).await);
             }
             .instrument(tracing::Span::current())
             .with_current_subscriber(),
@@ -718,7 +740,7 @@ mod tests {
         });
         with_http_trace(|| {
             let spec = format!("missing?endpoint=http://{address}&anonymous=true");
-            let store = S3ObjectStore::open(&spec).unwrap();
+            let store = S3ObjectStore::open(&spec, &Guard::default()).unwrap();
             assert_eq!(store.get(READY_KEY).unwrap(), None);
             assert_eq!(
                 check_access(&store).unwrap_err().reason,
@@ -764,7 +786,7 @@ mod tests {
         });
         with_http_trace(|| {
             let spec = format!("test/prefix?endpoint=http://{address}&anonymous=true");
-            let store = S3ObjectStore::open(&spec).unwrap();
+            let store = S3ObjectStore::open(&spec, &Guard::default()).unwrap();
             let keys = ["wal/a".to_string(), "wal/b".to_string()];
             store.delete_all(&keys).unwrap();
             let error = store.delete_all(&keys).unwrap_err();
@@ -816,9 +838,10 @@ mod tests {
             methods
         });
         let output = with_http_trace(|| {
-            let store = S3ObjectStore::open(&format!(
-                "test/prefix?endpoint=http://{address}&anonymous=true"
-            ))
+            let store = S3ObjectStore::open(
+                &format!("test/prefix?endpoint=http://{address}&anonymous=true"),
+                &Guard::default(),
+            )
             .unwrap();
             assert_eq!(
                 store.compare_and_put("index/heads", b"one", None).unwrap(),
@@ -1166,7 +1189,7 @@ mod tests {
             eprintln!("skipping: set TANDEM_TEST_S3_BUCKET to run the S3 backend test");
             return;
         };
-        let store = open(&spec, &Metrics::default()).expect("open S3 bucket");
+        let store = open(&spec, &Metrics::default(), &Guard::default()).expect("open S3 bucket");
         assert_eq!(store.backend_name(), "s3");
         let salt = format!(
             "s3-{}",
@@ -1195,6 +1218,7 @@ mod tests {
             let store = open(
                 "s3://tandem-drop-probe?endpoint=http://127.0.0.1:1&anonymous=true",
                 &Metrics::default(),
+                &Guard::default(),
             )
             .expect("open S3 bucket");
             drop(store);

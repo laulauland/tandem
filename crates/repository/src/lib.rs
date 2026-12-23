@@ -89,6 +89,7 @@ pub use jj_tandem_jj::protos;
 use jj_tandem_jj::{ids, proto_convert};
 use jj_tandem_protocol::forge::ForgeEvent;
 use jj_tandem_protocol::hex::{from_hex, to_hex};
+use jj_tandem_storage::guard::Guard;
 use jj_tandem_storage::metrics::Metrics;
 use jj_tandem_storage::{self as object_store, AccessFailure, ObjectStore};
 use jj_tandem_wal::RecordKind;
@@ -112,6 +113,8 @@ pub struct HostResources {
     /// Woken when a repository has a compaction due. See
     /// [`Repository::is_compaction_due`].
     pub compaction_due: Arc<tokio::sync::Notify>,
+    /// Until when this host may use the bucket.
+    pub guard: Guard,
 }
 
 /// What the directory of a repository on the host is.
@@ -135,6 +138,7 @@ impl HostResources {
             metrics: Metrics::default(),
             directory,
             compaction_due: Arc::default(),
+            guard: Guard::default(),
         }
     }
 }
@@ -597,6 +601,10 @@ impl Repository {
         &self.host.metrics
     }
 
+    pub fn guard(&self) -> &Guard {
+        &self.host.guard
+    }
+
     pub fn staging_budget(&self) -> &StagingBudget {
         &self.host.staging_budget
     }
@@ -825,7 +833,7 @@ impl Repository {
         }
 
         let bucket = match bucket_spec {
-            Some(spec) => object_store::open(spec, &host.metrics)
+            Some(spec) => object_store::open(spec, &host.metrics, &host.guard)
                 .with_context(|| format!("open bucket {spec}"))?,
             None => object_store::open_directory(&tandem_dir.join("bucket"), &host.metrics)
                 .context("open repo-local bucket")?,

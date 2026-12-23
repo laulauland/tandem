@@ -6,7 +6,7 @@
 //! authority. A scraper without an identity uses the optional monitoring
 //! listener, which the operator must turn on.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,14 +18,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use jj_tandem_protocol::wire;
-use jj_tandem_repository::Repository;
+use jj_tandem_repository::{HostResources, Repository};
+use jj_tandem_storage::guard::Guard;
 use jj_tandem_storage::metrics::{HostSample, Metrics, CONTENT_TYPE};
 use jj_tandem_storage::AccessFailure;
 use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 
 use crate::auth::{self, AuthMode};
 use crate::forge::{self, ForgeServer};
-use crate::readiness::{readiness, HostStatus, Role, PROBE_INTERVAL};
+use crate::readiness::{readiness, HostStatus, Readiness, Role, PROBE_INTERVAL};
 use crate::Server;
 
 /// How long one probe may take. It is shorter than [`PROBE_INTERVAL`], so a slow
@@ -71,13 +72,6 @@ impl Host {
         }
     }
 
-    fn auth_mode(&self) -> &AuthMode {
-        match self {
-            Self::Forge(forge) => forge.auth_mode(),
-            Self::Single(server) => &server.auth_mode,
-        }
-    }
-
     fn sample(&self, ready: bool) -> HostSample {
         match self {
             Self::Forge(forge) => forge.sample(ready),
@@ -116,10 +110,14 @@ impl Host {
     }
 }
 
-/// The monitoring side of one running host.
+/// The monitoring side of one process, also before it has a host.
 #[derive(Clone)]
 pub(crate) struct Ops {
-    host: Host,
+    /// Empty while another server is the active one.
+    host: Arc<OnceLock<Host>>,
+    guard: Guard,
+    metrics: Metrics,
+    auth_mode: AuthMode,
     status: watch::Sender<HostStatus>,
     probe_threads: Arc<Semaphore>,
     /// Held by the running repair, with the repository that it tried last.
@@ -127,13 +125,54 @@ pub(crate) struct Ops {
 }
 
 impl Ops {
-    pub(crate) fn new(host: Host) -> Self {
+    pub(crate) fn new(resources: &HostResources, auth_mode: AuthMode) -> Self {
         Self {
-            host,
-            status: watch::Sender::new(HostStatus::starting(Role::Active)),
+            host: Arc::default(),
+            guard: resources.guard.clone(),
+            metrics: resources.metrics.clone(),
+            auth_mode,
+            status: watch::Sender::new(HostStatus::starting(Role::Standby)),
             probe_threads: Arc::new(Semaphore::new(MAX_PROBE_THREADS)),
             repair: Arc::default(),
         }
+    }
+
+    /// This server has the lease and opens its host.
+    pub(crate) fn opening(&self) {
+        self.set_role(Role::Opening);
+    }
+
+    /// This server is the active one, with this host.
+    pub(crate) fn open(&self, host: Host) {
+        assert!(self.host.set(host).is_ok(), "a process opens one host");
+        self.set_role(Role::Active);
+    }
+
+    /// This server lost the lease. Another one can be the active one.
+    pub(crate) fn fence(&self) {
+        self.set_role(Role::Fenced);
+    }
+
+    fn host(&self) -> &Host {
+        self.host.get().expect("this server is active")
+    }
+
+    /// The role of this server, for its operator.
+    pub(crate) fn role(&self) -> Role {
+        self.readiness().role
+    }
+
+    fn set_role(&self, role: Role) {
+        self.status.send_modify(|status| status.role = role);
+    }
+
+    fn readiness(&self) -> Readiness {
+        let mut status = *self.status.borrow();
+        // The deadline can pass before anybody had the time to notice it.
+        if matches!(status.role, Role::Opening | Role::Active) && !self.guard.is_open() {
+            status.role = Role::Fenced;
+        }
+        readiness(&status, Instant::now())
     }
 
     /// The main listener: `api` plus the monitoring endpoints, with every
@@ -148,10 +187,7 @@ impl Ops {
             )
             .route_layer(from_fn(tag_route))
             .fallback_service(api)
-            .layer(from_fn_with_state(
-                self.host.metrics().clone(),
-                record_request,
-            ))
+            .layer(from_fn_with_state(self.metrics.clone(), record_request))
     }
 
     /// The monitoring listener: only the endpoints, for anybody who can
@@ -176,16 +212,16 @@ impl Ops {
             .with_state(self.clone())
     }
 
-    /// Probe the bucket until the process ends.
+    /// Probe the bucket of the host until the process ends.
     pub(crate) async fn watch_bucket(self) {
         let mut interval = tokio::time::interval(PROBE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            for (_, repository) in self.host.open_repositories() {
+            for (_, repository) in self.host().open_repositories() {
                 repository.report_slow_step();
             }
-            self.host.prune_writer_claims();
+            self.host().prune_writer_claims();
             self.probe_bucket().await;
             if self.status.borrow().last_failure.is_none() {
                 self.repair_repositories();
@@ -194,7 +230,7 @@ impl Ops {
     }
 
     async fn probe_bucket(&self) {
-        let host = self.host.clone();
+        let host = self.host().clone();
         self.probe(PROBE_DEADLINE, move || host.check_bucket())
             .await;
     }
@@ -203,7 +239,7 @@ impl Ops {
     /// nothing about the host, so nobody waits for it: a repository that hangs
     /// keeps only this work from the others, and their next publish does it too.
     fn repair_repositories(&self) -> Option<JoinHandle<usize>> {
-        let behind = self.host.repositories_behind();
+        let behind = self.host().repositories_behind();
         if behind.is_empty() {
             return None;
         }
@@ -217,7 +253,7 @@ impl Ops {
         std::thread::Builder::new()
             .name("repository-repair".into())
             .spawn({
-                let host = self.host.clone();
+                let host = self.host().clone();
                 move || repair_until(&host, Instant::now() + REPAIR_TIME, &mut last_tried, behind)
             })
             .inspect_err(|error| tracing::error!(%error, "cannot start the repair thread"))
@@ -231,7 +267,7 @@ impl Ops {
     ) {
         let started = Instant::now();
         let result = on_own_thread(&self.probe_threads, deadline, check).await;
-        let was_ready = readiness(&self.status.borrow(), Instant::now()).ready;
+        let was_ready = self.readiness().ready;
         match result {
             Ok(()) => {
                 self.status
@@ -322,7 +358,7 @@ pub(crate) async fn health() -> &'static str {
 }
 
 async fn ready(State(ops): State<Ops>) -> Response {
-    let answer = readiness(&ops.status.borrow(), Instant::now());
+    let answer = ops.readiness();
     let status = if answer.ready {
         StatusCode::OK
     } else {
@@ -332,16 +368,19 @@ async fn ready(State(ops): State<Ops>) -> Response {
 }
 
 async fn metrics(State(ops): State<Ops>) -> Response {
-    let ready = readiness(&ops.status.borrow(), Instant::now()).ready;
-    let page = ops.host.metrics().render(ops.host.sample(ready));
+    let ready = ops.readiness().ready;
+    let host = ops.host.get();
+    let page = ops.metrics.render(HostSample {
+        lease_left: ops.guard.time_left(),
+        ..host.map(|host| host.sample(ready)).unwrap_or_default()
+    });
     ([(header::CONTENT_TYPE, CONTENT_TYPE)], page).into_response()
 }
 
 async fn require_metrics_reader(State(ops): State<Ops>, request: Request, next: Next) -> Response {
     let peer = auth::peer_addr(request.extensions());
     let refusal =
-        match auth::authenticate_request(ops.host.auth_mode(), peer, request.headers(), None).await
-        {
+        match auth::authenticate_request(&ops.auth_mode, peer, request.headers(), None).await {
             Ok(context) if forge::is_admin(&context, None) => return next.run(request).await,
             Ok(_) => (
                 StatusCode::FORBIDDEN,
@@ -418,20 +457,49 @@ mod tests {
         router: Router,
     }
 
+    fn ops_of(host: Host, auth_mode: AuthMode) -> Ops {
+        let resources = HostResources {
+            metrics: host.metrics().clone(),
+            ..HostResources::new(jj_tandem_repository::Directory::Cache)
+        };
+        let ops = Ops::new(&resources, auth_mode);
+        ops.open(host);
+        ops
+    }
+
     fn forge_harness(auth_mode: AuthMode) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let bucket = dir.path().join("bucket").to_string_lossy().into_owned();
-        let forge =
-            Arc::new(ForgeServer::new(dir.path().join("cache"), bucket, auth_mode).unwrap());
-        let ops = Ops::new(Host::Forge(Arc::clone(&forge)));
+        let forge = Arc::new(
+            ForgeServer::new(dir.path().join("cache"), bucket, auth_mode.clone()).unwrap(),
+        );
+        let ops = ops_of(Host::Forge(Arc::clone(&forge)), auth_mode);
         let router = ops.router(forge::router(forge));
         Harness { dir, ops, router }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_opens_its_host_says_so() {
+        let resources = HostResources {
+            guard: Guard::closed(),
+            ..HostResources::new(jj_tandem_repository::Directory::Cache)
+        };
+        let ops = Ops::new(&resources, AuthMode::None);
+        assert_eq!(ops.role(), Role::Standby);
+        let later = jj_tandem_storage::guard::now() + Duration::from_secs(60);
+        resources.guard.set(Some(later));
+        ops.opening();
+        assert_eq!(ops.role(), Role::Opening);
+        resources.guard.set(None);
+        assert_eq!(ops.role(), Role::Fenced);
+        let page = get(&ops.open_router(), "/metrics").await.1;
+        assert_line(&page, "tandem_lease_seconds_left 0.0");
     }
 
     fn single_harness() -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let server = Arc::new(Server::new(dir.path().join("repo"), None, AuthMode::None).unwrap());
-        let ops = Ops::new(Host::Single(Arc::clone(&server)));
+        let ops = ops_of(Host::Single(Arc::clone(&server)), AuthMode::None);
         let router = ops.router(crate::router(server));
         Harness { dir, ops, router }
     }
@@ -519,7 +587,7 @@ mod tests {
             ),
         ] {
             let router = &harness.router;
-            match &harness.ops.host {
+            match harness.ops.host() {
                 Host::Forge(_) => {
                     for name in ["app", "other"] {
                         let body = format!(r#"{{"name":"{name}"}}"#);
@@ -544,7 +612,7 @@ mod tests {
             harness.ops.probe_bucket().await;
             assert_eq!(get(router, "/readyz").await.0, StatusCode::OK);
 
-            let index = match &harness.ops.host {
+            let index = match harness.ops.host() {
                 Host::Forge(_) => harness.repository_dir("app").join(index),
                 Host::Single(_) => harness.dir.path().join(index),
             };
@@ -555,7 +623,7 @@ mod tests {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert!(body.contains("the bucket has lost its index"), "{body}");
             assert_eq!(get(router, &format!("{api}/heads")).await.0, StatusCode::OK);
-            if matches!(harness.ops.host, Host::Forge(_)) {
+            if matches!(harness.ops.host(), Host::Forge(_)) {
                 assert_eq!(save("/repos/other/api").await.0, StatusCode::OK);
             }
 
@@ -621,7 +689,7 @@ mod tests {
             let land = r#"{"source":"workspace:w","targetBookmark":"main"}"#;
             assert_ne!(post("land", land).await.0, StatusCode::OK);
         }
-        let host = &harness.ops.host;
+        let host = harness.ops.host();
         let [a, b, c] = ["a", "b", "c"].map(String::from);
         let mut behind = host.repositories_behind();
         behind.sort();
@@ -832,7 +900,7 @@ mod tests {
     async fn repository_work_is_reported() {
         let harness = single_harness();
         let router = &harness.router;
-        let Host::Single(server) = &harness.ops.host else {
+        let Host::Single(server) = harness.ops.host() else {
             unreachable!()
         };
         server.durably_initialize().unwrap();
@@ -910,7 +978,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_compaction_is_an_actor_error() {
         let harness = single_harness();
-        let Host::Single(server) = &harness.ops.host else {
+        let Host::Single(server) = harness.ops.host() else {
             unreachable!()
         };
         server.durably_initialize().unwrap();

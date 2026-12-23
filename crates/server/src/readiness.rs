@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How often the background task probes the bucket.
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(15);
@@ -29,15 +29,28 @@ pub struct HostStatus {
 }
 
 /// Which part this host has among the hosts of one bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     /// It serves reads and publishes.
     Active,
     /// It waits to take over from the active host.
     Standby,
-    /// Another host took over. It must not publish again.
+    /// It has the lease, and opens its repositories.
+    Opening,
+    /// It lost the lease, and starts again. Another host can be the active one.
     Fenced,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Active => "active",
+            Self::Standby => "standby (waits to take over)",
+            Self::Opening => "opening its repositories",
+            Self::Fenced => "fenced (it lost the lease and starts again)",
+        })
+    }
 }
 
 impl HostStatus {
@@ -82,12 +95,15 @@ pub fn readiness(status: &HostStatus, now: Instant) -> Readiness {
     let role = match status.role {
         Role::Active => None,
         Role::Standby => Some("role_standby"),
+        Role::Opening => Some("role_opening"),
         Role::Fenced => Some("role_fenced"),
     };
     let usable = status
         .last_success
         .is_some_and(|started| now.saturating_duration_since(started) < READY_FOR);
-    let bucket = (!usable).then(|| status.last_failure.unwrap_or("bucket_probe_pending"));
+    // Only the active host probes the bucket.
+    let pending = role.is_none().then_some("bucket_probe_pending");
+    let bucket = (!usable).then(|| status.last_failure.or(pending)).flatten();
     let reasons: Vec<_> = [role, bucket].into_iter().flatten().collect();
     Readiness {
         ready: reasons.is_empty(),
@@ -105,7 +121,7 @@ mod tests {
         let start = Instant::now();
         let last_moment = start + READY_FOR - Duration::from_nanos(1);
         let expired = start + READY_FOR;
-        for role in [Role::Active, Role::Standby, Role::Fenced] {
+        for role in [Role::Active, Role::Standby, Role::Opening, Role::Fenced] {
             let starting = HostStatus::starting(role);
             let passed = starting.with_success(start);
             for (status, now, usable) in [
@@ -140,10 +156,11 @@ mod tests {
             })
         );
         let standby = HostStatus::starting(Role::Standby);
-        assert_eq!(
-            readiness(&standby, now).reasons,
-            ["role_standby", "bucket_probe_pending"]
-        );
+        assert_eq!(readiness(&standby, now).reasons, ["role_standby"]);
+        let opening = HostStatus::starting(Role::Opening);
+        assert_eq!(readiness(&opening, now).reasons, ["role_opening"]);
+        let active = HostStatus::starting(Role::Active);
+        assert_eq!(readiness(&active, now).reasons, ["bucket_probe_pending"]);
         // A success makes an older failure history.
         let recovered = fenced.with_failure("bucket_write_failed").with_success(now);
         assert_eq!(readiness(&recovered, now).reasons, ["role_fenced"]);

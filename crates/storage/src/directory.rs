@@ -153,10 +153,31 @@ fn read_object(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 impl FsObjectStore {
+    /// Open the bucket `root`, and create it if it is not there.
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_below(root, |_| None)
+    }
+
+    /// Open the bucket `root`, or the part `repos/<name>` of a forge bucket, but
+    /// never create the bucket itself: if it is gone, its disk is perhaps not
+    /// mounted, and a new one would take the saves.
+    pub fn open_existing(root: &Path) -> Result<Self> {
+        Self::open_below(root, |root| {
+            let forge = root.ancestors().nth(2);
+            forge
+                .filter(|forge| forge.join("_forge").is_dir())
+                .or(Some(root))
+        })
+    }
+
+    /// `bucket` gives the directory that must be there already.
+    fn open_below(root: &Path, bucket: impl Fn(&Path) -> Option<&Path>) -> Result<Self> {
         let root = std::path::absolute(root)
             .with_context(|| format!("locate bucket directory {}", root.display()))?;
         let missing: Vec<&Path> = root.ancestors().take_while(|path| !path.exists()).collect();
+        if let Some(gone) = bucket(&root).filter(|bucket| missing.contains(bucket)) {
+            bail!("the bucket directory {} is not there", gone.display());
+        }
         // A killed process can have created the lowest directory that is there,
         // and not have synced it.
         if let Some(lowest) = root.ancestors().nth(missing.len()) {

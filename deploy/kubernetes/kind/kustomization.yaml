@@ -16,7 +16,7 @@ patches:
             nodePort: 31013
   - patch: |
       apiVersion: apps/v1
-      kind: StatefulSet
+      kind: Deployment
       metadata:
         name: tandem
       spec:

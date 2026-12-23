@@ -39,6 +39,8 @@ pub const MAX_REPOSITORY_LABELS: usize = 100;
 pub const OTHER_REPOSITORIES: &str = "_other";
 
 type Labels<const N: usize> = [(&'static str, Cow<'static, str>); N];
+/// Time that has parts of a second.
+type Seconds = Gauge<f64, AtomicU64>;
 type Counters<const N: usize> = Family<Labels<N>, Counter>;
 type Gauges<const N: usize> = Family<Labels<N>, Gauge>;
 type Histograms<const N: usize> = Family<Labels<N>, Histogram, fn() -> Histogram>;
@@ -101,6 +103,10 @@ struct Inner {
     actor_queue_depth: Gauges<1>,
     actor_errors: Counters<1>,
 
+    lease_epoch: Gauge,
+    lease_renewal_failures: Counter,
+    lease_takeover: Seconds,
+
     /// Locked from the first assignment to the end of the page, so that each
     /// page has the gauges of one sample.
     sampled: Mutex<SampledGauges>,
@@ -109,6 +115,8 @@ struct Inner {
 #[derive(Default)]
 struct SampledGauges {
     ready: Gauge,
+    lease_active: Gauge,
+    lease_left: Seconds,
     resident_engines: Gauge,
     resident_engines_limit: Gauge,
     staged_bytes: Gauge,
@@ -125,6 +133,8 @@ struct SampledGauges {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostSample {
     pub ready: bool,
+    /// The time to the deadline of the lease. `None`: this host needs none.
+    pub lease_left: Option<Duration>,
     pub resident_engines: usize,
     pub resident_engines_limit: usize,
     pub staged_bytes: usize,
@@ -165,6 +175,17 @@ impl Default for Metrics {
 
         let sampled = SampledGauges {
             ready: gauge(r, "ready", "1 if /readyz answers 200"),
+            lease_active: gauge(
+                r,
+                "lease_active",
+                "1 if this server is the active one of its bucket",
+            ),
+            lease_left: register(
+                r,
+                "lease_seconds_left",
+                "Time until this server stops without a renewal of its lease",
+                Seconds::default(),
+            ),
             resident_engines: gauge(r, "resident_engines", "Repositories open in memory"),
             resident_engines_limit: gauge(
                 r,
@@ -406,6 +427,23 @@ impl Default for Metrics {
                 "Work items that failed in a background actor",
                 Family::default(),
             ),
+            lease_epoch: gauge(
+                r,
+                "lease_epoch",
+                "How often a server took the lease of this bucket, as this server knows",
+            ),
+            lease_renewal_failures: register(
+                r,
+                "lease_renewal_failures",
+                "Calls to renew the lease that failed",
+                Counter::default(),
+            ),
+            lease_takeover: register(
+                r,
+                "lease_takeover_seconds",
+                "From the last sign of the server before this one until this one served",
+                Seconds::default(),
+            ),
             sampled: Mutex::new(sampled),
             registry,
         };
@@ -444,6 +482,11 @@ impl Metrics {
     pub fn render(&self, sample: HostSample) -> String {
         let gauges = lock(&self.0.sampled);
         gauges.ready.set(i64::from(sample.ready));
+        let left = sample
+            .lease_left
+            .map_or(f64::INFINITY, |left| left.as_secs_f64());
+        gauges.lease_active.set(i64::from(left > 0.0));
+        gauges.lease_left.set(left);
         gauges.resident_engines.set(sample.resident_engines as i64);
         gauges
             .resident_engines_limit
@@ -481,6 +524,18 @@ impl Metrics {
         prometheus_text::encode(&mut page, &self.0.registry)
             .expect("writing to a String cannot fail");
         page
+    }
+
+    pub fn lease_taken(&self, epoch: u64) {
+        self.0.lease_epoch.set(epoch as i64);
+    }
+
+    pub fn lease_renewal_failed(&self) {
+        self.0.lease_renewal_failures.inc();
+    }
+
+    pub fn lease_took(&self, time: Duration) {
+        self.0.lease_takeover.set(time.as_secs_f64());
     }
 
     /// The oldest group counts, where several repositories share a label.
@@ -901,6 +956,7 @@ mod tests {
     fn a_sample_is_reported_as_it_was_given() {
         let page = Metrics::default().render(HostSample {
             ready: true,
+            lease_left: Some(Duration::from_millis(2500)),
             resident_engines: 2,
             resident_engines_limit: 64,
             staged_bytes: 3,
@@ -917,6 +973,7 @@ mod tests {
         });
         for line in [
             "tandem_ready 1",
+            "tandem_lease_seconds_left 2.5",
             "tandem_resident_engines 2",
             "tandem_resident_engines_limit 64",
             "tandem_staged_bytes 3",

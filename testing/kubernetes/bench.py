@@ -5,6 +5,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import http.client
+import itertools
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ CLUSTER = "tandem-scale"
 IMAGE = "tandem:local"
 MINIO = "bitnamilegacy/minio:2025.7.23-debian-12-r5"
 NODE = "kindest/node:v1.35.0"
-POD = "pod/tandem-0"
+DEPLOYMENT = "deployment/tandem"
 API = "/repos/demo/api"
 
 
@@ -90,7 +91,8 @@ def deploy(port, work):
     kubectl("apply", "-f", DEPLOY / "kind/minio.yaml")
     kubectl("rollout", "status", "deployment/minio", "--timeout=90s")
     kubectl("apply", "-k", DEPLOY / "kind")
-    kubectl("rollout", "status", "statefulset/tandem", "--timeout=90s")
+    settle()
+    wait_for(lambda: answers(port), "the node port does not lead to the active pod")
 
 
 def request(port, path, body=None, timeout=60):
@@ -106,43 +108,55 @@ def request(port, path, body=None, timeout=60):
         conn.close()
 
 
+def answers(port):
+    with contextlib.suppress(OSError, http.client.HTTPException):
+        return request(port, "/readyz", timeout=2)[0] == 200
+
+
 def wait_for(check, description, timeout=90, interval=0.1):
     deadline = monotonic() + timeout
     while monotonic() < deadline:
-        if check():
-            return monotonic()
+        if result := check():
+            return result
         sleep(interval)
     raise TimeoutError(description)
 
 
-def serving(port):
-    try:
-        return request(port, "/healthz", timeout=0.5) == (200, b"ok\n")
-    except (OSError, http.client.HTTPException):
-        return False
+def pods():
+    """Of the server: the name of each pod that is not ending, and if it is ready."""
+    items = json.loads(kubectl("get", "pods", "-l", "app=tandem", "-o", "json"))["items"]
+    return {
+        item["metadata"]["name"]: any(
+            condition["type"] == "Ready" and condition["status"] == "True"
+            for condition in item["status"].get("conditions", [])
+        )
+        for item in items
+        if "deletionTimestamp" not in item["metadata"]
+        and item["status"].get("containerStatuses", [{}])[0].get("started")
+    }
 
 
-def pod():
-    return json.loads(kubectl("get", POD, "-o", "json"))
+def settle(without=()):
+    """Wait for one active and one standby pod, and give the name of the active one."""
+
+    def settled():
+        found = pods()
+        ready = [name for name, is_ready in found.items() if is_ready]
+        if len(found) == 2 and len(ready) == 1 and not found.keys() & set(without):
+            return ready[0]
+
+    return wait_for(settled, "no pair of one active and one standby pod")
 
 
-def pod_uid():
-    return kubectl("get", POD, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}")
+def process_of(pod):
+    """The server process. A signal to it gives Kubernetes no chance to help it."""
+    status = json.loads(kubectl("get", "pod", pod, "-o", "json"))["status"]
+    return status["containerStatuses"][0]["containerID"].removeprefix("containerd://")
 
 
-def replace(port, change):
-    """Sample through the Service, including endpoint removal and re-admission."""
-    before = pod()
-    assert serving(port)
-    with ThreadPoolExecutor(1) as pool:
-        task = pool.submit(change, before)
-        down = wait_for(lambda: not serving(port), "Service never went down")
-        task.result()
-        # The kubelet can restart a killed container before the pod is deleted.
-        # That container still has the old cache, so wait for the new pod.
-        wait_for(lambda: pod_uid() not in ("", before["metadata"]["uid"]), "pod not replaced")
-        up = wait_for(lambda: serving(port), "Service did not return")
-    return up - down
+def signal(container, name):
+    run("docker", "exec", CLUSTER + "-control-plane", "ctr", "-n", "k8s.io",
+        "tasks", "kill", "--signal", name, container)
 
 
 def check_file(port, rev, expected):
@@ -169,63 +183,132 @@ def seed(port, work):
     return data
 
 
-def publish(port, name, data):
+def publish(port, name, data, timeout=60):
     return request(port, f"{API}/workspaces/{name}/snapshot", {
         "baseRev": "main", "expectedVersion": 0,
         "changes": [{"action": "upsert", "path": "data.bin",
                      "contentBase64": base64.b64encode(data).decode()}],
-    })
+    }, timeout)
 
 
-def crash(port):
-    # Each publish gets a new workspace so a later write cannot mask a lost one.
-    acks = [[] for _ in range(3)]
-    stop = threading.Event()
-    killing = threading.Event()
+class Clients:
+    """They save all the time, each into a new workspace, so that a later save
+    cannot hide a lost one."""
 
-    def writer(index):
-        while not stop.is_set():
-            name = f"client-{index}-{len(acks[index])}"
-            data = os.urandom(64 << 10)
-            try:
-                status, body = publish(port, name, data)
-            except (OSError, http.client.HTTPException):
-                if not killing.is_set():
-                    raise
+    def __init__(self, port):
+        self.port = port
+        self.saved = []  # time, workspace, commit, data
+        self.failed = 0
+        self.stop = threading.Event()
+
+    def save(self, client):
+        for number in itertools.count():
+            if self.stop.is_set():
                 return
-            assert status == 200, (name, status)
-            acks[index].append((name, json.loads(body)["commitId"], data))
+            name, data = f"{client}-{number}", os.urandom(16 << 10)
+            try:
+                status, body = publish(self.port, name, data, timeout=2)
+            except (OSError, http.client.HTTPException):
+                status = None
+            if status == 200:
+                self.saved.append((monotonic(), name, json.loads(body)["commitId"], data))
+            else:
+                # It has no answer or a refusal, so the bucket may have it or not.
+                assert status in (None, 502, 503, 504), (name, status, body)
+                self.failed += 1
+                sleep(0.05)
 
-    def kill(before):
-        # Kill PID 1 on this kind node before deleting the pod. Force-deleting
-        # a StatefulSet pod in the API alone does not fence its process.
-        cid = before["status"]["containerStatuses"][0]["containerID"]
-        killing.set()
-        run("docker", "exec", CLUSTER + "-control-plane", "ctr", "-n", "k8s.io",
-            "tasks", "kill", "--signal", "SIGKILL", cid.removeprefix("containerd://"))
-        stop.set()
-        kubectl("delete", POD, "--wait=false")
-
-    with ThreadPoolExecutor(len(acks)) as pool:
-        tasks = [pool.submit(writer, i) for i in range(len(acks))]
-        try:
-            wait_for(lambda: all(len(a) >= 2 for a in acks), "writers did not start", 15)
-            gap = replace(port, kill)
-        finally:
-            stop.set()
-        for task in tasks:
-            task.result()
-    for client in acks:
-        for name, commit, data in client:
-            check_file(port, f"workspace:{name}", data)
-            check_file(port, commit, data)
-    print(f"SIGKILL: {gap:.2f}s unavailable, verified {list(map(len, acks))} acknowledgements")
+    def check(self):
+        for _, name, commit, data in self.saved:
+            check_file(self.port, f"workspace:{name}", data)
+            check_file(self.port, commit, data)
 
 
 @contextlib.contextmanager
-def direct_ports():
+def saving(port, name, everything):
+    """Report the longest time without an acknowledged save, and check them all."""
+    clients = Clients(port)
+    with ThreadPoolExecutor(3) as pool:
+        tasks = [pool.submit(clients.save, f"{name}-{index}") for index in range(3)]
+        try:
+            wait_for(lambda: len(clients.saved) > 10, "the clients did not start", 15)
+            yield
+            count = len(clients.saved)
+            wait_for(lambda: len(clients.saved) > count + 10, "the clients did not go on", 15)
+        finally:
+            clients.stop.set()
+        for task in tasks:
+            task.result()
+    times = sorted(save[0] for save in clients.saved)
+    gap = max(after - before for before, after in itertools.pairwise(times))
+    clients.check()
+    everything.append(clients)
+    print(f"{name}: {gap:.2f}s without a save, {len(times)} acknowledged and found, "
+          f"{clients.failed} failed", flush=True)
+
+
+def failovers(port, everything):
+    active = settle()
+    with saving(port, "drain", everything):
+        kubectl("delete", "pod", active, "--wait=false")
+        active = settle(without=[active])
+
+    with saving(port, "killed-process", everything):
+        # The kubelet starts it again with the same cache, so it does not wait.
+        signal(process_of(active), "SIGKILL")
+        sleep(3)
+        active = settle()
+
+    with saving(port, "lost-pod", everything):
+        process = process_of(active)
+        kubectl("delete", "pod", active, "--force", "--grace-period=0", "--wait=false")
+        signal(process, "SIGKILL")
+        active = settle(without=[active])
+
+    with saving(port, "frozen", everything):
+        process = process_of(active)
+        signal(process, "SIGSTOP")
+        wait_for(lambda: any(ready for name, ready in pods().items() if name != active),
+                 "no other pod took over", 25)
+        signal(process, "SIGCONT")
+        assert settle() != active, "a pod that woke up is active again"
+
+    updates(port, everything)
+
+
+def owner(pod):
+    """The replica set of a pod."""
+    path = "jsonpath={.metadata.ownerReferences[0].name}"
+    return kubectl("get", "pod", pod, "-o", path)
+
+
+def updates(port, everything):
+    active = settle()
+    with saving(port, "missing-image", everything):
+        kubectl("set", "image", DEPLOYMENT, "tandem=tandem:missing")
+        wait_for(lambda: "ErrImageNeverPull" in kubectl("get", "pods"), "no pod has the image")
+        sleep(5)
+        assert pods() == {active: True}, "the update touched the active pod"
+
+    with saving(port, "good-image", everything):
+        kubectl("set", "env", DEPLOYMENT, "TANDEM_COMPACT_INTERVAL_SECS=7200")
+        kubectl("set", "image", DEPLOYMENT, "tandem=" + IMAGE)
+        assert settle() == active, "the update touched the active pod"
+        new = wait_for(
+            lambda: next((pod for pod in pods() if owner(pod) != owner(active)), None),
+            "no new standby",
+        )
+        started = "--for=jsonpath={.status.containerStatuses[0].started}=true"
+        kubectl("wait", f"pod/{new}", started, "--timeout=60s")
+        wait_for(lambda: "standing by" in kubectl("logs", new), "it does not stand by")
+        kubectl("scale", "replicaset", owner(active), "--replicas=0")
+        assert settle(without=[active]) == new, "a later pod took the lease"
+
+
+@contextlib.contextmanager
+def direct_ports(pod):
     # Keep probing and publishing directly when readiness removes the endpoint.
-    cmd = kubectl_command("port-forward", "--address=127.0.0.1", POD, ":9464", ":13013")
+    cmd = kubectl_command("port-forward", "--address=127.0.0.1", f"pod/{pod}", ":9464", ":13013")
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True) as proc:
         try:
             ports = {}
@@ -250,49 +333,40 @@ def check_ops(ops, ready):
 
 
 def outage(port, data):
-    before = pod()["status"]["containerStatuses"][0]["containerID"]
-    with direct_ports() as (ops, api):
+    active = settle()
+    with direct_ports(active) as (ops, api):
         check_ops(ops, True)
         check_file(api, "main", data)
         start = monotonic()
         kubectl("scale", "deployment/minio", "--replicas=0")
-        kubectl("wait", "--for=delete", "pod", "-l", "app=minio", "--timeout=60s")
-        with ThreadPoolExecutor(1) as pool:
-            attempt = pool.submit(publish, api, "offline", b"unavailable")
-            down = wait_for(lambda: request(ops, "/readyz")[0] == 503,
-                            "readiness stayed up", timeout=50, interval=0.5)
-            assert down - start >= 29, "last successful probe expired too soon"
-            check_ops(ops, False)
-            wait_for(lambda: not serving(port), "Service still routing", 10)
-            status, _ = attempt.result()
-            assert 500 <= status < 600, status
-        resume = monotonic()
+        wait_for(lambda: request(ops, "/readyz")[0] == 503, "readiness stayed up", 30)
+        down = monotonic() - start
+        check_ops(ops, False)
+        status, _ = publish(api, "offline", b"unavailable")
+        assert 500 <= status < 600, status
         kubectl("scale", "deployment/minio", "--replicas=1")
-        up = wait_for(lambda: request(ops, "/readyz")[0] == 200,
-                      "readiness stayed down", timeout=45, interval=0.5)
-        check_ops(ops, True)
-    assert before == pod()["status"]["containerStatuses"][0]["containerID"]
-    wait_for(lambda: serving(port), "Service did not return")
+        kubectl("rollout", "status", "deployment/minio", "--timeout=90s")
+        start = monotonic()
+    settle()
+    wait_for(lambda: answers(port), "the node port does not lead to the active pod")
     check_file(port, "main", data)
-    status_after, _ = publish(port, "online", b"recovered")
-    assert status_after == 200, status_after
-    check_file(port, "workspace:online", b"recovered")
-    print(f"S3: HTTP {status}, unready in {down-start:.2f}s, recovered in {up-resume:.2f}s")
+    print(f"S3: HTTP {status}, unready in {down:.2f}s, recovered in {monotonic()-start:.2f}s")
 
 
 def scenarios(port, work):
-    wait_for(lambda: serving(port), "no initial endpoint")
     data = seed(port, work)
-    gap = replace(port, lambda _: kubectl("delete", POD, "--wait=false"))
-    check_file(port, "main", data)
-    print(f"Graceful cold replacement: {gap:.2f}s unavailable")
-    crash(port)
+    everything = []
+    failovers(port, everything)
     outage(port, data)
-    gap = replace(port, lambda _: kubectl("set", "env", "statefulset/tandem",
-                                         "TANDEM_COMPACT_INTERVAL_SECS=7200"))
+    # Both caches go, so all that is left comes from the bucket.
+    old = pods()
+    kubectl("delete", "pods", "-l", "app=tandem", "--wait=false")
+    settle(without=old)
+    wait_for(lambda: answers(port), "the node port does not lead to the active pod")
     check_file(port, "main", data)
-    check_file(port, "workspace:online", b"recovered")
-    print(f"Config rollout: {gap:.2f}s unavailable")
+    for clients in everything:
+        clients.check()
+    print(f"Cold start: all {sum(len(c.saved) for c in everything)} saves are there")
 
 
 def main():

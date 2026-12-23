@@ -73,8 +73,11 @@ pub fn isolate_env(cmd: &mut Command, home: &Path) {
     }
 }
 
+/// A server that finds the lease of a killed one waits ten seconds for it.
+pub const START_LIMIT: Duration = Duration::from_secs(30);
+
 pub fn wait_for_server(addr: &str, child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + START_LIMIT;
     loop {
         if server_is_answering(addr) {
             return;
@@ -244,7 +247,7 @@ fn spawn_server_mode_with_lines(
         cmd.env(k, v);
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn tandem serve");
+    let mut child = spawn_with_test(&mut cmd);
     let stderr = child.stderr.take().expect("server stderr");
     (child, lines::Lines::from(stderr))
 }
@@ -289,6 +292,25 @@ fn spawn_server_mode(
         None => {
             cmd.stderr(Stdio::null());
         }
+    }
+    spawn_with_test(&mut cmd)
+}
+
+/// Start a server that ends with the thread of its test, also when the test
+/// fails before it stops the server, or is killed.
+pub fn spawn_with_test(cmd: &mut Command) -> Child {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: prctl is a plain system call, so it may run after a fork.
+        unsafe {
+            cmd.pre_exec(
+                || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                },
+            )
+        };
     }
     cmd.spawn().expect("spawn tandem serve")
 }
@@ -356,14 +378,14 @@ pub fn wait_for_addr(addr: &str, timeout: Duration) {
     }
 }
 
-/// Wait until a forge server answers `GET /healthz` with 200, failing early if
+/// Wait until a forge server answers `GET /readyz` with 200, failing early if
 /// the child process exits.
 pub fn wait_for_forge_server(addr: &str, child: &mut Child) {
     let client = http_client();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + START_LIMIT;
     loop {
         let ready = client
-            .get(format!("http://{addr}/healthz"))
+            .get(format!("http://{addr}/readyz"))
             .timeout(Duration::from_secs(2))
             .send()
             .is_ok_and(|response| response.status().is_success());

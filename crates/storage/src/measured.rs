@@ -1,11 +1,12 @@
-//! The one place where bucket calls are timed, counted, and logged, and where
-//! their errors get the mark [`BucketUnavailable`].
+//! The one place where bucket calls are guarded, timed, counted, and logged, and
+//! where their errors get the mark [`BucketUnavailable`].
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
 
+use crate::guard::Guard;
 use crate::metrics::Metrics;
 use crate::{BucketUnavailable, CasError, ObjectStore};
 
@@ -15,11 +16,13 @@ pub(crate) fn wrap(
     inner: Arc<dyn ObjectStore>,
     repository: Option<String>,
     metrics: &Metrics,
+    guard: &Guard,
 ) -> Arc<dyn ObjectStore> {
     Arc::new(MeasuredObjectStore {
         inner,
         repository,
         metrics: metrics.clone(),
+        guard: guard.clone(),
     })
 }
 
@@ -83,18 +86,22 @@ struct MeasuredObjectStore {
     inner: Arc<dyn ObjectStore>,
     repository: Option<String>,
     metrics: Metrics,
+    guard: Guard,
 }
 
 impl MeasuredObjectStore {
-    fn measure<R>(
+    fn measure<T, E: From<anyhow::Error>>(
         &self,
         operation: &'static str,
         key: &str,
-        call: impl FnOnce(&dyn ObjectStore) -> R,
-        summarize: impl FnOnce(&R) -> Done,
-    ) -> R {
+        call: impl FnOnce(&dyn ObjectStore) -> Result<T, E>,
+        summarize: impl FnOnce(&Result<T, E>) -> Done,
+    ) -> Result<T, E> {
         let started = Instant::now();
-        let result = call(self.inner.as_ref());
+        let result = match self.guard.before_call(operation, key) {
+            Ok(()) => call(self.inner.as_ref()),
+            Err(closed) => Err(anyhow::Error::from(closed).into()),
+        };
         let elapsed = started.elapsed();
         let done = summarize(&result);
         let key_class = key_class(key);
@@ -228,7 +235,7 @@ impl ObjectStore for MeasuredObjectStore {
         let Some(first) = keys.first() else {
             return Ok(());
         };
-        self.measure(
+        self.call(
             "delete_all",
             first,
             |store| store.delete_all(keys),
@@ -261,11 +268,44 @@ mod tests {
         lines(metrics, "tandem_bucket_operation_duration_seconds_count")
     }
 
+    /// A refused call counts as a failure of the bucket, so no caller takes it
+    /// for damage of its data.
+    #[test]
+    fn a_closed_guard_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (metrics, guard) = (Metrics::default(), Guard::closed());
+        let store = open(dir.path().to_str().unwrap(), &metrics, &guard).unwrap();
+        guard.set(Some(
+            crate::guard::now() + std::time::Duration::from_secs(60),
+        ));
+        let etag = store.put_overwrite("kept", b"one").unwrap();
+        guard.set(None);
+        let refused = |error: anyhow::Error| {
+            assert!(error.is::<BucketUnavailable>(), "{error:#}");
+            assert!(format!("{error:#}").contains("does not hold the lease"));
+        };
+        refused(store.get("kept").unwrap_err());
+        refused(store.get_with_etag("kept").unwrap_err());
+        refused(store.exists("kept").unwrap_err());
+        refused(store.list_prefix("").unwrap_err());
+        refused(store.put_overwrite("kept", b"two").unwrap_err());
+        refused(store.delete("kept").unwrap_err());
+        refused(store.delete_all(&["kept".into()]).unwrap_err());
+        for expected in [None, Some(etag.as_str())] {
+            match store.compare_and_put("kept", b"two", expected) {
+                Err(CasError::Other(error)) => refused(error),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(metrics.bucket_failures(), 9);
+        assert_eq!(std::fs::read(dir.path().join("kept")).unwrap(), b"one");
+    }
+
     #[test]
     fn calls_are_reported_by_kind_and_outcome() {
         let dir = tempfile::tempdir().unwrap();
         let metrics = Metrics::default();
-        let store = open(dir.path().to_str().unwrap(), &metrics).unwrap();
+        let store = open(dir.path().to_str().unwrap(), &metrics, &Guard::default()).unwrap();
         let count = |operation: &str, outcome: &str, n: u32| {
             let line = format!(
                 "tandem_bucket_operation_duration_seconds_count\
@@ -473,7 +513,7 @@ mod tests {
             get: || Ok(None),
             compare_and_put: || Err(CasError::Conflict),
         });
-        let store = wrap(bucket, None, &Metrics::default());
+        let store = wrap(bucket, None, &Metrics::default(), &Guard::default());
         assert_eq!(store.backend_name(), "scripted");
         assert_eq!(store.describe(), "scripted");
     }

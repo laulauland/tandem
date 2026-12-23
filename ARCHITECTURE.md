@@ -14,8 +14,9 @@ flowchart LR
     H -.-> G["GitHub (optional)<br/>One-way mirror"]
 ```
 
-Tandem runs as one active Rust forge host per bucket prefix. Host disk is
-disposable; a replacement fences the previous host and rebuilds from the bucket.
+One Rust forge host is active per bucket prefix, and others can wait as standbys.
+The active host holds a [lease](#one-active-server) in the bucket. Host disk is
+disposable: a standby builds its state from the bucket.
 
 ## Where state lives
 
@@ -111,6 +112,36 @@ write may do harm when it is late:
   a new revision before it trusts what it reads. A catalog write that is still on
   its way can then not arrive.
 - A forced GitHub push replaces only the value that the server saw just before.
+
+### One active server
+
+A server is active only while it holds the lease, the object `_forge/lease.json`
+(`crates/server/src/lease.rs`). It creates and renews the object by
+compare-and-swap.
+
+- The holder renews every 3 seconds. A confirmed renewal is good for 8 seconds from
+  the moment it was sent. A standby takes over when it saw no change of the object
+  for 10 seconds. So the clocks of the machines do not have to agree, but their
+  speeds may differ by 10% at most. The clock also counts while a machine is
+  suspended.
+- One guard enforces this in one place: the wrapper around the object store checks
+  the time immediately before each call, and gives up a call at the deadline. The
+  door of the API (`crates/server/src/gate.rs`) checks it before and after each
+  request, and before each part of an answer. Handlers do not know about the lease.
+- A server can stop between the check and the call, and the call then arrives late.
+  This is harmless because of the rules for late writes above.
+  `testing/simulation/tests/late_calls.rs` makes each bucket call of a server the
+  late one.
+- A server becomes active only after a write that was answered within 3 seconds, so
+  there is time for the first renewal. If the write that takes the lease is slower,
+  the server confirms it with a second one. If that is slow too, it gives the lease
+  back.
+- A server that loses the lease ends its Git commands, and starts itself again as a
+  standby, with empty memory. It waits 5 seconds at most for what hangs. The new
+  process waits for the bucket that had the lease, and never makes a new one.
+- A server that stops gives the lease away, so a standby takes over at its next
+  look, after 1 second at most. A server that starts on the data directory of the
+  holder does not wait: the lock of that directory proves that the holder is dead.
 
 One rule protects every publish: before the index names a head, the bucket holds
 every object that the head reaches. Uploads, saves, imports, lands, merges, and
@@ -303,7 +334,7 @@ local development only and accepts optional `X-Tandem-As` (`admin`, `readonly`,
 
 ## Current limits
 
-- Single active host per bucket prefix; no automatic failover or active-active mode.
+- One active host per bucket prefix. A standby takes over, but does not share load.
 - External TLS termination (e.g. `tailscale serve` or reverse proxy).
 - Only Tandem GC may reclaim bucket space. External bucket expiration and
   lifecycle rules can remove live objects.

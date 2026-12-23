@@ -1,4 +1,5 @@
 use crate::control;
+use crate::readiness::Role;
 
 /// Successful startup.
 pub struct StartedServer {
@@ -168,7 +169,9 @@ pub fn start_background(
     let pid = child.id();
 
     // Wait for control socket to become available
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // This is longer than a takeover from a server that died.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut role = None;
     loop {
         let sock = std::path::Path::new(&sock_path);
         if sock.exists() {
@@ -176,7 +179,8 @@ pub fn start_background(
             if std::os::unix::net::UnixStream::connect(sock).is_ok() {
                 // Verify healthy via status
                 if let Ok(status) = control::client_status(&sock_path) {
-                    if status.running {
+                    role = Some(status.role);
+                    if status.role == Role::Active {
                         write_last_listen(repo, &listen_addr);
                         return Ok(StartedServer { listen_addr, pid });
                     }
@@ -184,9 +188,28 @@ pub fn start_background(
             }
         }
         if std::time::Instant::now() > deadline {
-            return Err("error: daemon failed to start within timeout".into());
+            return Err(not_active(role, pid));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Why a new server that runs has no answer for its clients yet.
+fn not_active(role: Option<Role>, pid: u32) -> String {
+    match role {
+        Some(Role::Standby) => format!(
+            "error: another server is active on this bucket. The new one (PID {pid}) waits \
+             to take over; `tandem down` stops it."
+        ),
+        Some(Role::Fenced) => format!(
+            "error: the new server (PID {pid}) lost the lease of its bucket and starts \
+             again. `tandem status` shows its role; `tandem down` stops it."
+        ),
+        Some(Role::Opening | Role::Active) => format!(
+            "error: the new server (PID {pid}) still opens the repository. `tandem status` \
+             shows when it is active; `tandem down` stops it."
+        ),
+        None => "error: daemon failed to start within timeout".into(),
     }
 }
 
@@ -226,5 +249,19 @@ pub fn stop_background(control_socket: Option<&str>) -> Result<(), String> {
             return Err("warning: daemon did not exit within timeout".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_start_is_not_blamed_on_another_server() {
+        let cause = |role| not_active(role, 7);
+        assert!(cause(Some(Role::Standby)).contains("another server is active"));
+        assert!(cause(Some(Role::Opening)).contains("(PID 7) still opens the repository"));
+        assert!(cause(Some(Role::Fenced)).contains("(PID 7) lost the lease"));
+        assert!(cause(None).contains("failed to start"));
     }
 }

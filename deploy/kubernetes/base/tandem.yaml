@@ -10,30 +10,19 @@ spec:
       port: 13013
       targetPort: api
 ---
-# Stable pod identity, separate from the client Service.
-apiVersion: v1
-kind: Service
-metadata:
-  name: tandem-pods
-spec:
-  clusterIP: None
-  selector:
-    app: tandem
-  ports:
-    - name: api
-      port: 13013
----
+# One pod is active and holds the lease in the bucket. The other one waits, and
+# is not ready, so the Service sends it nothing.
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: tandem
 spec:
-  serviceName: tandem-pods
-  # The old tandem-0 must terminate before its replacement starts.
-  # Never scale up until the server can fence writers with a lease.
-  replicas: 1
-  updateStrategy:
-    type: RollingUpdate
+  replicas: 2
+  strategy:
+    # An update replaces the standby and then stops, also if the new image cannot
+    # start. The operator ends the active pod: see "Kubernetes" in
+    # docs/operations.md.
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
   selector:
     matchLabels:
       app: tandem
@@ -43,6 +32,13 @@ spec:
         app: tandem
     spec:
       automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: tandem
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -73,17 +69,22 @@ spec:
               containerPort: 13013
             - name: ops
               containerPort: 9464
-          # Allow cold catalog recovery before liveness starts.
+          # The listener opens after the first check of the bucket.
           startupProbe:
             httpGet: {path: /healthz, port: ops}
-            periodSeconds: 2
-            failureThreshold: 90
+            periodSeconds: 1
+            failureThreshold: 60
           readinessProbe:
             httpGet: {path: /readyz, port: ops}
-            periodSeconds: 5
+            periodSeconds: 1
             failureThreshold: 1
           livenessProbe:
             httpGet: {path: /healthz, port: ops}
+          # If both pods must go at once, the active one serves until the next ones
+          # run. Then it stops and gives the lease away.
+          lifecycle:
+            preStop:
+              sleep: {seconds: 10}
           resources:
             requests: {cpu: 250m, memory: 512Mi, ephemeral-storage: 3Gi}
             limits: {cpu: "2", memory: 2Gi, ephemeral-storage: 8Gi}

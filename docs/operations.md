@@ -6,7 +6,8 @@ see the [self-hosting guide](self-hosting.md).
 
 ## Production shape and host replacement
 
-Run one active native host under a service manager. The forge stores its catalog
+Run the native host under a service manager, with a
+[standby](#run-a-standby) if a lost host must not stop the service. The forge stores its catalog
 and published history in the bucket. Each repository has a disposable local
 repository cache plus bounded local NVMe caches
 (`TANDEM_NVME_CACHE_MAX_BYTES`, default 2 GiB: one half for objects that the host
@@ -20,20 +21,63 @@ replays only the trailing delta.
 
 Back up S3 credentials, Tailscale config, and the systemd unit outside the host,
 plus a protected deployment record naming the binary checksum, service unit,
-bucket/prefix, tailnet hostname, and ACL policy (never secrets). Never run two
-active hosts against the same bucket:
+bucket/prefix, tailnet hostname, and ACL policy (never secrets). To replace a host:
 
-1. Fence or stop the previous host and verify its listener is absent.
-2. Provision the replacement with the reviewed binary, service unit, bucket
-   config, and Tailscale identity/ACLs.
-3. Recover a known repository before routing traffic; wait until
-   `/readyz` answers `200`. Walk acknowledged operations and verify exact file bytes.
-4. Keep the old host fenced until the replacement accepts and recovers a new
-   publish. Apply the same gate before rollback.
+1. Provision the replacement with the reviewed binary, service unit, bucket
+   config, and Tailscale identity/ACLs. Start it. It waits as a standby.
+2. Stop the previous host, and wait until `/readyz` of the replacement answers
+   `200`.
+3. Walk acknowledged operations of a known repository and verify exact file bytes
+   before you route traffic. Apply the same gate before rollback.
+
+Two servers with different bucket settings, such as another prefix, do not see the
+lease of each other. A server of v0.5.0 or older has no lease: stop it before you
+start a newer one on its bucket.
 
 Before admitting clients, test access to the dedicated S3 bucket, run the
 forge with Tailscale authentication, and configure `tandem.dev/cap/forge`
 grants. Keep development filesystem buckets outside the server repo.
+
+## Run a standby
+
+Start a second server on another machine with the same bucket, its own data
+directory, and the same configuration. There is no flag: the first server that
+gets the lease is active, and each other one waits. Send clients only to the server
+whose `/readyz` answers `200`; all others answer `503` with `Retry-After`.
+
+| Event | Time without service |
+| --- | --- |
+| Clean stop (`SIGTERM`, `tandem down`) | About 1 second, after the open requests ended |
+| Crash, and the service manager starts the same server again | The start of the process |
+| Lost or frozen machine | 10 to 12 seconds |
+| Bucket out of reach for more than 8 seconds | Until the bucket answers, and 1 to 12 seconds more |
+
+Add the time that your load balancer needs, and the first read of each repository
+from the bucket. Clients try again by themselves; an event stream connects again.
+
+- A server that lost the lease starts itself again as a standby within 5 seconds, with
+  the same process id, also when a call hangs or the bucket does not answer. It logs one line for each change of its role, with the cause.
+- If the bucket is a directory and its disk goes away, the server does not make a new
+  bucket. It waits until the old one, with its `_forge/lease.json`, is back. If you
+  want an empty bucket in its place, restart the server.
+- If the bucket is a directory, a process that is frozen while it holds the lock of the
+  bucket (`.tandem-bucket-lock`) also stops all writes of the other servers. The
+  takeover then waits until the process goes on or ends: kill it. A bucket on S3 has
+  no such lock.
+- Only one server can [use a data directory](#caches-after-a-hard-stop). Never start a server on a copy of the
+  data directory of another one: `.tandem-host/server-id` says that they are the same
+  server, and the copy then takes the lease without a wait. If you must copy, delete
+  that file from the copy.
+- Give GitHub App credentials to both servers through the environment. Credentials
+  that `td` stored on one host are not on the other one.
+- Each call to the bucket must take less than 3 seconds. A server that waits confirms
+  this with a write before it becomes active. While the bucket is slower, no server
+  is active, and each one logs `the bucket is too slow to keep the lease`.
+- The lease costs the active server 1,200 writes an hour, and each standby 3,600
+  reads.
+
+To update without a long break: update the standby, wait until its log says that it
+waits, then restart the active server. The updated one takes over.
 
 ## Kubernetes
 
@@ -44,11 +88,32 @@ Secret. Use nodes where UID 10001 can query the mounted Tailscale socket,
 preserve the client's tailnet source address, and restrict the unauthenticated
 ops port to probes and trusted scrapers.
 
-Keep one replica per prefix. The StatefulSet waits for the old pod to terminate
-before reusing its name, so updates and drains interrupt service while the new
-pod starts with an empty cache. A disruption budget requiring one available
-pod would block drains. Fence an unreachable node before forcing deletion.
-A second replica requires server-side writer fencing and standby readiness.
+The base runs two pods: one is active and one is a [standby](#run-a-standby). A
+standby is healthy but not ready, so the Service does not use it.
+
+- An update replaces only the standby, and then waits for you. So an image that
+  cannot be pulled, or a release that cannot start, never stops the active pod.
+  `0/1 Running` is not sufficient to finish the update: such a pod can still fail its
+  check of the bucket. Scale the old replica set down only when the new pod passed
+  its startup probe and stands by:
+
+  ```sh
+  kubectl get pods -l app=tandem         # NEW is the youngest pod
+  kubectl wait pod/NEW --for=jsonpath='{.status.containerStatuses[0].started}'=true
+  kubectl logs NEW | grep 'standing by'  # no line: do not go on
+  kubectl get replicasets -l app=tandem  # the old one shows 1 under READY
+  kubectl scale replicaset OLD --replicas=0
+  ```
+
+  The old pod gives the lease to the new one, and Kubernetes starts the second new
+  pod. Do not delete the old pod instead: Kubernetes would start the old image again,
+  and that pod could take the lease. To go back, use
+  `kubectl rollout undo deployment/tandem` and finish it in the same way.
+- Kubernetes counts one of two pods as available. `kubectl rollout status` therefore
+  never ends, and the Deployment reports `ProgressDeadlineExceeded`.
+- Do not add a disruption budget that requires one available pod: it blocks each
+  drain of the node with the active pod.
+- An unreachable node needs no action. Its pod can do nothing after its lease ended.
 
 To rehearse recovery on Linux, build the release binary, then run
 `uv run python testing/kubernetes/bench.py` from the repository root with
@@ -101,15 +166,18 @@ used objects go first. It is safe to delete the directory at any time.
 | Endpoint | Meaning | Who can read it |
 | --- | --- | --- |
 | `GET /healthz` | The process answers. Use it for liveness. | Anybody |
-| `GET /readyz` | The host wrote to the bucket and read it back recently: `200`, or `503` with `reasons`. Use it for readiness and load balancers. | Anybody |
+| `GET /readyz` | The host is active, wrote to the bucket, and read it back recently: `200`, or `503` with `reasons`. Use it for readiness and load balancers. | Anybody |
 | `GET /metrics` | Prometheus text. Its labels name repositories. | Admin on `*` |
+
+`reasons` of a server that is not active says `role_standby` (it waits for the lease),
+`role_opening` (it has the lease and opens its repositories), or `role_fenced` (it lost the lease and starts again).
 
 `/readyz` does not call the bucket. Every 15 seconds a background task writes one
 small object (`_tandem/ready`) and reads the same bytes back, with a limit of 10
 seconds. The host is ready if and only if the last success started less than 45
-seconds ago. One failed probe therefore changes nothing, and a bucket that fails
-or hangs takes the host out of service 30 to 45 seconds after the fault starts.
-One success brings it back. The log names the error of each failed probe;
+seconds ago. One failed probe therefore changes nothing. But a bucket that fails or
+hangs also stops the renewal of the lease, and that takes the host out of service
+after 8 seconds. The log names the error of each failed probe;
 `/readyz` contains fixed words only. The probe does not detect a full local disk;
 monitor that on the host.
 
@@ -122,9 +190,8 @@ during a publish, `blocked` could not apply the index of the bucket, and
 tries to repair them, for 10 seconds at most, and the log names each repository
 that it could not repair, with the cause.
 
-In Kubernetes, use `/readyz` for `readinessProbe` with `periodSeconds: 5` and
-`failureThreshold: 1`: the 45 seconds are already the damping, and a higher
-threshold only adds to them. Use `/healthz` for `livenessProbe`, never `/readyz`:
+In Kubernetes, use `/readyz` for `readinessProbe` with `periodSeconds: 1` and
+`failureThreshold: 1`: each second of the period makes a takeover longer. Use `/healthz` for `livenessProbe`, never `/readyz`:
 a restart does not repair a bucket, and it empties the host's warm state.
 
 With `--auth tailscale`, a Prometheus server on the tailnet needs a
@@ -146,7 +213,12 @@ Metrics that matter, and when to alert:
 
 | Metric | Alert when |
 | --- | --- |
-| `tandem_ready` | `== 0` for 2 minutes, or the target is absent. |
+| `tandem_ready` | `sum(tandem_ready) < 1` over all servers of one bucket for 1 minute: nobody serves. |
+| `tandem_lease_active` | `sum(tandem_lease_active) > 1` for 1 minute: two servers do not share one lease, so their bucket settings differ. `count(tandem_lease_active) < 2` for 10 minutes: there is no standby. |
+| `tandem_lease_epoch` | `changes(max(tandem_lease_epoch)[1h:]) > 3`: takeovers. An update makes one. The log has the cause of each. |
+| `tandem_lease_seconds_left` | Less than 3 on the active server: the next slow renewal ends the lease. Normal is 5 to 8. |
+| `tandem_lease_renewal_failures_total` | `increase(...[10m]) > 3`: the bucket is slow or fails for small writes. |
+| `tandem_lease_takeover_seconds` | It is more than 15: how long the last takeover of this server took. |
 | `tandem_repositories_behind{state}` | `state=~"blocked\|poisoned"` is more than 0 for 2 minutes: these repositories take no writes. The log names them. |
 | `tandem_damaged_caches` | It is more than 0: see [Damaged host caches](#damaged-host-caches). |
 | `tandem_untrusted_caches_total` | It increases while the host did not restart. Each one is a cold start of a repository: see [Caches after a hard stop](#caches-after-a-hard-stop). |
@@ -314,6 +386,13 @@ the reason, and `tandem_untrusted_caches_total` counts them.
 
 - A clean stop (`SIGTERM`) on Linux keeps the caches, also for the next boot. A
   killed process keeps them on the same boot and mount.
+- A clean stop gives the lease away first. Only then it flushes the file system of
+  the cache and notes that the caches are complete. The flush also waits for the
+  data of other programs, so on a busy disk it can take a minute. A standby does
+  not wait for it, but a restart on the same directory does.
+- `terminationGracePeriodSeconds` of Kubernetes and `TimeoutStopSec` of systemd can
+  end the stop during the flush. No data is lost: the caches have no note, and the
+  forge treats them as after any other kill.
 - A killed container loses them, because its volume gets a new mount. On a kernel
   older than 6.8 and on macOS, each hard stop costs the caches. On macOS, a clean
   stop does also.
@@ -325,9 +404,9 @@ the reason, and `tandem_untrusted_caches_total` counts them.
   version again. Without that, the forge can delete the only copy of an object
   that v0.5.0 did not store.
 
-One forge uses a cache directory at a time. It holds a lock on `.tandem-lock`
-there until its process ends. A second forge does not start and names the
-directory.
+One server uses a data directory at a time, in each mode. It holds a lock on
+`.tandem-host/.tandem-lock` until its process ends. A second server does not start
+and names the directory.
 
 The cache can be on a `tmpfs` if the memory is sufficient: each boot is then a
 cold start. First make sure that no cache of a release up to v0.5.0 is necessary.
@@ -354,8 +433,11 @@ an isolated empty directory and run history checks and exact byte verification.
 
 ## Recover a lost server disk
 
-1. Stop or fence the old server so only one process accepts publishes.
-2. Preserve logs and confirm the exact bucket, prefix, and S3 credentials.
+A running standby does this alone; go on at step 4.
+
+1. Preserve logs and confirm the exact bucket, prefix, and S3 credentials.
+2. The lease keeps the old server out. Stop it only if it is older than the lease,
+   v0.5.0 or before.
 3. Start Tandem against an empty directory and the existing bucket without
    initializing a new history there first.
 4. Wait for startup replay; keep clients out during repeated startup failures.
@@ -404,7 +486,8 @@ upgrade also writes the originals of the trees that v0.5.0 stored.
 
 Before upgrading, test cold recovery on a copy of the existing bucket with the
 candidate binary; a warm-cache start does not verify compatibility. Drain or
-pause workspace daemons, stop gracefully (`tandem down` or service manager),
+pause workspace daemons, stop gracefully (`tandem down` or service manager), or
+[update the standby first](#run-a-standby),
 retain the prior binary and config for rollback, and watch startup replay
 before resuming writers.
 

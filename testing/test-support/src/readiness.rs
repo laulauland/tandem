@@ -68,8 +68,8 @@ fn probe_status(mut stream: std::net::TcpStream, addr: &str, path: &str) -> Opti
 ///   readiness check should not depend on which kernel is underneath it.
 ///
 /// A single-repository server answers `/api/info` with `200`; a forge origin
-/// answers that path with `404` and exposes `/healthz` with `200`. The probe
-/// tries `/api/info` first and falls back to `/healthz` only after receiving a
+/// answers that path with `404` and exposes `/readyz` with `200`. The probe
+/// tries `/api/info` first and falls back to `/readyz` only after receiving a
 /// real HTTP response. A socket connected to itself can only read back what was
 /// written into it and never says `HTTP/`; only a server past `Server::new` or
 /// `ForgeServer::new` — where the repository is created — says `200`. In the
@@ -79,7 +79,7 @@ pub fn answers_the_tandem_protocol(stream: std::net::TcpStream, addr: &str) -> b
     match probe_status(stream, addr, "/api/info") {
         Some(200) => true,
         Some(_) => match std::net::TcpStream::connect(addr) {
-            Ok(stream) => probe_status(stream, addr, "/healthz") == Some(200),
+            Ok(stream) => probe_status(stream, addr, "/readyz") == Some(200),
             Err(_) => false,
         },
         None => false,

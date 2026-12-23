@@ -2340,6 +2340,8 @@ fn run_serve(
         Ok(stopped) => stopped,
         Err(err) => {
             eprintln!("error: {err:#}");
+            // A bucket call that hangs must not keep the process.
+            rt.shutdown_background();
             return ExitCode::FAILURE;
         }
     };
@@ -2397,6 +2399,7 @@ fn run_status(json: bool, control_socket: Option<&str>) -> ExitCode {
             } else {
                 println!("tandem is running");
                 println!("  PID:      {}", status.pid);
+                println!("  Role:     {}", status.role);
                 let uptime = status.uptime_secs;
                 if uptime >= 3600 {
                     println!("  Uptime:   {}h {}m", uptime / 3600, (uptime % 3600) / 60);

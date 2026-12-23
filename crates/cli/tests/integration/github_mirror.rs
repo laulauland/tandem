@@ -101,7 +101,7 @@ impl ForgeProcess {
         let stderr_file = log_file.try_clone().expect("clone server log file");
         cmd.stdout(Stdio::from(log_file))
             .stderr(Stdio::from(stderr_file));
-        let mut child = cmd.spawn().expect("spawn forge server");
+        let mut child = common::spawn_with_test(&mut cmd);
         common::wait_for_forge_server(addr, &mut child);
         Self {
             child,

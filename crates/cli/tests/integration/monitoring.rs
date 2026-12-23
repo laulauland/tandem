@@ -28,12 +28,18 @@ impl Forge {
     }
 
     fn start_on(dir: TempDir, bucket: &str, extra: &[&str]) -> Self {
+        let mut forge = Self::spawn_on(dir, bucket, extra);
+        common::wait_for_forge_server(&forge.addr, &mut forge.child);
+        forge
+    }
+
+    /// Without a wait until it is ready.
+    fn spawn_on(dir: TempDir, bucket: &str, extra: &[&str]) -> Self {
         let addr = common::free_addr();
         let mut args = vec!["--auth", "none", "--bucket", bucket];
         args.extend(extra);
-        let mut child =
+        let child =
             common::spawn_forge_server(&dir.path().join("cache"), &addr, &args, &[], dir.path());
-        common::wait_for_forge_server(&addr, &mut child);
         Self {
             child,
             addr,
@@ -166,7 +172,7 @@ fn bucket_with_hanging_probe(runtime: &tokio::runtime::Runtime) -> (String, mpsc
 fn shutdown_does_not_wait_for_a_probe_that_hangs() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (bucket, probes) = bucket_with_hanging_probe(&runtime);
-    let mut forge = Forge::start_on(tempfile::tempdir().unwrap(), &bucket, &[]);
+    let mut forge = Forge::spawn_on(tempfile::tempdir().unwrap(), &bucket, &[]);
     probes.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(get(&forge.addr, "/healthz", None).0, 200);
     let (status, body) = get(&forge.addr, "/readyz", None);

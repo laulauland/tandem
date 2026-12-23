@@ -5,9 +5,12 @@ mod catalog;
 mod compat_v0_5;
 pub mod control;
 pub mod forge;
+pub mod gate;
 pub mod github_mirror;
 mod history_stream;
 mod http;
+mod lease;
+mod lease_keeper;
 mod logging;
 mod object_stream;
 pub mod openapi;
@@ -42,6 +45,7 @@ use jj_tandem_repository::{
     Caller, Directory, HostResources, Lag, MalformedId, Mirror, NotFound, PublishAuthority,
     Repository, ScopeDenied, UpdateResult,
 };
+use jj_tandem_storage::guard::Guard;
 use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
 use tokio::sync::broadcast;
 
@@ -237,6 +241,7 @@ impl Server {
         let uncompacted = self.repository.compaction_tail();
         HostSample {
             ready,
+            lease_left: None,
             resident_engines: 1,
             resident_engines_limit: 1,
             staged_bytes: staging.used(),
@@ -597,19 +602,19 @@ impl Server {
                 .installation_token(&config.owner, &config.repo, installation_id)
                 .await?;
             let app = Arc::clone(&github_app);
+            let guard = self.repository.guard().clone();
             let owner = config.owner.clone();
             let repo = config.repo.clone();
             let refs_for_push = refs.clone();
             let git_dir_for_push = git_dir.clone();
             tokio::task::spawn_blocking(move || {
-                app.push_refs_sync(
-                    &git_dir_for_push,
-                    &owner,
-                    &repo,
-                    &refs_for_push,
-                    &token,
-                    force_push,
-                )
+                let remote = github_mirror::GitRemote {
+                    owner: &owner,
+                    repo: &repo,
+                    token: &token,
+                    guard: &guard,
+                };
+                app.push_refs_sync(&remote, &git_dir_for_push, &refs_for_push, force_push)
             })
             .await
             .map_err(|error| anyhow::anyhow!("mirror push task failed: {error}"))?
@@ -826,7 +831,7 @@ pub(crate) fn random_id() -> Result<String> {
 /// lose acknowledged data there.
 async fn check_bucket(spec: String) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        let bucket = jj_tandem_storage::open(&spec, &Metrics::default())
+        let bucket = jj_tandem_storage::open(&spec, &Metrics::default(), &Guard::default())
             .with_context(|| format!("open bucket {spec}"))?;
         jj_tandem_storage::check_conditional_writes(bucket.as_ref(), &random_id()?)
             .with_context(|| format!("check bucket {}", bucket.describe()))
@@ -835,8 +840,96 @@ async fn check_bucket(spec: String) -> Result<()> {
     .context("bucket check task failed")?
 }
 
+/// The bucket of this server. `None`: a directory inside the data directory.
+fn bucket_of(opts: &ServeOptions) -> Option<String> {
+    let default = || {
+        let bucket = PathBuf::from(&opts.repo_path).join("bucket");
+        bucket.to_string_lossy().into_owned()
+    };
+    let given = opts.bucket.clone();
+    given.or_else(|| (!opts.single_repo).then(default))
+}
+
+/// Open what this server serves, and its API. The server must be active.
+fn open_host(
+    opts: &ServeOptions,
+    auth_mode: auth::AuthMode,
+    github_slot: Arc<github_mirror::GitHubAppSlot>,
+    mirror_notify: Arc<tokio::sync::Notify>,
+    resources: HostResources,
+) -> Result<(ops::Host, axum::Router, control::BucketStatus)> {
+    let cache_root = PathBuf::from(&opts.repo_path);
+    let bucket = bucket_of(opts);
+    if opts.single_repo {
+        let repository = Repository::new_with_faults_and_budget(
+            &user_settings()?,
+            cache_root,
+            bucket.as_deref(),
+            jj_tandem_repository::FaultPoints::from_environment(),
+            resources,
+        )?;
+        let server = Arc::new(
+            Server::from_repository(repository, auth_mode)
+                .with_github_app_slot(github_slot)
+                .with_mirror_notify(mirror_notify),
+        );
+        let status = server.repository.bucket_status().into();
+        let api = http::router(Arc::clone(&server));
+        return Ok((ops::Host::Single(server), api, status));
+    }
+    let bucket = bucket.expect("a forge has a bucket");
+    let forge = Arc::new(
+        forge::ForgeServer::new_with_resources(cache_root, bucket.clone(), auth_mode, resources)?
+            .with_github_app_slot(github_slot)
+            .with_mirror_notify(mirror_notify),
+    );
+    forge.recover_interrupted_catalog_states()?;
+    let status = control::BucketStatus {
+        backend: "forge".to_string(),
+        location: bucket,
+        materialized: false,
+        replayed_heads: 0,
+        replayed_entries: 0,
+        replay_ms: 0,
+    };
+    let api = forge::router(Arc::clone(&forge));
+    Ok((ops::Host::Forge(forge), api, status))
+}
+
+/// After it lost the lease, a server starts again within this time. A new process
+/// is the cure for all that hangs in the old one.
+const RESTART_WITHIN: Duration = Duration::from_secs(5);
+const STARTED_AGAIN: &str = "TANDEM_STARTED_AGAIN";
+
+/// Start again as a new process with this process id, which waits for the lease.
+/// So nothing that this process has in memory can be used after its lease.
+fn start_again() -> anyhow::Error {
+    use std::os::unix::process::CommandExt as _;
+    // After an upgrade in place there is no file at the old path.
+    let program = std::env::current_exe()
+        .ok()
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
+    let mut arguments = std::env::args_os();
+    let mut command = std::process::Command::new(program);
+    command.arg0(arguments.next().unwrap_or_else(|| "tandem".into()));
+    command.env(STARTED_AGAIN, "1");
+    anyhow::Error::from(command.args(arguments).exec()).context("start the server again")
+}
+
 /// Give the server a chance to note a clean stop, with [`StoppedServer`].
 pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
+    let stopped = serve(opts, stop_signals).await?;
+    stopped.ok_or_else(start_again)
+}
+
+/// Serve until a stop is asked for, or give `None` when the lease is lost: then
+/// only a new process may go on. What acts on the whole process is not in here,
+/// so that a test can call it.
+async fn serve(
+    opts: ServeOptions,
+    signals: impl FnOnce() -> tokio::sync::mpsc::Receiver<()>,
+) -> Result<Option<StoppedServer>> {
     let (log_tx, _) = broadcast::channel::<control::LogEvent>(1024);
     logging::init_tracing(&opts.log_level, &opts.log_format, log_tx.clone())?;
     tracing::info!(
@@ -853,15 +946,15 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
         tracing::debug!(log_file = %path, "serve log file argument");
     }
 
-    let cache_root = PathBuf::from(&opts.repo_path);
-    if !opts.single_repo {
-        jj_tandem_storage::hold_cache_root(&cache_root)?;
-    }
+    let data_dir = PathBuf::from(&opts.repo_path);
+    let host_dir = data_dir.join(".tandem-host");
+    let bucket = bucket_of(&opts);
+    lease_keeper::hold_data_dir(&host_dir)?;
     let state_dir = opts
         .state_dir
         .clone()
         .or_else(|| std::env::var_os("STATE_DIRECTORY").map(PathBuf::from))
-        .unwrap_or_else(|| cache_root.join(".tandem-host"));
+        .unwrap_or_else(|| host_dir.clone());
     let github_slot = Arc::new(github_mirror::GitHubAppSlot::from_env_or_state_dir(
         state_dir,
     )?);
@@ -874,70 +967,39 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
             "GitHub App mirror integration enabled"
         );
     }
-    let mirror_notify = Arc::new(tokio::sync::Notify::new());
 
-    let auth_mode = opts.auth.into_mode();
-    let (host, api, bucket_status, single_compactor, forge_compactor) = if opts.single_repo {
-        // Without this option, the bucket is a directory that only we use.
-        if let Some(bucket) = opts.bucket.clone() {
-            check_bucket(bucket).await?;
-        }
-        let server = Arc::new(
-            Server::new(cache_root.clone(), opts.bucket.as_deref(), auth_mode)?
-                .with_github_app_slot(Arc::clone(&github_slot))
-                .with_mirror_notify(Arc::clone(&mirror_notify)),
-        );
-        let bucket_status: control::BucketStatus = server.repository.bucket_status().into();
-        (
-            ops::Host::Single(Arc::clone(&server)),
-            http::router(Arc::clone(&server)),
-            bucket_status,
-            Some(server),
-            None,
-        )
+    let directory = if opts.single_repo {
+        Directory::Workspace
     } else {
-        let bucket_spec = opts
-            .bucket
-            .clone()
-            .unwrap_or_else(|| cache_root.join("bucket").to_string_lossy().into_owned());
-        check_bucket(bucket_spec.clone()).await?;
-        let forge = Arc::new(
-            forge::ForgeServer::new(cache_root.clone(), bucket_spec.clone(), auth_mode)?
-                .with_github_app_slot(Arc::clone(&github_slot))
-                .with_mirror_notify(Arc::clone(&mirror_notify)),
-        );
-        tokio::task::spawn_blocking({
-            let forge = Arc::clone(&forge);
-            move || forge.recover_interrupted_catalog_states()
-        })
-        .await
-        .context("catalog recovery task failed")??;
-        let bucket_status = control::BucketStatus {
-            backend: "forge".to_string(),
-            location: bucket_spec,
-            materialized: false,
-            replayed_heads: 0,
-            replayed_entries: 0,
-            replay_ms: 0,
-        };
-        (
-            ops::Host::Forge(Arc::clone(&forge)),
-            forge::router(Arc::clone(&forge)),
-            bucket_status,
-            None,
-            Some(forge),
-        )
+        Directory::Cache
     };
-    let compaction = compaction_actor(host.metrics());
-    let compaction_due = host.compaction_due();
-    let ops = ops::Ops::new(host);
+    let resources = HostResources {
+        guard: bucket
+            .as_ref()
+            .map_or_else(Guard::default, |_| Guard::closed()),
+        ..HostResources::new(directory)
+    };
+    let keeper = match &bucket {
+        Some(bucket) => {
+            // This also creates a directory bucket. After a restart by itself, the
+            // server must not do that: the bucket can be away.
+            let had_lease = std::env::var_os(STARTED_AGAIN).is_some();
+            if !had_lease {
+                check_bucket(bucket.clone()).await?;
+            }
+            lease_keeper::Keeper::start(bucket, &host_dir, &resources, had_lease)?
+        }
+        None => lease_keeper::Keeper::not_needed(),
+    };
+
+    let auth_mode = opts.auth.clone().into_mode();
+    let gate = gate::Gate::new(resources.guard.clone());
+    let ops = ops::Ops::new(&resources, auth_mode.clone());
     let stopped = StoppedServer {
-        cache_root,
+        cache_root: data_dir.clone(),
         repair: ops.repair(),
     };
-    let router = ops.router(api);
-    let single_mirror_server = single_compactor.clone();
-    let forge_mirror_server = forge_compactor.clone();
+    let router = ops.router(gate.router());
 
     let listener = tokio::net::TcpListener::bind(&opts.listen_addr)
         .await
@@ -960,20 +1022,18 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
             }
         });
     }
-    // Not awaited at shutdown: a probe has its own thread, so a bucket that does
-    // not answer cannot keep the process alive.
-    tokio::spawn(ops.watch_bucket());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let control_socket_path = opts.control_socket.clone();
-    if let Some(sock_path) = control_socket_path.clone() {
+    let bucket_status = Arc::new(std::sync::OnceLock::new());
+    if let Some(sock_path) = opts.control_socket.clone() {
         let state = Arc::new(control::ControlState {
             pid: std::process::id(),
             start_time: std::time::Instant::now(),
             repo: opts.repo_path.clone(),
             listen: local_addr.to_string(),
-            shutdown_tx: shutdown_tx.clone(),
+            shutdown_tx,
             log_tx,
-            bucket: bucket_status,
+            ops: ops.clone(),
+            bucket: Arc::clone(&bucket_status),
         });
         tokio::spawn(async move {
             if let Err(error) = control::run_control_socket(sock_path.clone(), state).await {
@@ -981,149 +1041,16 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
             }
         });
     }
-    let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(2);
-    let signal_tx_task = signal_tx.clone();
-    tokio::spawn(async move {
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .expect("SIGINT handler");
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("SIGTERM handler");
-        let mut first = true;
-        loop {
-            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
-            if first {
-                first = false;
-                tracing::warn!("signal received, shutting down gracefully");
-                let _ = signal_tx_task.send(()).await;
-            } else {
-                tracing::error!("second signal received, forcing shutdown");
-                std::process::exit(0);
-            }
+    let mut signals = signals();
+    let stop_requested = async {
+        tokio::select! {
+            _ = signals.recv() => tracing::info!("signal received, draining connections"),
+            Some(()) = shutdown_rx.recv() => tracing::info!("shutdown requested via control socket, draining connections"),
         }
-    });
-    let (compact_stop_tx, mut compact_stop_rx) = tokio::sync::watch::channel(false);
-    let compact_task = if opts.compact_interval_secs > 0 {
-        let interval_secs = opts.compact_interval_secs;
-        tracing::info!(interval_secs, "starting background compaction loop");
-        Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                compaction.set_state(COMPACTION_IDLE);
-                // One loop for both, so one compaction at a time on this host.
-                // What comes due during a pass gets the next one.
-                let is_timer = tokio::select! {
-                    _ = compaction_due.notified() => false,
-                    _ = interval.tick() => true,
-                    changed = compact_stop_rx.changed() => {
-                        if changed.is_err() || *compact_stop_rx.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                compaction.set_state(COMPACTION_RUNNING);
-                if let Some(forge) = &forge_compactor {
-                    let compacted = if is_timer {
-                        forge.compact_due_repos(&compaction).await
-                    } else {
-                        forge.compact_long_tails(&compaction).await
-                    };
-                    tracing::debug!(compacted, is_timer, "background compaction pass complete");
-                } else if let Some(server) = &single_compactor {
-                    match server.compact_if_due(&compaction).await {
-                        Ok(Some(stats)) => {
-                            tracing::info!(
-                                checkpoint_id = %stats.checkpoint_id,
-                                packed_objects = stats.packed_objects,
-                                swept_wal_entries = stats.swept_wal_entries,
-                                "background compaction completed"
-                            );
-                        }
-                        Ok(None) => {
-                            tracing::debug!(
-                                "background compaction skipped; repository is up to date"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "background compaction failed");
-                        }
-                    }
-                }
-            }
-        }))
-    } else {
-        None
     };
-    let (mirror_stop_tx, mut mirror_stop_rx) = tokio::sync::watch::channel(false);
-    let mirror_task = if opts.mirror_interval_secs > 0 {
-        let interval_secs = opts.mirror_interval_secs;
-        let notify = Arc::clone(&mirror_notify);
-        let github_slot = Arc::clone(&github_slot);
-        tracing::info!(interval_secs, "starting background GitHub mirror loop");
-        Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = notify.notified() => {
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                            changed = mirror_stop_rx.changed() => {
-                                if changed.is_err() || *mirror_stop_rx.borrow() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    changed = mirror_stop_rx.changed() => {
-                        if changed.is_err() || *mirror_stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                }
-                if *mirror_stop_rx.borrow() {
-                    break;
-                }
-                if github_slot.current().is_none() {
-                    continue;
-                }
-                if let Some(forge) = &forge_mirror_server {
-                    let synced = forge.sync_due_mirrors().await;
-                    tracing::debug!(synced, "background forge mirror tick complete");
-                } else if let Some(server) = &single_mirror_server {
-                    match server.sync_github_mirror(false, false).await {
-                        Ok(response) => {
-                            if !response.skipped {
-                                tracing::info!(
-                                    refs = response.pushed_refs.len(),
-                                    "background GitHub mirror sync completed"
-                                );
-                            }
-                        }
-                        Err(error)
-                            if error
-                                .downcast_ref::<jj_tandem_repository::InvalidRequest>()
-                                .is_some() =>
-                        {
-                            tracing::debug!(%error, "background GitHub mirror sync skipped");
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "background GitHub mirror sync failed");
-                        }
-                    }
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+    tokio::pin!(stop_requested);
+
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
     let serve = tokio::spawn(std::future::IntoFuture::into_future(
         axum::serve(
             listener,
@@ -1133,25 +1060,74 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
             let _ = drain_rx.await;
         }),
     ));
-    tokio::select! {
-        _ = signal_rx.recv() => tracing::info!("signal received, draining connections"),
-        _ = shutdown_rx.recv() => tracing::info!("shutdown requested via control socket, draining connections"),
-    }
-    let _ = compact_stop_tx.send(true);
-    let _ = mirror_stop_tx.send(true);
-    let _ = drain_tx.send(());
-    if let Some(task) = compact_task {
-        match tokio::time::timeout(Duration::from_secs(5), task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "background compaction task failed"),
-            Err(_) => tracing::warn!("background compaction shutdown timeout reached"),
+    let (stop_loops, stopping) = tokio::sync::watch::channel(false);
+    let mut loops = Vec::new();
+    let opts = Arc::new(opts);
+    let work = async {
+        let since = keeper.active().await;
+        ops.opening();
+        let mirror_notify = Arc::new(tokio::sync::Notify::new());
+        let opened = tokio::task::spawn_blocking({
+            let (opts, github_slot) = (Arc::clone(&opts), Arc::clone(&github_slot));
+            let (mirror_notify, resources) = (Arc::clone(&mirror_notify), resources.clone());
+            move || open_host(&opts, auth_mode, github_slot, mirror_notify, resources)
+        });
+        let (host, api, status) = opened.await.context("the start failed")??;
+        gate.open(api);
+        ops.open(host.clone());
+        let _ = bucket_status.set(status);
+        let took = jj_tandem_storage::guard::now().saturating_sub(since);
+        resources.metrics.lease_took(took);
+        tracing::info!(took_ms = took.as_millis() as u64, "serving");
+        // Not awaited at shutdown: a probe has its own thread, so a bucket that
+        // does not answer cannot keep the process alive.
+        tokio::spawn(ops.clone().watch_bucket());
+        if opts.compact_interval_secs > 0 {
+            let every = Duration::from_secs(opts.compact_interval_secs);
+            loops.push((
+                "compaction",
+                tokio::spawn(compaction_loop(host.clone(), every, stopping.clone())),
+            ));
+        }
+        if opts.mirror_interval_secs > 0 {
+            let every = Duration::from_secs(opts.mirror_interval_secs);
+            let mirror = mirror_loop(host, every, mirror_notify, github_slot, stopping);
+            loops.push(("GitHub mirror", tokio::spawn(mirror)));
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    let end = tokio::select! {
+        biased;
+        () = &mut stop_requested => End::Stopped,
+        () = keeper.lost() => End::LostLease,
+        failed = work => match resources.guard.check() {
+            // The calls that opened the host were stopped by the guard.
+            Err(_) if bucket.is_some() => End::LostLease,
+            _ => End::Failed(failed.err().context("the server ended without a cause")?),
+        },
+    };
+
+    let _ = stop_loops.send(true);
+    gate.leave();
+    if let End::LostLease = end {
+        ops.fence();
+        // A child of this process would outlive the restart.
+        let ended = tokio::task::spawn_blocking(github_mirror::wait_for_commands);
+        tokio::select! {
+            () = &mut stop_requested => {}
+            ended = tokio::time::timeout(RESTART_WITHIN, ended) => {
+                let hangs = ended.is_err();
+                tracing::info!(hangs, "starting again as a standby");
+                return Ok(None);
+            }
         }
     }
-    if let Some(task) = mirror_task {
+    let _ = drain_tx.send(());
+    for (name, task) in loops {
         match tokio::time::timeout(Duration::from_secs(5), task).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "background GitHub mirror task failed"),
-            Err(_) => tracing::warn!("background GitHub mirror shutdown timeout reached"),
+            Ok(Err(error)) => tracing::warn!(%error, "background {name} task failed"),
+            Err(_) => tracing::warn!("background {name} shutdown timeout reached"),
         }
     }
     match tokio::time::timeout(Duration::from_secs(5), serve).await {
@@ -1160,15 +1136,19 @@ pub async fn run_serve(opts: ServeOptions) -> Result<StoppedServer> {
         Ok(Err(error)) => tracing::error!(%error, "http server task failed"),
         Err(_) => tracing::warn!("drain timeout reached"),
     }
-    if let Some(path) = control_socket_path {
-        if let Err(error) = std::fs::remove_file(&path) {
+    keeper.release().await;
+    if let Some(path) = &opts.control_socket {
+        if let Err(error) = std::fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(socket_path = %path, %error, "failed to remove control socket");
             }
         }
     }
     tracing::info!("tandem server stopped");
-    Ok(stopped)
+    match end {
+        End::Failed(error) => Err(error),
+        End::Stopped | End::LostLease => Ok(Some(stopped)),
+    }
 }
 
 /// A server that answers no requests any more.
@@ -1201,6 +1181,122 @@ impl StoppedServer {
                 "local caches are possibly not complete on the disk; \
                  the next server builds them again after a restart of the system"
             ),
+        }
+    }
+}
+
+/// Why the server does not serve any more.
+enum End {
+    Stopped,
+    LostLease,
+    Failed(anyhow::Error),
+}
+
+/// Reports the first signal. The second one ends the process.
+fn stop_signals() -> tokio::sync::mpsc::Receiver<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (first, signals) = tokio::sync::mpsc::channel(1);
+    let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::spawn(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+        tracing::warn!("signal received, shutting down gracefully");
+        let _ = first.send(()).await;
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+        tracing::error!("second signal received, forcing shutdown");
+        std::process::exit(0);
+    });
+    signals
+}
+
+async fn compaction_loop(
+    host: ops::Host,
+    every: Duration,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    let compaction = compaction_actor(host.metrics());
+    let compaction_due = host.compaction_due();
+    tracing::info!(interval = ?every, "starting background compaction loop");
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        compaction.set_state(COMPACTION_IDLE);
+        // One loop for both, so one compaction at a time on this host. What
+        // comes due during a pass gets the next one.
+        let is_timer = tokio::select! {
+            _ = interval.tick() => true,
+            _ = compaction_due.notified() => false,
+            _ = stopping.wait_for(|stopping| *stopping) => return,
+        };
+        compaction.set_state(COMPACTION_RUNNING);
+        match &host {
+            ops::Host::Forge(forge) => {
+                let compacted = if is_timer {
+                    forge.compact_due_repos(&compaction).await
+                } else {
+                    forge.compact_long_tails(&compaction).await
+                };
+                tracing::debug!(compacted, is_timer, "background compaction pass complete");
+            }
+            ops::Host::Single(server) => match server.compact_if_due(&compaction).await {
+                Ok(Some(stats)) => tracing::info!(
+                    checkpoint_id = %stats.checkpoint_id,
+                    packed_objects = stats.packed_objects,
+                    swept_wal_entries = stats.swept_wal_entries,
+                    "background compaction completed"
+                ),
+                Ok(None) => {
+                    tracing::debug!("background compaction skipped; repository is up to date");
+                }
+                Err(error) => tracing::warn!(%error, "background compaction failed"),
+            },
+        }
+    }
+}
+
+async fn mirror_loop(
+    host: ops::Host,
+    every: Duration,
+    notify: Arc<tokio::sync::Notify>,
+    github_slot: Arc<github_mirror::GitHubAppSlot>,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    tracing::info!(interval = ?every, "starting background GitHub mirror loop");
+    let mut interval = tokio::time::interval(every);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        let due = async {
+            tokio::select! {
+                _ = interval.tick() => {}
+                // Several publishes in a row give one sync.
+                _ = notify.notified() => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        };
+        tokio::select! {
+            _ = due => {}
+            _ = stopping.wait_for(|stopping| *stopping) => return,
+        }
+        if github_slot.current().is_none() {
+            continue;
+        }
+        match &host {
+            ops::Host::Forge(forge) => {
+                let synced = forge.sync_due_mirrors().await;
+                tracing::debug!(synced, "background forge mirror tick complete");
+            }
+            ops::Host::Single(server) => match server.sync_github_mirror(false, false).await {
+                Ok(response) if response.skipped => {}
+                Ok(response) => tracing::info!(
+                    refs = response.pushed_refs.len(),
+                    "background GitHub mirror sync completed"
+                ),
+                Err(error) if error.is::<jj_tandem_repository::InvalidRequest>() => {
+                    tracing::debug!(%error, "background GitHub mirror sync skipped");
+                }
+                Err(error) => tracing::warn!(%error, "background GitHub mirror sync failed"),
+            },
         }
     }
 }
@@ -1324,5 +1420,141 @@ mod admission_tests {
         ] {
             assert_eq!(land_failure(&error), expected, "{error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// The names and bytes of all files of a bucket. Without the object of the
+    /// probe, which has its own thread.
+    fn files(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.ends_with("_tandem") {
+                continue;
+            } else if path.is_dir() {
+                files.extend(self::files(&path));
+            } else {
+                files.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+
+    fn options(repo_path: String, bucket: Option<String>) -> ServeOptions {
+        ServeOptions {
+            listen_addr: "127.0.0.1:0".into(),
+            ops_listen_addr: None,
+            repo_path,
+            log_level: "warn".into(),
+            log_format: "text".into(),
+            control_socket: None,
+            daemon: false,
+            log_file: None,
+            bucket,
+            auth: AuthConfig::None,
+            single_repo: false,
+            compact_interval_secs: 0,
+            mirror_interval_secs: 0,
+            state_dir: None,
+        }
+    }
+
+    async fn until_active<T>(socket: &str, server: &tokio::task::JoinHandle<T>) {
+        while !control::client_status(socket).is_ok_and(|status| status.bucket.is_some()) {
+            assert!(!server.is_finished());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The writer claims and the server id are for one server, in each mode. A
+    /// lock ends with its process, so each server here meets the ones before it.
+    #[tokio::test]
+    async fn a_data_directory_has_one_server_in_all_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let bucket = Some(path("bucket"));
+        let modes = [(true, None), (true, bucket.clone()), (false, bucket)];
+        for (first, (single_repo, bucket)) in modes.iter().enumerate() {
+            let data = path(&format!("data-{first}"));
+            let start = |single_repo: bool, bucket: &Option<String>| {
+                let opts = ServeOptions {
+                    single_repo,
+                    ..options(data.clone(), bucket.clone())
+                };
+                let (stop, signals) = tokio::sync::mpsc::channel(1);
+                stop.try_send(()).unwrap();
+                serve(opts, || signals)
+            };
+            assert!(start(*single_repo, bucket).await.unwrap().is_some());
+            for (single_repo, bucket) in &modes {
+                let error = start(*single_repo, bucket).await.err().unwrap();
+                assert!(error.to_string().contains("another tandem server uses"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_lost_the_lease_starts_again_whatever_hangs() {
+        let _one = github_mirror::ONE_WAIT.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::create_dir(path("bucket")).unwrap();
+        let (_signal, signals) = tokio::sync::mpsc::channel(1);
+        let opts = ServeOptions {
+            control_socket: Some(path("socket")),
+            ..options(path("data"), Some(path("bucket")))
+        };
+        let server = tokio::spawn(serve(opts, || signals));
+        until_active(&path("socket"), &server).await;
+
+        let command_that_hangs = github_mirror::COMMANDS.read();
+        let lease = dir.path().join("bucket").join(lease::LEASE_KEY);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&lease).unwrap()).unwrap();
+        record["epoch"] = (record["epoch"].as_u64().unwrap() + 1).into();
+        record["server"] = "another".into();
+        record["process"] = "another".into();
+        std::fs::write(path("new"), record.to_string()).unwrap();
+        std::fs::rename(path("new"), &lease).unwrap();
+        let limit = lease::RENEW_EVERY + RESTART_WITHIN + Duration::from_secs(4);
+        let end = tokio::time::timeout(limit, server).await;
+        assert!(end.expect("it hangs").unwrap().unwrap().is_none());
+        drop(command_that_hangs);
+    }
+
+    /// The flush can take a minute: the next server must not wait for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clean_stop_gives_the_lease_back_before_it_flushes_the_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let cache = dir.path().join("data/repos/app");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir(path("bucket")).unwrap();
+        jj_tandem_storage::enter_cache(&cache).unwrap();
+        let is_complete = || {
+            let mark = std::fs::read(cache.join(jj_tandem_storage::CACHE_MARK)).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&mark).unwrap()["writer"].is_null()
+        };
+        let (_signal, signals) = tokio::sync::mpsc::channel(1);
+        let opts = ServeOptions {
+            control_socket: Some(path("socket")),
+            ..options(path("data"), Some(path("bucket")))
+        };
+        let server = tokio::spawn(serve(opts, || signals));
+        until_active(&path("socket"), &server).await;
+        control::client_shutdown(&path("socket")).unwrap();
+        let stopped = server.await.unwrap().unwrap().expect("it has the lease");
+
+        let bucket = files(&dir.path().join("bucket"));
+        let lease = &bucket[&dir.path().join("bucket").join(lease::LEASE_KEY)];
+        assert!(String::from_utf8_lossy(lease).contains(r#""held":false"#));
+        assert!(!is_complete());
+        stopped.note_clean_stop();
+        assert_eq!(is_complete(), cfg!(target_os = "linux"));
+        assert_eq!(files(&dir.path().join("bucket")), bucket);
     }
 }

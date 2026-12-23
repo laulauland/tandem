@@ -5,9 +5,12 @@
 //! bucket state, or logs).
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +20,7 @@ use base64::Engine as _;
 use jj_tandem_protocol::forge::{validate_github_owner, GitHubAppSource, GitHubAppStatusResponse};
 use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_repository::InvalidRequest;
+use jj_tandem_storage::guard::{Guard, GuardClosed};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::rsa::KeyPair;
 use ring::signature::{KeyPair as _, RSA_PKCS1_SHA256};
@@ -476,11 +480,9 @@ impl GitHubAppAuth {
     /// that a server started long ago cannot put back an old state.
     pub fn push_refs_sync(
         &self,
+        remote: &GitRemote,
         git_dir: &Path,
-        owner: &str,
-        repo: &str,
         refs: &BTreeMap<String, String>,
-        token: &str,
         force: bool,
     ) -> Result<()> {
         if refs.is_empty() {
@@ -491,24 +493,22 @@ impl GitHubAppAuth {
             .map(|branch| format!("refs/heads/{branch}"))
             .collect();
         let seen = match force {
-            true => Some(self.remote_refs(owner, repo, token, &branches)?),
+            true => Some(self.remote_refs(remote, &branches)?),
             false => None,
         };
-        self.push_branches(git_dir, owner, repo, &branches, token, seen.as_ref())
+        self.push_branches(remote, git_dir, &branches, seen.as_ref())
     }
 
     /// With `seen`, a branch can also go back or aside, but only from the value
     /// in there.
     fn push_branches(
         &self,
+        remote: &GitRemote,
         git_dir: &Path,
-        owner: &str,
-        repo: &str,
         branches: &[String],
-        token: &str,
         seen: Option<&BTreeMap<String, String>>,
     ) -> Result<()> {
-        self.run_git("push to", owner, repo, token, |command, url| {
+        self.run_git("push to", remote, |command, url| {
             command.arg("--git-dir").arg(git_dir).arg("push");
             for branch in branches.iter().filter(|_| seen.is_some()) {
                 // Empty: the branch must not exist.
@@ -524,12 +524,10 @@ impl GitHubAppAuth {
 
     fn remote_refs(
         &self,
-        owner: &str,
-        repo: &str,
-        token: &str,
+        remote: &GitRemote,
         branches: &[String],
     ) -> Result<BTreeMap<String, String>> {
-        let listing = self.run_git("ls-remote of", owner, repo, token, |command, url| {
+        let listing = self.run_git("ls-remote of", remote, |command, url| {
             command.arg("ls-remote").arg(url).args(branches);
         })?;
         Ok(String::from_utf8_lossy(&listing)
@@ -540,14 +538,8 @@ impl GitHubAppAuth {
     }
 
     /// Clone a GitHub repository into a bare directory.
-    pub fn clone_bare_sync(
-        &self,
-        owner: &str,
-        repo: &str,
-        token: &str,
-        dest_bare_dir: &Path,
-    ) -> Result<()> {
-        self.run_git("clone of", owner, repo, token, |command, url| {
+    pub fn clone_bare_sync(&self, remote: &GitRemote, dest_bare_dir: &Path) -> Result<()> {
+        self.run_git("clone of", remote, |command, url| {
             command.args(["clone", "--bare", "--quiet"]);
             command.arg(url).arg(dest_bare_dir);
         })?;
@@ -559,17 +551,21 @@ impl GitHubAppAuth {
     fn run_git(
         &self,
         action: &str,
-        owner: &str,
-        repo: &str,
-        token: &str,
+        remote: &GitRemote,
         arguments: impl FnOnce(&mut Command, &str),
     ) -> Result<Vec<u8>> {
+        let GitRemote {
+            owner,
+            repo,
+            token,
+            guard,
+        } = remote;
         let remote_url = format!("{}/{owner}/{repo}.git", self.web_base.trim_end_matches('/'));
         let basic_b64 = BASE64_STANDARD.encode(format!("x-access-token:{token}"));
-        let secrets = [token, basic_b64.as_str()];
+        let secrets = [*token, basic_b64.as_str()];
         let mut command = Command::new("git");
         arguments(&mut command, &remote_url);
-        let output = command
+        command
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "/bin/true")
             .env("GIT_CONFIG_COUNT", "1")
@@ -580,14 +576,13 @@ impl GitHubAppAuth {
             )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| {
-                mirror_error(format!(
-                    "spawn git {action} {owner}/{repo} failed: {}",
-                    redact_secrets(&error.to_string(), &secrets)
-                ))
-            })?;
+            .stderr(Stdio::piped());
+        let output = output_while_open(&mut command, guard).map_err(|error| {
+            mirror_error(format!(
+                "git {action} {owner}/{repo} failed: {}",
+                redact_secrets(&error.to_string(), &secrets)
+            ))
+        })?;
         if !output.status.success() {
             let detail = redact_secrets(&format_git_failure(&output), &secrets);
             return Err(mirror_error(format!(
@@ -596,6 +591,75 @@ impl GitHubAppAuth {
         }
         Ok(output.stdout)
     }
+}
+
+/// A repository on GitHub, with the right to use it.
+pub struct GitRemote<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub token: &'a str,
+    /// Git runs only while this is open.
+    pub guard: &'a Guard,
+}
+
+/// Each command that runs reads this lock.
+pub(crate) static COMMANDS: RwLock<()> = RwLock::new(());
+
+/// For the tests that measure how long a wait for `COMMANDS` takes.
+#[cfg(test)]
+pub(crate) static ONE_WAIT: Mutex<()> = Mutex::new(());
+
+/// Wait until no command of this process runs. The guard is closed, so none
+/// starts, and each one that runs is killed.
+pub(crate) fn wait_for_commands() {
+    drop(COMMANDS.write());
+}
+
+/// Run a command, but kill it and its children when the guard closes: only the
+/// active server may change a remote.
+fn output_while_open(command: &mut Command, guard: &Guard) -> std::io::Result<Output> {
+    let _running = COMMANDS.read();
+    guard.check().map_err(std::io::Error::other)?;
+    let mut child = command.process_group(0).spawn()?;
+    let pipes = [
+        read_to_end(child.stdout.take()),
+        read_to_end(child.stderr.take()),
+    ];
+    let mut outputs = Vec::new();
+    while guard.is_open() {
+        if let Some(pipe) = pipes.get(outputs.len()) {
+            if let Ok(output) = pipe.recv_timeout(Duration::from_millis(100)) {
+                outputs.push(output);
+            }
+        } else if let Some(status) = child.try_wait()? {
+            let [stdout, stderr] = [0, 1].map(|pipe| std::mem::take(&mut outputs[pipe]));
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // SAFETY: a signal to the group that this function made. Its leader was not
+    // waited for, so no other group has the number.
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    child.wait()?;
+    // Do not wait for the end of the output: a helper that left the group can
+    // have it open for ever.
+    Err(std::io::Error::other(GuardClosed))
+}
+
+fn read_to_end(pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (done, output) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        // What was read before an error is all that there is.
+        let _ = pipe.map(|mut pipe| pipe.read_to_end(&mut bytes));
+        let _ = done.send(bytes);
+    });
+    output
 }
 
 #[derive(Clone)]
@@ -2498,17 +2562,121 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
         let dest = temp.path().join("cloned.git");
-        let err =
-            tokio::task::spawn_blocking(move || auth.clone_bare_sync("acme", "demo", token, &dest))
-                .await
-                .unwrap()
-                .unwrap_err();
+        let err = tokio::task::spawn_blocking(move || {
+            auth.clone_bare_sync(&remote("acme", "demo", token), &dest)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(err.downcast_ref::<MirrorPushError>().is_some());
         let message = format!("{err:#}");
         assert!(message.contains("[REDACTED]"));
         assert!(!message.contains(token));
         assert!(!message.contains(&b64));
         server.abort();
+    }
+
+    fn remote<'a>(owner: &'a str, repo: &'a str, token: &'a str) -> GitRemote<'a> {
+        static OPEN: std::sync::LazyLock<Guard> = std::sync::LazyLock::new(Guard::default);
+        GitRemote {
+            owner,
+            repo,
+            token,
+            guard: &OPEN,
+        }
+    }
+
+    /// The children of the command hold its output open, as those of Git do.
+    #[test]
+    fn a_closed_guard_ends_a_command_and_its_children() {
+        let _one = ONE_WAIT.lock();
+        let guard = Guard::closed();
+        let command = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).stdout(Stdio::piped());
+            command
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let late = dir.path().join("late");
+        let write_late = format!("(sleep 2; touch {}) & wait", late.display());
+        output_while_open(&mut command(&format!("touch {}", late.display())), &guard).unwrap_err();
+        assert!(!late.exists(), "a closed guard starts nothing");
+
+        guard.set(Some(
+            jj_tandem_storage::guard::now() + Duration::from_secs(60),
+        ));
+        let output = output_while_open(&mut command("echo done"), &guard).unwrap();
+        assert_eq!(output.stdout, b"done\n");
+
+        guard.set(Some(
+            jj_tandem_storage::guard::now() + Duration::from_millis(300),
+        ));
+        let started = Instant::now();
+        let error = output_while_open(&mut command(&write_late), &guard).unwrap_err();
+        assert!(error.to_string().contains("does not hold the lease"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!late.exists(), "the child of the command is still alive");
+    }
+
+    /// A helper in a session of its own keeps the output open. It says when it
+    /// has left the group, and it ends when the test closes the socket.
+    #[test]
+    fn a_restart_does_not_wait_for_a_helper_that_left_the_group() {
+        const SCRIPT: &str = r#"
+import os, socket, sys
+if os.fork():
+    os.wait()
+else:
+    os.setsid()
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(20)
+    s.connect(sys.argv[1])
+    s.recv(1)
+"#;
+        let _one = ONE_WAIT.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let guard = Guard::closed();
+        guard.set(Some(Duration::MAX));
+        let open = guard.clone();
+        let mut command = Command::new("python3");
+        command.args(["-c", SCRIPT]).arg(path);
+        command.stdout(Stdio::piped());
+        let running = std::thread::spawn(move || output_while_open(&mut command, &open));
+        let (helper, _) = listener.accept().unwrap();
+
+        guard.set(None);
+        let started = Instant::now();
+        assert!(running.join().unwrap().is_err());
+        wait_for_commands();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(helper);
+    }
+
+    #[test]
+    fn a_restart_waits_for_the_end_of_each_command() {
+        let _one = ONE_WAIT.lock();
+        let guard = Guard::closed();
+        guard.set(Some(Duration::MAX));
+        let (dir, open) = (tempfile::tempdir().unwrap(), guard.clone());
+        let work = dir.path().join("work");
+        let script = "while :; do echo >> \"$1\"; sleep 0.01; done & wait";
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "sh"]).arg(&work);
+        command.stdout(Stdio::piped());
+        let running = std::thread::spawn(move || output_while_open(&mut command, &open));
+        while !work.exists() {
+            assert!(!running.is_finished());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        guard.set(None);
+        wait_for_commands();
+        let done = std::fs::read(&work).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&work).unwrap(), done, "it still works");
+        assert!(running.join().unwrap().is_err());
     }
 
     /// The server can stop for any time between the look at GitHub and the push.
@@ -2533,7 +2701,7 @@ mod tests {
         let set = |commit: &str| {
             git(&["-C", "mine.git", "update-ref", "refs/heads/main", commit]);
         };
-        let remote = || git(&["-C", "acme/app.git", "rev-parse", "refs/heads/main"]);
+        let published = || git(&["-C", "acme/app.git", "rev-parse", "refs/heads/main"]);
         let app = GitHubAppAuth::from_config(GitHubAppConfig {
             app_id: 1,
             private_key_pem: generate_rsa_pems().0,
@@ -2545,23 +2713,24 @@ mod tests {
         let mine = dir.path().join("mine.git");
         let [old, foreign, new] = &mut commits;
         let refs = BTreeMap::from([("main".to_string(), old.clone())]);
-        let push = |force| app.push_refs_sync(&mine, "acme", "app", &refs, "token", force);
+        let app_repo = remote("acme", "app", "token");
+        let push = |force| app.push_refs_sync(&app_repo, &mine, &refs, force);
 
         // A forced push creates a branch, and replaces what somebody else did.
         for commit in [&*foreign, &*old] {
             set(commit);
             push(true).unwrap();
-            assert_eq!(remote(), *commit);
+            assert_eq!(published(), *commit);
         }
         let branches = ["refs/heads/main".to_string()];
-        let seen = app.remote_refs("acme", "app", "token", &branches).unwrap();
+        let seen = app.remote_refs(&app_repo, &branches).unwrap();
         set(new);
         assert!(push(false).is_err(), "it is not a child of the old one");
         push(true).unwrap();
 
         set(old);
-        let late = app.push_branches(&mine, "acme", "app", &branches, "token", Some(&seen));
+        let late = app.push_branches(&app_repo, &mine, &branches, Some(&seen));
         assert!(late.is_err());
-        assert_eq!(remote(), *new);
+        assert_eq!(published(), *new);
     }
 }

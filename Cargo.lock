@@ -3088,16 +3088,22 @@ name = "jj-tandem-simulation"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64",
  "gix-hash",
  "jj-lib",
  "jj-tandem-protocol",
  "jj-tandem-repository",
+ "jj-tandem-server",
  "jj-tandem-storage",
  "jj-tandem-test-support",
  "jj-tandem-wal",
  "pollster 0.4.0",
  "proptest",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

@@ -66,9 +66,19 @@ impl ForgeServer {
         bucket_spec: impl Into<String>,
         auth_mode: AuthMode,
     ) -> Result<Self> {
-        let bucket_spec = bucket_spec.into();
         let resources = HostResources::new(Directory::Cache);
-        let bucket = jj_tandem_storage::open(&bucket_spec, &resources.metrics)
+        Self::new_with_resources(cache_root, bucket_spec, auth_mode, resources)
+    }
+
+    /// The host may use the bucket only while the guard of `resources` is open.
+    pub fn new_with_resources(
+        cache_root: PathBuf,
+        bucket_spec: impl Into<String>,
+        auth_mode: AuthMode,
+        resources: HostResources,
+    ) -> Result<Self> {
+        let bucket_spec = bucket_spec.into();
+        let bucket = jj_tandem_storage::open(&bucket_spec, &resources.metrics, &resources.guard)
             .with_context(|| format!("open forge bucket {bucket_spec}"))?;
         let public_url = std::env::var("TANDEM_PUBLIC_URL")
             .unwrap_or_default()
@@ -140,10 +150,6 @@ impl ForgeServer {
         self.max_resident_engines
     }
 
-    pub(crate) fn auth_mode(&self) -> &AuthMode {
-        &self.auth_mode
-    }
-
     pub(crate) fn metrics(&self) -> &Metrics {
         &self.resources.metrics
     }
@@ -159,6 +165,7 @@ impl ForgeServer {
         });
         HostSample {
             ready,
+            lease_left: None,
             resident_engines: self.engines.len(),
             resident_engines_limit: self.max_resident_engines,
             staged_bytes: self.resources.staging_budget.used(),
@@ -364,6 +371,7 @@ impl ForgeServer {
         let is_damaged = !initialize
             && cache_existed
             && !bucket_failed
+            && !error.is::<BucketUnavailable>()
             && !error.is::<HostBusy>()
             && proves_damage(&error);
         if !is_damaged && !error.is::<UntrustedCache>() {
@@ -1974,13 +1982,15 @@ async fn import_github_repo(
     let owner_for_clone = req.owner.clone();
     let repo_for_clone = req.repo.clone();
     let bare_dir_for_clone = bare_dir.clone();
+    let guard = server.resources.guard.clone();
     tokio::task::spawn_blocking(move || {
-        app_for_clone.clone_bare_sync(
-            &owner_for_clone,
-            &repo_for_clone,
-            &token,
-            &bare_dir_for_clone,
-        )
+        let remote = crate::github_mirror::GitRemote {
+            owner: &owner_for_clone,
+            repo: &repo_for_clone,
+            token: &token,
+            guard: &guard,
+        };
+        app_for_clone.clone_bare_sync(&remote, &bare_dir_for_clone)
     })
     .await
     .map_err(|error| ForgeError::internal(anyhow::anyhow!("git clone task failed: {error}")))?
@@ -2151,6 +2161,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
     use std::process::Command;
+    use std::time::Duration;
 
     use axum::body::Body;
     use axum::extract::ConnectInfo;
@@ -2162,6 +2173,8 @@ mod tests {
     use jj_tandem_protocol::hex::to_hex;
     use jj_tandem_repository::protos::simple_op_store::{Operation, View};
     use jj_tandem_repository::protos::simple_store::{tree_value, Commit, Tree};
+    use jj_tandem_repository::{Directory, HostResources};
+    use jj_tandem_storage::guard::Guard;
     use prost::Message as _;
     use tower::ServiceExt as _;
 
@@ -4244,6 +4257,88 @@ mod tests {
         assert_eq!(claim(router, "b").await, StatusCode::OK);
     }
 
+    /// Two reads could give the target of one version with the status of another.
+    #[test]
+    fn a_mirror_answer_comes_from_one_read() {
+        let resources = HostResources {
+            guard: Guard::closed(),
+            ..HostResources::new(Directory::Cache)
+        };
+        resources.guard.set(Some(Duration::MAX));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bucket")).unwrap();
+        let repository = Repository::new_with_faults_and_budget(
+            &crate::user_settings().unwrap(),
+            dir.path().join("cache"),
+            dir.path().join("bucket").to_str(),
+            Arc::default(),
+            resources.clone(),
+        );
+        let server = Server::from_repository(repository.unwrap(), AuthMode::None);
+        let (called, calls) = std::sync::mpsc::channel();
+        resources.guard.pause_before_calls(move |_, key| {
+            let _ = called.send(key.to_string());
+        });
+        server.get_github_mirror_sync().unwrap();
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [jj_tandem_repository::MIRROR_KEY]
+        );
+    }
+
+    /// A repair that waits for the bucket works on the files of the cache. A new
+    /// engine on the same files would get an old version from it.
+    #[tokio::test]
+    async fn a_repair_keeps_its_repository_open() {
+        let resources = HostResources {
+            guard: Guard::closed(),
+            ..HostResources::new(Directory::Cache)
+        };
+        resources.guard.set(Some(Duration::MAX));
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        std::fs::create_dir(&bucket).unwrap();
+        let forge = ForgeServer::new_with_resources(
+            dir.path().join("cache"),
+            bucket.to_string_lossy(),
+            AuthMode::None,
+            resources.clone(),
+        );
+        let forge = Arc::new(forge.unwrap());
+        let router = router(forge.clone());
+        create(&router, "app").await;
+        let post = |path: &'static str, body: serde_json::Value| {
+            call_simple(&router, Method::POST, path, Some(body), &[])
+        };
+        let change = serde_json::json!({"path": "a", "action": "upsert", "contentBase64": "YQ=="});
+        let save = serde_json::json!({"changes": [change]});
+        let saved = post("/repos/app/api/workspaces/w/snapshot", save).await;
+        assert_eq!(saved.0, StatusCode::OK);
+        let window = jj_tandem_repository::CrashWindow::AfterIndexWrite;
+        forge.faults.fail_at(Some(window));
+        let land = serde_json::json!({"source": "workspace:w", "targetBookmark": "main"});
+        assert_ne!(post("/repos/app/api/land", land).await.0, StatusCode::OK);
+
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        let paused = Mutex::new(paused);
+        resources.guard.pause_before_calls(move |operation, key| {
+            if operation == "get" && key.contains("wal/") {
+                let _ = entered.send(());
+                let _ = paused.lock().unwrap().recv();
+            }
+        });
+        let repair = std::thread::spawn({
+            let forge = forge.clone();
+            move || forge.catch_up("app")
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(forge.evict_idle(), 0);
+        drop(resume);
+        repair.join().unwrap().unwrap();
+        assert_eq!(forge.evict_idle(), 1);
+    }
+
     #[tokio::test]
     async fn only_an_open_repository_that_nobody_deletes_catches_up() {
         let harness = harness();
@@ -4562,6 +4657,39 @@ mod tests {
             .caches(&storage(&harness.forge, "gap"))
             .damaged
             .exists());
+    }
+
+    /// The error has no number of the system, but it says nothing about the cache.
+    #[tokio::test]
+    async fn a_bucket_that_is_gone_leaves_the_cache_in_place() {
+        use jj_tandem_storage::guard::Guard;
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, bucket) = (dir.path().join("cache"), dir.path().join("bucket"));
+        std::fs::create_dir(&bucket).unwrap();
+        let guard = Guard::closed();
+        guard.set(Some(std::time::Duration::MAX));
+        let resources = HostResources {
+            guard,
+            ..HostResources::new(Directory::Cache)
+        };
+        let spec = bucket.to_string_lossy();
+        let forge = ForgeServer::new_with_resources(cache.clone(), spec, AuthMode::None, resources);
+        let harness = harness_with_forge(forge.unwrap(), dir, cache);
+        let forge = &harness.forge;
+        create(&harness.router, "project").await;
+        let record = record(forge, "project").unwrap();
+        assert_eq!(forge.evict_idle(), 1);
+
+        let away = bucket.with_file_name("away");
+        std::fs::rename(&bucket, &away).unwrap();
+        let error = forge.open_engine(&record, false).err().unwrap();
+        assert!(error.is::<BucketUnavailable>(), "{error:#}");
+        assert!(!bucket.exists());
+        assert!(forge.repo_cache_dir(record.storage()).exists());
+        // It did not move for a moment either.
+        assert!(!forge.caches(record.storage()).damaged.exists());
+        std::fs::rename(&away, &bucket).unwrap();
+        forge.open_engine(&record, false).unwrap();
     }
 
     fn damage_cache(harness: &Harness) -> (PathBuf, Vec<u8>) {

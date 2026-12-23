@@ -368,6 +368,35 @@ fn an_error_of_the_disk_is_not_a_missing_object() {
 }
 
 #[test]
+fn a_server_with_a_lease_creates_only_the_parts_of_its_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    // The name of the bucket itself can look like a part of one.
+    let bucket = dir.path().join("repos/bucket");
+    let part = bucket.join("repos/project");
+    let refused = |root: &Path| {
+        let guard = crate::guard::Guard::closed();
+        let spec = root.to_str().unwrap();
+        let error = crate::open(spec, &Default::default(), &guard).unwrap_err();
+        assert!(error.is::<crate::BucketUnavailable>());
+        assert!(format!("{error:#}").contains("is not there"), "{error:#}");
+    };
+    refused(&bucket);
+    refused(&part);
+    assert!(!dir.path().join("repos").exists());
+
+    // The place of a disk that is not mounted.
+    fs::create_dir_all(&bucket).unwrap();
+    refused(&part);
+    assert_eq!(fs::read_dir(&bucket).unwrap().count(), 0);
+
+    fs::create_dir(bucket.join("_forge")).unwrap();
+    FsObjectStore::open_existing(&bucket).unwrap();
+    let store = FsObjectStore::open_existing(&part).unwrap();
+    store.put_overwrite("wal/a", b"1").unwrap();
+    assert_eq!(fs::read(part.join("wal/a")).unwrap(), b"1");
+}
+
+#[test]
 fn a_bucket_that_is_gone_is_not_created_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("disk/bucket");

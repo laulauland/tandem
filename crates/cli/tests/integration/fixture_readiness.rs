@@ -27,7 +27,7 @@
 //!
 //! In the tokenless local mode the endpoint and status are the whole handshake:
 //! a single-repository server answers `/api/info` with 200, a forge origin
-//! answers `/healthz` with 200, and a socket connected to itself answers
+//! answers `/readyz` with 200, and a socket connected to itself answers
 //! neither.
 
 #[cfg(target_os = "linux")]

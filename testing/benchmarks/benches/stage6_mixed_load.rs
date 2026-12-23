@@ -188,7 +188,7 @@ impl Host {
                     "--retry-all-errors",
                     "--retry-delay",
                     "1",
-                    &format!("{}/healthz", self.origin),
+                    &format!("{}/readyz", self.origin),
                 ])
                 .stdout(Stdio::null())
                 .status()?;

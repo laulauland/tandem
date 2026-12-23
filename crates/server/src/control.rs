@@ -9,8 +9,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::sync::broadcast;
+
+use crate::ops::Ops;
+use crate::readiness::Role;
 
 // ─── Protocol types ───────────────────────────────────────────────────────────
 
@@ -40,7 +44,8 @@ pub struct StatusResponse {
     pub repo: String,
     pub listen: String,
     pub version: String,
-    /// Absent from servers older than the durability inversion.
+    pub role: Role,
+    /// Absent until this server is the active one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<BucketStatus>,
 }
@@ -65,7 +70,9 @@ pub(crate) struct ControlState {
     pub listen: String,
     pub shutdown_tx: tokio::sync::mpsc::Sender<()>,
     pub log_tx: broadcast::Sender<LogEvent>,
-    pub bucket: BucketStatus,
+    pub ops: Ops,
+    /// Empty until this server is the active one.
+    pub bucket: Arc<OnceLock<BucketStatus>>,
 }
 
 fn level_rank(level: &str) -> u8 {
@@ -141,7 +148,8 @@ async fn handle_control_connection(
                 repo: state.repo.clone(),
                 listen: state.listen.clone(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                bucket: Some(state.bucket.clone()),
+                role: state.ops.role(),
+                bucket: state.bucket.get().cloned(),
             };
             let json = serde_json::to_string(&resp)?;
             writer.write_all(json.as_bytes()).await?;

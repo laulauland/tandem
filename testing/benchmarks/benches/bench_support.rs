@@ -17,7 +17,7 @@ use serde::Serialize;
 use tempfile::TempDir;
 
 // The readiness handshake is the same question in both suites and encodes the
-// same contract — `GET /api/info` or `/healthz`, a `200`. It is written once,
+// same contract — `GET /api/info` or `/readyz`, a `200`. It is written once,
 // next to the test suite that explains it, and compiled in here. The two
 // `wait_for_server` wrappers stay apart on purpose: the tests panic, the benches
 // return a `Result`, and they wait for different lengths of time.
