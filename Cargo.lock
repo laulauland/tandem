@@ -2923,7 +2923,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "clap",
@@ -2953,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-benchmarks"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3003,7 +3003,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-jj"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "gix-hash",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "proptest",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-repository"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3086,7 +3086,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-simulation"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-test-support"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-wal"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "blake2 0.10.6",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "jj-tandem-workspace"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "jj-cli",

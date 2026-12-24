@@ -5,7 +5,7 @@ default-members = ["crates/cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/laulauland/tandem"
@@ -48,14 +48,14 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "json", "registry"] }
 url = "2"
 zstd = "0.13"
 
-jj-tandem-protocol = { package = "jj-tandem-protocol", path = "crates/protocol", version = "0.5.0" }
-jj-tandem-wal = { package = "jj-tandem-wal", path = "crates/wal", version = "0.5.0" }
-jj-tandem-storage = { package = "jj-tandem-storage", path = "crates/storage", version = "0.5.0" }
-jj-tandem-jj = { package = "jj-tandem-jj", path = "crates/jj-interop", version = "0.5.0" }
-jj-tandem-client = { package = "jj-tandem-client", path = "crates/client", version = "0.5.0" }
-jj-tandem-workspace = { package = "jj-tandem-workspace", path = "crates/workspace", version = "0.5.0" }
-jj-tandem-repository = { package = "jj-tandem-repository", path = "crates/repository", version = "0.5.0" }
-jj-tandem-server = { package = "jj-tandem-server", path = "crates/server", version = "0.5.0" }
+jj-tandem-protocol = { package = "jj-tandem-protocol", path = "crates/protocol", version = "0.6.0" }
+jj-tandem-wal = { package = "jj-tandem-wal", path = "crates/wal", version = "0.6.0" }
+jj-tandem-storage = { package = "jj-tandem-storage", path = "crates/storage", version = "0.6.0" }
+jj-tandem-jj = { package = "jj-tandem-jj", path = "crates/jj-interop", version = "0.6.0" }
+jj-tandem-client = { package = "jj-tandem-client", path = "crates/client", version = "0.6.0" }
+jj-tandem-workspace = { package = "jj-tandem-workspace", path = "crates/workspace", version = "0.6.0" }
+jj-tandem-repository = { package = "jj-tandem-repository", path = "crates/repository", version = "0.6.0" }
+jj-tandem-server = { package = "jj-tandem-server", path = "crates/server", version = "0.6.0" }
 jj-tandem-test-support = { package = "jj-tandem-test-support", path = "testing/test-support" }
 
 
