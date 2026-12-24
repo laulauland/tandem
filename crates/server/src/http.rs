@@ -3529,6 +3529,27 @@ mod forge_v2_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_request_for_history_gets_the_next_free_place() {
+        let (_directory, app) = test_app();
+        let ask =
+            |path: &str, body: Body| app.clone().oneshot(request(Method::POST, path, body, None));
+        let path = crate::history_stream::PATH;
+        let mut places = Vec::new();
+        for _ in 0..crate::streaming::MAX_ACTIVE_STREAMS {
+            let endless = futures::stream::pending::<Result<Bytes, Infallible>>();
+            let mut stream = Box::pin(ask(path, Body::from_stream(endless)));
+            assert!(futures::poll!(stream.as_mut()).is_pending());
+            places.push(stream);
+        }
+        let body = history_stream::HistoryRequest::default().encode();
+        let mut next = Box::pin(ask(path, Body::from(body)));
+        let early = tokio::time::timeout(Duration::from_millis(100), next.as_mut()).await;
+        assert!(early.is_err(), "refused, or served without a place");
+        places.pop();
+        assert_eq!(next.await.unwrap().status(), StatusCode::OK);
+    }
+
     async fn fetch_history(
         app: &Router,
         request: Vec<u8>,

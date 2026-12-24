@@ -119,34 +119,30 @@ fn published_workspace_head(server_addr: &str, workspace_name: &str) -> Result<O
     let heads = client
         .get_heads_state()
         .context("cannot read the server's operation heads")?;
+    // The next operation of this workspace would take the place of that one in
+    // the only record of it, and its files would not come back.
+    if heads
+        .unseen_workspaces
+        .iter()
+        .any(|name| name == workspace_name)
+    {
+        bail!(
+            "workspace {workspace_name} has a saved operation that the server cannot read, so its \
+             last files are not available and a clone could lose them; clone with another \
+             workspace name"
+        );
+    }
+
+    // jj reads all of them soon, to index the repository.
+    client.prefetch_history(&heads, workspace_name);
 
     // Every distinct commit any head names for this workspace, in the order the
     // server listed the heads.
     let mut candidates: Vec<CommitId> = Vec::new();
     for head in &heads.heads {
-        // The synthetic root has no stored operation/view or workspace pointer.
-        if head == &client.repo_info().root_operation_id {
-            continue;
-        }
-        let operation_bytes = client
-            .get_operation(head)
-            .context("cannot read an operation the server named as a head")?;
-        let operation_proto =
-            jj_tandem_jj::protos::simple_op_store::Operation::decode(&*operation_bytes)
-                .context("cannot decode an operation")?;
-        let operation = proto_convert::operation_from_proto(operation_proto)
-            .context("cannot read operation")?;
-
-        let view_bytes = client
-            .get_view(operation.view_id.as_bytes())
-            .context("cannot read the view an operation points at")?;
-        let view_proto = jj_tandem_jj::protos::simple_op_store::View::decode(&*view_bytes)
-            .context("cannot decode a view")?;
-        let view = proto_convert::view_from_proto(view_proto).context("cannot read view")?;
-
-        if let Some(commit_id) = view.wc_commit_ids.get(&name) {
-            if !candidates.contains(commit_id) {
-                candidates.push(commit_id.clone());
+        if let Some(commit_id) = workspace_commit_at(&client, head, &name)? {
+            if !candidates.contains(&commit_id) {
+                candidates.push(commit_id);
             }
         }
     }
@@ -170,7 +166,19 @@ fn published_workspace_head(server_addr: &str, workspace_name: &str) -> Result<O
         }
     }
 
-    let chosen = real.first().or_else(|| candidates.first());
+    // Two saves that no operation has merged. The record of the workspace names
+    // the last one that arrived.
+    let mut last_save = None;
+    if real.len() > 1 {
+        if let Some(operation) = heads.workspace_heads.get(workspace_name) {
+            last_save = workspace_commit_at(&client, operation, &name)?;
+        }
+    }
+    let chosen = last_save
+        .as_ref()
+        .filter(|commit| real.contains(commit))
+        .or_else(|| real.first())
+        .or_else(|| candidates.first());
     if real.len() != candidates.len() {
         eprintln!(
             "note: {} operation heads disagree about workspace {workspace_name}; attaching to the \
@@ -180,6 +188,34 @@ fn published_workspace_head(server_addr: &str, workspace_name: &str) -> Result<O
         );
     }
     Ok(chosen.cloned())
+}
+
+/// The commit that a workspace has at an operation.
+fn workspace_commit_at(
+    client: &TandemClient,
+    operation: &[u8],
+    name: &WorkspaceNameBuf,
+) -> Result<Option<CommitId>> {
+    // The synthetic root has no stored operation/view or workspace pointer.
+    if operation == client.repo_info().root_operation_id {
+        return Ok(None);
+    }
+    let operation_bytes = client
+        .get_operation(operation)
+        .context("cannot read an operation the server named as a head")?;
+    let operation_proto =
+        jj_tandem_jj::protos::simple_op_store::Operation::decode(&*operation_bytes)
+            .context("cannot decode an operation")?;
+    let operation =
+        proto_convert::operation_from_proto(operation_proto).context("cannot read operation")?;
+
+    let view_bytes = client
+        .get_view(operation.view_id.as_bytes())
+        .context("cannot read the view an operation points at")?;
+    let view_proto = jj_tandem_jj::protos::simple_op_store::View::decode(&*view_bytes)
+        .context("cannot decode a view")?;
+    let view = proto_convert::view_from_proto(view_proto).context("cannot read view")?;
+    Ok(view.wc_commit_ids.get(name).cloned())
 }
 
 /// Whether a commit is the placeholder jj's workspace creation makes, rather

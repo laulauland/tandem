@@ -42,7 +42,11 @@ pub(crate) struct HistorySummary {
 impl TandemClient {
     /// Cache what jj is about to read for `state`, as far as the server gives
     /// it. Only reads: it neither resolves heads nor publishes.
-    pub(crate) fn prefetch_history(&self, state: &HeadsState, workspace_id: &str) {
+    ///
+    /// Call this before anything reads a head on its own: a head in the cache
+    /// says that its ancestors are there too, and the server then leaves them
+    /// out.
+    pub fn prefetch_history(&self, state: &HeadsState, workspace_id: &str) {
         match self.fetch_history(state, workspace_id) {
             Ok(HistorySummary { requests: 0, .. }) => {}
             Ok(summary) => tracing::debug!(

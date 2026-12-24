@@ -14,6 +14,8 @@ use crate::common::ServerFixture;
 
 use std::path::{Path, PathBuf};
 
+use jj_tandem_wal::{IndexObject, INDEX_KEY};
+
 /// Clone a workspace into a new directory under the fixture, insisting it
 /// worked, and answer what the clone said it did — `created` or `attached`.
 pub fn clone_workspace(fx: &ServerFixture, dir_name: &str, workspace: &str) -> (PathBuf, String) {
@@ -431,6 +433,105 @@ fn work_a_workspace_abandoned_is_not_put_back_by_the_repair() {
         "a clone after the abandon reproduces what the workspace chose to keep, and does not \
          resurrect what it threw away"
     );
+}
+
+/// Start the server again on an index in which the record of `agent-a` names
+/// `operation(index)`, and answer that operation.
+fn restart_with_record(
+    fx: &mut ServerFixture,
+    bucket: &Path,
+    operation: impl FnOnce(&IndexObject) -> String,
+) -> String {
+    fx.stop();
+    let path = bucket.join(INDEX_KEY);
+    let mut index = IndexObject::decode(&std::fs::read(&path).unwrap()).unwrap();
+    let operation = operation(&index);
+    index.version += 1;
+    index
+        .workspace_heads
+        .insert("agent-a".to_string(), operation.clone());
+    std::fs::write(&path, index.encode().unwrap()).unwrap();
+    fx.restart_with_env(&[]);
+    operation
+}
+
+#[test]
+fn a_clone_does_not_take_a_workspace_whose_last_save_the_server_cannot_read() {
+    let bucket = tempfile::tempdir().unwrap();
+    let mut fx = ServerFixture::builder()
+        .args(&["--bucket", bucket.path().to_str().unwrap()])
+        .start();
+    publish_agent_a_work(&fx);
+    let lost = restart_with_record(&mut fx, bucket.path(), |_| "ab".repeat(64));
+
+    let dir = fx.dir("second");
+    let out = fx.run(&dir, &["clone", &fx.addr, ".", "--workspace", "agent-a"]);
+    assert!(!out.status.success(), "the clone must stop");
+    let error = common::stderr_str(&out);
+    assert!(
+        error.contains("workspace agent-a") && error.contains("clone with another workspace name"),
+        "the error names the workspace and a way out:\n{error}"
+    );
+    let index = IndexObject::decode(&std::fs::read(bucket.path().join(INDEX_KEY)).unwrap());
+    assert_eq!(
+        index.unwrap().workspace_heads["agent-a"],
+        lost,
+        "the only record of the save stays"
+    );
+
+    // The way out is open.
+    assert_eq!(clone_workspace(&fx, "other", "agent-b").1, "created");
+}
+
+#[test]
+fn a_clone_takes_the_recorded_one_of_two_saves() {
+    let bucket = tempfile::tempdir().unwrap();
+    let mut fx = ServerFixture::builder()
+        .args(&["--bucket", bucket.path().to_str().unwrap()])
+        .start();
+    let (dir, _) = clone_workspace(&fx, "first", "agent-a");
+    let run = |fx: &ServerFixture, args: &[&str]| {
+        let out = fx.run(&dir, args);
+        common::assert_ok(&out, &format!("{args:?}"));
+        common::stdout_str(&out).trim().to_string()
+    };
+    for name in ["one", "two"] {
+        run(&fx, &["new", "root()", "-m", name]);
+        std::fs::write(dir.join(name), name).unwrap();
+        run(&fx, &["status"]);
+    }
+    run(&fx, &["new", "root()", "-m", "base"]);
+    let base = run(&fx, &["op", "log", "--no-graph", "-n", "1", "-T", "id"]);
+
+    // Two operations on one base move the workspace, and nothing merges them.
+    fx.restart_with_env(&[("TANDEM_TEST_FAIL_RECONCILES", "1000")]);
+    for name in ["one", "two"] {
+        let revision = format!("description(substring:{name})");
+        run(&fx, &["--at-op", &base, "edit", &revision]);
+    }
+
+    // The record names the head that the server lists last.
+    let recorded = restart_with_record(&mut fx, bucket.path(), |index| {
+        assert_eq!(index.op_heads.len(), 2, "{index:?}");
+        index.op_heads.iter().max().unwrap().clone()
+    });
+    let name = run(
+        &fx,
+        &[
+            "--at-op",
+            &recorded,
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            "description",
+        ],
+    );
+
+    let (second, origin) = clone_workspace(&fx, "second", "agent-a");
+    assert_eq!(origin, "attached");
+    assert_eq!(tree_of(&second), [(name.clone(), name.into_bytes())]);
 }
 
 #[test]

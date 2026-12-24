@@ -5,6 +5,8 @@
 //! every request of the daemon, whatever route it takes.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,7 @@ use crate::common::{self, ServerFixture};
 use crate::workspace_daemon::DaemonProcess;
 
 const FOREIGN: &str = "somebody";
+const STREAM_ROUTE: &str = "/api/ops:stream";
 
 /// Finished requests by route template.
 type Requests = BTreeMap<String, u64>;
@@ -188,4 +191,67 @@ fn assert_flat_cost(publish: fn(&ServerFixture, usize)) {
     });
     assert!(few <= 20, "{few} requests after 50 operations");
     assert!(many <= 20, "{many} requests after 200 operations");
+}
+
+/// Publish as somebody else, and leave a server that serves as many history
+/// streams as it can. Longer than it lets a request wait for a place, so that
+/// it refuses at least one.
+fn publish_foreign_and_fill_the_streams(fx: &ServerFixture, count: usize) {
+    publish_foreign(fx, count);
+    let addr = fx.addr.trim_start_matches("http://");
+    // Each announces a body that it does not send.
+    let head =
+        format!("POST {STREAM_ROUTE} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 100\r\n\r\n");
+    let places: Vec<TcpStream> = (0..16)
+        .map(|_| {
+            let mut place = TcpStream::connect(addr).unwrap();
+            place.write_all(head.as_bytes()).unwrap();
+            place
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = common::api_get(&fx.addr, "/metrics").text().unwrap();
+        let full = |line: &str| line == "tandem_history_streams_active 16";
+        if page.lines().any(full) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not all places are taken");
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(places);
+    });
+}
+
+#[test]
+fn a_save_waits_for_a_stream_and_does_not_read_operations_one_by_one() {
+    let (cost, elapsed) = save_after(publish_foreign_and_fill_the_streams, 200, 0);
+    let total: u64 = cost.values().sum();
+    println!("a full host: {total} requests, {elapsed:?}, {cost:?}");
+    // The 16 that held the places count too.
+    assert!(
+        cost[STREAM_ROUTE] >= 16 + 2,
+        "nothing was refused: {cost:?}"
+    );
+    assert!(total <= 16 + 20, "{total} requests: {cost:?}");
+}
+
+#[test]
+fn a_clone_costs_the_same_requests_after_50_and_200_foreign_operations() {
+    let [few, many] = [50, 200].map(|foreign| {
+        let fx = ServerFixture::start();
+        std::fs::write(fx.repo.join("base.txt"), b"base\n").unwrap();
+        let seeded = common::run_tandem_in(&fx.repo, &["new", "-m", "seed"], &fx.home);
+        common::assert_ok(&seeded, "seed the server");
+        publish_foreign(&fx, foreign);
+        let before = requests(&fx);
+        let (root, _) = clone_workspace(&fx, "mine", "agent-a");
+        let cost = since(&before, requests(&fx));
+        println!("{foreign} foreign operations: {cost:?}");
+        assert_eq!(tree_of(&root), [("base.txt".into(), b"base\n".to_vec())]);
+        cost.values().sum::<u64>()
+    });
+    assert_eq!(few, many);
+    assert!(many <= 30, "{many} requests");
 }

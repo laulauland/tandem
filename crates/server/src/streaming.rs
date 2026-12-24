@@ -30,6 +30,11 @@ pub(crate) const MAX_ACTIVE_STREAMS: usize = 16;
 const QUEUED_PIECES: usize = 2;
 const PIECE_BYTES: usize = 64 * 1024;
 
+/// How long a request for history waits here for a place. A publish wakes every
+/// daemon of a repository at once, and each stream takes some milliseconds, so
+/// a place is free long before a refused client would come back.
+const HISTORY_WAIT: Duration = Duration::from_secs(1);
+
 /// Every stream gets this much time, from the moment it has a place.
 const GRACE: Duration = Duration::from_secs(30);
 
@@ -54,8 +59,8 @@ pub(crate) struct Admission {
 impl Admission {
     pub(crate) fn new(metrics: &Metrics) -> Self {
         Self {
-            objects: Pool::new(metrics.object_streams()),
-            history: Pool::new(metrics.history_streams()),
+            objects: Pool::new(metrics.object_streams(), Duration::ZERO),
+            history: Pool::new(metrics.history_streams(), HISTORY_WAIT),
         }
     }
 }
@@ -64,14 +69,17 @@ impl Admission {
 #[derive(Clone)]
 pub(crate) struct Pool {
     places: Arc<Semaphore>,
+    /// How long a request waits for a place before it is refused.
+    wait: Duration,
     metrics: StreamMetrics,
 }
 
 impl Pool {
-    fn new(metrics: &StreamMetrics) -> Self {
+    fn new(metrics: &StreamMetrics, wait: Duration) -> Self {
         metrics.limit(MAX_ACTIVE_STREAMS);
         Self {
             places: Arc::new(Semaphore::new(MAX_ACTIVE_STREAMS)),
+            wait,
             metrics: metrics.clone(),
         }
     }
@@ -85,8 +93,9 @@ impl Pool {
         produce: impl FnOnce(Q, Emit) -> usize + Send + 'static,
     ) -> ApiResult<Response> {
         // Before the body is read: a caller that has to wait costs nothing here,
-        // because it waits at its own end.
-        let Ok(permit) = Arc::clone(&self.places).try_acquire_owned() else {
+        // because it waits at its own end, or here with its headers only.
+        let place = Arc::clone(&self.places).acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout(self.wait, place).await else {
             self.metrics.rejected();
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
