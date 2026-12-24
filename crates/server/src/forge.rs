@@ -2054,19 +2054,6 @@ async fn forward_repository(
         )
     })?;
 
-    let ready = blocking(Arc::clone(&server), {
-        let name = name.as_str().to_string();
-        move |server| Ok(server.catalog.read()?.ready(&name).is_some())
-    })
-    .await
-    .map_err(ForgeError::internal)?;
-    if !ready {
-        return Err(ForgeError::new(
-            axum::http::StatusCode::NOT_FOUND,
-            format!("repository {name} was not found"),
-        ));
-    }
-
     let (connect_info, headers) = auth_inputs(&request);
     let context = authenticate(&server, connect_info, &headers, Some(name.as_str())).await?;
 
@@ -3646,6 +3633,40 @@ mod tests {
         let (status, _) =
             call_with_peer(router, Method::GET, "/api/github/setup", None, addr).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_missing_repository_is_a_secret_like_one_that_is_there() {
+        let [owner, member, stranger] =
+            [5, 6, 7].map(|host| SocketAddr::from(([100, 64, 0, host], 4000)));
+        let admin_of = |scope: &str| {
+            let grants = vec![grant(ForgeRole::Admin, &[scope], None)];
+            tailscale_peer(None, "operator", grants)
+        };
+        let peers = HashMap::from([
+            (owner.ip(), admin_of("*")),
+            (member.ip(), admin_of("team-*")),
+        ]);
+        let harness = harness_with_auth(AuthMode::Tailscale {
+            resolver: Arc::new(MapResolver { peers }),
+            cap_key: DEFAULT_CAP_KEY.to_string(),
+        });
+        let router = &harness.router;
+        let body = serde_json::json!({"name": "other"});
+        let (status, _) =
+            call_with_peer(router, Method::POST, "/api/repos", Some(body), owner).await;
+        assert_eq!(status, StatusCode::CREATED);
+        for (repo, peer, expected) in [
+            ("other", stranger, StatusCode::UNAUTHORIZED),
+            ("missing", stranger, StatusCode::UNAUTHORIZED),
+            ("other", member, StatusCode::FORBIDDEN),
+            ("missing", member, StatusCode::FORBIDDEN),
+            ("team-missing", member, StatusCode::NOT_FOUND),
+        ] {
+            let path = format!("/repos/{repo}/api/heads");
+            let (status, _) = call_with_peer(router, Method::GET, &path, None, peer).await;
+            assert_eq!(status, expected, "{repo} for {peer}");
+        }
     }
 
     #[tokio::test]
