@@ -171,7 +171,6 @@ fn independent_rewrite_predecessors_can_change_server_commit_identity(
                 operation: proto_convert::operation_to_proto(operation.store_operation())
                     .encode_to_vec(),
                 heads: jj_tandem_protocol::wire::UpdateHeadsBody {
-                    old_ids: vec![],
                     new_id: operation.id().hex(),
                     workspace_id: "writer".into(),
                 },

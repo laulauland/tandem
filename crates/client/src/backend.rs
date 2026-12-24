@@ -222,21 +222,10 @@ impl Backend for TandemBackend {
 
     async fn get_related_copies(
         &self,
-        copy_id: &CopyId,
+        _copy_id: &CopyId,
     ) -> BackendResult<Vec<jj_lib::backend::RelatedCopy>> {
-        let maybe_wire_copies = self
-            .client
-            .get_related_copies(copy_id.as_bytes())
-            .map_err(to_backend_err)?;
-
-        if maybe_wire_copies.is_none() {
-            return Err(BackendError::Unsupported(
-                "Copy tracking not supported by server capabilities".into(),
-            ));
-        }
-
         Err(BackendError::Unsupported(
-            "Copy tracking decoding not yet implemented".into(),
+            "Copy tracking not yet supported".into(),
         ))
     }
 

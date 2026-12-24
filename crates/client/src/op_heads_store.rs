@@ -146,10 +146,9 @@ impl OpHeadsStore for TandemOpHeadsStore {
 
     async fn update_op_heads(
         &self,
-        old_ids: &[OperationId],
+        _old_ids: &[OperationId],
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
-        let old_bytes: Vec<Vec<u8>> = old_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
         let new_bytes = new_id.as_bytes().to_vec();
 
         let pending_now = self.pending_updates.fetch_add(1, Ordering::SeqCst) + 1;
@@ -197,7 +196,7 @@ impl OpHeadsStore for TandemOpHeadsStore {
         for attempt in 1..=CAS_MAX_ATTEMPTS {
             let result = self
                 .client
-                .update_op_heads(&old_bytes, &new_bytes, expected_version, &self.workspace_id)
+                .update_op_heads(&new_bytes, expected_version, &self.workspace_id)
                 .map_err(|e| {
                     tracing::error!(
                         rpc_method = "updateOpHeads",

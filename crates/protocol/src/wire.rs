@@ -72,7 +72,7 @@ pub fn canonical_kind_name(name: &str) -> Option<&'static str> {
 // time is a silent mismatch, and one definition cannot be mistyped twice.
 
 pub const PROTOCOL_MAJOR: u16 = 0;
-pub const PROTOCOL_MINOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 2;
 pub const BACKEND_NAME: &str = "tandem";
 pub const OP_STORE_NAME: &str = "tandem_op_store";
 
@@ -80,33 +80,18 @@ pub const OP_STORE_NAME: &str = "tandem_op_store";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RepoCapability {
     WatchHeads,
-    HeadsSnapshot,
-    CopyTracking,
-    /// The server has the `object_stream` route, and tree reads say whether the
-    /// tree is normalized.
-    ObjectStream,
-    /// The server has the `history_stream` route.
-    HistoryStream,
 }
 
 impl RepoCapability {
     pub fn as_str(self) -> &'static str {
         match self {
             RepoCapability::WatchHeads => "watchHeads",
-            RepoCapability::HeadsSnapshot => "headsSnapshot",
-            RepoCapability::CopyTracking => "copyTracking",
-            RepoCapability::ObjectStream => "objectStream",
-            RepoCapability::HistoryStream => "historyStream",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "watchHeads" => Some(RepoCapability::WatchHeads),
-            "headsSnapshot" => Some(RepoCapability::HeadsSnapshot),
-            "copyTracking" => Some(RepoCapability::CopyTracking),
-            "objectStream" => Some(RepoCapability::ObjectStream),
-            "historyStream" => Some(RepoCapability::HistoryStream),
             _ => None,
         }
     }
@@ -175,9 +160,6 @@ pub struct HeadsBody {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateHeadsBody {
-    /// Hex-encoded operation ids this update replaces.
-    #[serde(default)]
-    pub old_ids: Vec<String>,
     /// Hex-encoded operation id this update publishes.
     pub new_id: String,
     /// The workspace the publishing client speaks for, if it named one.

@@ -4533,7 +4533,7 @@ mod tests {
                 Method::POST,
                 &format!("{api}/heads"),
                 Some(json_body(serde_json::json!({
-                    "oldIds": [old], "newId": to_hex(&operation), "workspaceId": ""
+                    "newId": to_hex(&operation), "workspaceId": ""
                 }))),
                 &[("if-match", etag)],
                 None,

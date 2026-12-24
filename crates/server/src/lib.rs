@@ -2,7 +2,6 @@
 
 pub mod auth;
 mod catalog;
-mod compat_v0_5;
 pub mod control;
 pub mod forge;
 pub mod gate;
@@ -773,13 +772,7 @@ fn test_repo_info_text(var: &str, default: &'static str) -> String {
 
 fn test_repo_info_capabilities() -> Vec<String> {
     let Ok(raw) = std::env::var("TANDEM_TEST_REPO_INFO_CAPABILITIES") else {
-        return [
-            wire::RepoCapability::WatchHeads,
-            wire::RepoCapability::ObjectStream,
-            wire::RepoCapability::HistoryStream,
-        ]
-        .map(|capability| capability.as_str().to_string())
-        .to_vec();
+        return vec![wire::RepoCapability::WatchHeads.as_str().to_string()];
     };
     let mut caps = Vec::new();
     for token in raw.trim().split(',') {

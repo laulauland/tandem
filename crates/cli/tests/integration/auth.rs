@@ -553,7 +553,6 @@ fn publish(
     repo: &str,
     forwarded_for: &str,
     version: u64,
-    old_id: &str,
     new_id: &str,
     workspace: &str,
 ) -> (u16, String) {
@@ -562,7 +561,6 @@ fn publish(
         .header("X-Forwarded-For", forwarded_for)
         .header(reqwest::header::IF_MATCH, format!("\"{version}\""))
         .json(&serde_json::json!({
-            "oldIds": [old_id],
             "newId": new_id,
             "workspaceId": workspace,
         }))
@@ -739,7 +737,6 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
         "project",
         AGENT_IP,
         version,
-        &head_id,
         &forged,
         "agent-7",
     );
@@ -888,7 +885,7 @@ fn tailscale_forge_enforces_human_agent_ci_unknown_and_ignores_x_tandem_as() {
     for (path, body, headers) in [
         (
             "/repos/project/api/heads",
-            serde_json::json!({ "oldIds": [], "newId": "00".repeat(64), "workspaceId": "" }),
+            serde_json::json!({ "newId": "00".repeat(64), "workspaceId": "" }),
             vec![("X-Forwarded-For", CI_IP), ("If-Match", "\"0\"")],
         ),
         (

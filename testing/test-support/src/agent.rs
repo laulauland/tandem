@@ -215,13 +215,8 @@ impl Agent {
             TandemClient::connect_as(&cluster.addr, Some(&format!("workspace:{}", self.name)))?;
         let version = client.get_heads_state()?.version;
         let operation = operation.operation();
-        let parents: Vec<_> = operation
-            .parent_ids()
-            .iter()
-            .map(|id| id.as_bytes().to_vec())
-            .collect();
         Ok(client
-            .update_op_heads(&parents, operation.id().as_bytes(), version, &self.name)?
+            .update_op_heads(operation.id().as_bytes(), version, &self.name)?
             .ok)
     }
 

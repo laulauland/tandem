@@ -22,17 +22,14 @@ impl FakeServer {
     fn start(
         reply: impl Fn(usize, &[ObjectKey]) -> (u16, Vec<u8>) + Send + Sync + 'static,
     ) -> Self {
-        Self::with_capabilities(&["objectStream"], move |turn, keys| {
+        Self::with_replies(move |turn, keys| {
             let (status, body) = reply(turn, keys);
             Reply::new(status, body)
         })
     }
 
-    fn with_capabilities(
-        capabilities: &[&str],
-        reply: impl Fn(usize, &[ObjectKey]) -> Reply + Send + Sync + 'static,
-    ) -> Self {
-        let info = mock_server::repo_info(capabilities);
+    fn with_replies(reply: impl Fn(usize, &[ObjectKey]) -> Reply + Send + Sync + 'static) -> Self {
+        let info = mock_server::repo_info();
         let batches = Arc::new(Mutex::new(Vec::new()));
         let seen = batches.clone();
         let http = MockServer::start(move |request| {
@@ -182,7 +179,7 @@ fn a_busy_server_is_asked_again_and_not_forever() {
         ..Reply::new(503, Vec::new())
     };
     let known = objects.clone();
-    let server = FakeServer::with_capabilities(&["objectStream"], move |turn, keys| {
+    let server = FakeServer::with_replies(move |turn, keys| {
         if turn < 5 {
             return busy();
         }
@@ -192,7 +189,7 @@ fn a_busy_server_is_asked_again_and_not_forever() {
     assert_eq!(result.unwrap().objects, 1);
     assert_eq!(received, objects);
 
-    let server = FakeServer::with_capabilities(&["objectStream"], move |_, _| busy());
+    let server = FakeServer::with_replies(move |_, _| busy());
     let (result, _) = fetch(&server, &[objects[0].0]);
     assert!(format!("{:#}", result.unwrap_err()).contains("busy"));
     assert_eq!(server.batches().len(), 10);
@@ -300,17 +297,6 @@ fn an_error_from_the_receiver_stops_the_transfer() {
         });
     assert!(format!("{:#}", result.unwrap_err()).contains("disk full"));
     assert_eq!((calls, server.batches().len()), (1, 1));
-}
-
-#[test]
-fn a_server_without_the_capability_is_not_asked() {
-    let server = FakeServer::with_capabilities(&[], |_, _| Reply::new(200, Vec::new()));
-    let (result, _) = fetch(&server, &[file_key(b"a")]);
-    assert!(result.is_err());
-    assert!(server.batches().is_empty());
-
-    let (result, _) = fetch(&server, &[]);
-    assert_eq!(result.unwrap(), FetchSummary::default());
 }
 
 #[test]

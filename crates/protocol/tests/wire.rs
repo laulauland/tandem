@@ -2,8 +2,8 @@
 //!
 //! Two shapes travel over the wire: JSON bodies, which serde owns, and the
 //! hand-rolled batch frame, which tandem owns. The JSON bodies are checked for
-//! round-tripping because a field that silently renames itself breaks every
-//! older client. The batch frame is checked for that and for what it does with
+//! round-tripping because a field that silently renames itself breaks the
+//! other side. The batch frame is checked for that and for what it does with
 //! bytes it did not write, because it is the one decoder facing a length field
 //! it has no reason to trust.
 
@@ -37,7 +37,7 @@ proptest! {
         let request = PreparedPublish {
             objects: items.into_iter().map(|item| PreparedObject {kind:item.kind,id:vec![3;20],data:item.data}).collect(),
             view, operation,
-            heads: UpdateHeadsBody {old_ids:vec![],new_id:"ab".repeat(64),workspace_id:"writer".into()},
+            heads: UpdateHeadsBody {new_id:"ab".repeat(64),workspace_id:"writer".into()},
         };
         let encoded = encode_prepared_publish(&request);
         prop_assert_eq!(decode_prepared_publish(&encoded).unwrap(),request);
@@ -159,11 +159,10 @@ proptest! {
 
     #[test]
     fn update_heads_body_round_trips(
-        old_ids in proptest::collection::vec("[0-9a-f]{0,32}", 0..8),
         new_id in "[0-9a-f]{0,32}",
         workspace_id in "[a-z]{0,8}",
     ) {
-        let body = UpdateHeadsBody { old_ids, new_id, workspace_id };
+        let body = UpdateHeadsBody { new_id, workspace_id };
         let json = serde_json::to_vec(&body).unwrap();
         prop_assert_eq!(serde_json::from_slice::<UpdateHeadsBody>(&json).unwrap(), body);
     }
@@ -234,18 +233,11 @@ fn object_kind_names_round_trip() {
 
 #[test]
 fn capability_names_round_trip() {
-    for capability in [
-        RepoCapability::WatchHeads,
-        RepoCapability::HeadsSnapshot,
-        RepoCapability::CopyTracking,
-        RepoCapability::ObjectStream,
-        RepoCapability::HistoryStream,
-    ] {
-        assert_eq!(
-            RepoCapability::from_name(capability.as_str()),
-            Some(capability)
-        );
-    }
+    let capability = RepoCapability::WatchHeads;
+    assert_eq!(
+        RepoCapability::from_name(capability.as_str()),
+        Some(capability)
+    );
     assert_eq!(RepoCapability::from_name("watchheads"), None);
 }
 
@@ -260,7 +252,6 @@ fn prepared_frame_roundtrips_and_rejects_every_truncation() {
         view: vec![1, 2],
         operation: vec![3, 4],
         heads: UpdateHeadsBody {
-            old_ids: vec![],
             new_id: "ab".repeat(64),
             workspace_id: "writer".into(),
         },

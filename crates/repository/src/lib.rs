@@ -27,7 +27,6 @@ mod commit_metadata;
 mod compaction;
 mod compaction_delta;
 mod compaction_turns;
-pub mod compat_v0_5;
 #[cfg(test)]
 mod durability_tests;
 mod faults;

@@ -35,7 +35,7 @@ use futures::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::Instrument as _;
 
-use super::{compat_v0_5, BodyPermits, BodyUse, Server};
+use super::{BodyPermits, BodyUse, Server};
 use jj_tandem_protocol::forge::{
     CheckRun, CompactRequest, CompactResponse, DescribeRequest, ForgeEvent, ForgeRole,
     GitHubMirrorResponse, LandConflictBody, LandRequest, LandResponse, ListBookmarksResponse,
@@ -57,8 +57,7 @@ use jj_tandem_storage::BucketUnavailable;
 // axum defaults every `Bytes` body to 2 MiB, which is not a size anyone chose
 // here — it is smaller than plenty of ordinary source files, and a tracked
 // file that grows past it stops the workspace snapshotting at all. The 64 MiB
-// ceiling preserves the established compatibility limit while remaining
-// bounded, because each handler copies the body onto the heap.
+// ceiling is generous but stays bounded, because each handler copies the body onto the heap.
 //
 // The batch endpoint is the one that will press against it — filling a cache
 // or cloning a repo means many blobs in one request. A batch that would not
@@ -93,8 +92,6 @@ pub fn router(server: Arc<Server>) -> Router {
             post(crate::history_stream::stream_history)
                 .layer(DefaultBodyLimit::max(history_stream::MAX_REQUEST_BYTES)),
         )
-        .route(compat_v0_5::FETCH_PATH, post(compat_v0_5::fetch))
-        .route(compat_v0_5::PREFETCH_PATH, post(compat_v0_5::prefetch))
         .route("/api/log", get(get_log))
         .route("/api/diff", get(get_diff))
         .route("/api/tree", get(get_tree))
@@ -216,14 +213,11 @@ async fn require_authority(
             path,
             crate::object_stream::PATH | crate::history_stream::PATH
         );
-    let is_compat_read = method == Method::POST
-        && matches!(path, compat_v0_5::FETCH_PATH | compat_v0_5::PREFETCH_PATH);
     let readonly_check_allowed =
         method == Method::POST && path == "/api/checks" && context.can_write_checks();
     if method != Method::GET
         && method != Method::HEAD
         && !is_stream
-        && !is_compat_read
         && !readonly_check_allowed
         && authority.is_readonly()
     {
@@ -419,7 +413,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
-    pub(crate) fn from_forge(error: anyhow::Error) -> Self {
+    fn from_forge(error: anyhow::Error) -> Self {
         if let Some(conflict) = error.downcast_ref::<jj_tandem_repository::LandConflict>() {
             return Self {
                 status: StatusCode::CONFLICT,
@@ -547,7 +541,7 @@ pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 ///
 /// The failure comes back as it was raised, so that each handler can decide
 /// what its own failure means in HTTP terms.
-pub(crate) async fn blocking<T, F>(server: &Arc<Server>, work: F) -> Result<T>
+async fn blocking<T, F>(server: &Arc<Server>, work: F) -> Result<T>
 where
     F: FnOnce(&Server) -> Result<T> + Send + 'static,
     T: Send + 'static,
@@ -921,7 +915,7 @@ async fn update_heads(
     State(server): State<Arc<Server>>,
     headers: HeaderMap,
     extensions: axum::http::Extensions,
-    Json(mut request): Json<wire::UpdateHeadsBody>,
+    Json(request): Json<wire::UpdateHeadsBody>,
 ) -> ApiResult<Response> {
     let expected_version = expected_version_from_if_match(&headers)?;
     let authority = authority_of(&extensions)?.clone();
@@ -953,11 +947,9 @@ async fn update_heads(
     let caller = caller_of(&extensions, publish_authority, &request.workspace_id);
 
     let started = Instant::now();
-    let old_ids = std::mem::take(&mut request.old_ids).len();
     tracing::debug!(
         rpc_method = "updateOpHeads",
         expected_version,
-        old_ids,
         new_id = %request.new_id,
         workspace_id = request.workspace_id.as_str(),
         "rpc request"
@@ -1787,7 +1779,7 @@ mod admission_tests {
             .unwrap()
             .to_owned();
         let body = serde_json::to_vec(&serde_json::json!({
-            "oldIds": [old], "newId": new_id, "workspaceId": ""
+            "newId": new_id, "workspaceId": ""
         }))
         .unwrap();
         let mut publish = request(
@@ -1822,7 +1814,7 @@ mod admission_tests {
             }
         };
 
-        let publish = br#"{"oldIds": [], "newId": "00", "workspaceId": ""}"#;
+        let publish = br#"{"newId": "00", "workspaceId": ""}"#;
         let (status, body) = send("/api/heads", Some("\"0\""), publish.to_vec()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("1 bytes instead of 64"), "{body}");
@@ -3099,8 +3091,6 @@ mod forge_v2_tests {
             "/api/workspaces/{id}/snapshot",
             "/api/objects:stream",
             "/api/ops:stream",
-            "/api/objects:fetch",
-            "/api/trees:prefetch",
             "/api/search",
         ] {
             assert!(
@@ -3669,150 +3659,6 @@ mod forge_v2_tests {
         ] {
             let (status, bytes) = fetch_history(&app, body, None).await;
             assert_eq!(status, expected, "{name}: {bytes:?}");
-        }
-    }
-
-    /// The bytes that v0.5.0 sends and expects, written out: no code of today
-    /// may define them.
-    #[tokio::test]
-    async fn a_v0_5_0_client_can_still_fetch_and_prefetch() {
-        fn blob(bytes: &[u8]) -> Vec<u8> {
-            [&(bytes.len() as u32).to_le_bytes(), bytes].concat()
-        }
-        /// The kind, id and data of each frame.
-        fn frames(body: &[u8]) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
-            fn take<'a>(rest: &mut &'a [u8], len: usize) -> &'a [u8] {
-                let (head, tail) = rest.split_at(len);
-                *rest = tail;
-                head
-            }
-            fn take_blob(rest: &mut &[u8]) -> Vec<u8> {
-                let len = u32::from_le_bytes(take(rest, 4).try_into().unwrap());
-                take(rest, len as usize).to_vec()
-            }
-            let mut rest = body;
-            assert_eq!(take(&mut rest, 4), b"TBFS");
-            let count = u32::from_le_bytes(take(&mut rest, 4).try_into().unwrap());
-            let mut frames = Vec::new();
-            while !rest.is_empty() {
-                assert_eq!(take(&mut rest, 1), [0], "found");
-                let kind = u16::from_le_bytes(take(&mut rest, 2).try_into().unwrap());
-                frames.push((kind, take_blob(&mut rest), take_blob(&mut rest)));
-            }
-            assert_eq!(frames.len(), count as usize);
-            frames
-        }
-
-        let (_directory, app) = test_app();
-        seed_default_workspace(&app).await;
-        let post = |path: &'static str, body: Vec<u8>| {
-            call(&app, Method::POST, path, Body::from(body), Some("readonly"))
-        };
-
-        const FILE: u8 = 2;
-        let asked = [
-            b"TBFQ\x02\0\0\0".to_vec(),
-            vec![FILE, 0],
-            blob(&HELLO_BLOB.id),
-            vec![FILE, 0],
-            blob(&[7; 20]),
-        ]
-        .concat();
-        let (status, headers, body) = post("/api/objects:fetch", asked.clone()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers[header::CONTENT_TYPE],
-            "application/vnd.tandem.fetch"
-        );
-        let expected = [
-            b"TBFS\x02\0\0\0".to_vec(),
-            vec![0, FILE, 0],
-            blob(&HELLO_BLOB.id),
-            blob(b"hello\n"),
-            vec![1, FILE, 0],
-            blob(&[7; 20]),
-            blob(b""),
-        ]
-        .concat();
-        assert_eq!(body, expected);
-
-        for (name, bad) in [
-            ("a new frame", object_stream::encode_request(&[HELLO_BLOB])),
-            ("cut", asked[..asked.len() - 1].to_vec()),
-            (
-                "one key more than said",
-                [&asked[..], &asked[8..34]].concat(),
-            ),
-            ("unknown kind", b"TBFQ\x01\0\0\0\x63\0\0\0\0\0".to_vec()),
-            ("bad id", b"TBFQ\x01\0\0\0\x02\0\x01\0\0\0x".to_vec()),
-        ] {
-            let (status, _, _) = post("/api/objects:fetch", bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
-        }
-
-        let (status, headers, body) = post("/api/trees:prefetch", br#"{"rev":"@"}"#.to_vec()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers[header::CONTENT_TYPE],
-            "application/vnd.tandem.fetch"
-        );
-        let all = frames(&body);
-        let kinds: Vec<_> = all.iter().map(|(kind, _, _)| *kind).collect();
-        assert_eq!(kinds, [wire::KIND_COMMIT, wire::KIND_TREE, wire::KIND_FILE]);
-        assert_eq!(headers["tandem-commit-id"], to_hex(&all[0].1));
-        assert_eq!(headers["tandem-tree-id"], to_hex(&all[1].1));
-        assert_eq!(all[2].1, HELLO_BLOB.id);
-        assert_eq!(all[2].2, b"hello\n");
-
-        let request = serde_json::json!({
-            "rev": "@",
-            "sparsePaths": ["elsewhere"],
-            "haveIds": [to_hex(&all[0].1)],
-        });
-        let (_, _, body) = post("/api/trees:prefetch", request.to_string().into_bytes()).await;
-        assert_eq!(frames(&body), all[1..2]);
-        let request = serde_json::json!({"rev": "@", "haveIds": [to_hex(&all[1].1)]});
-        let (_, _, body) = post("/api/trees:prefetch", request.to_string().into_bytes()).await;
-        assert_eq!(frames(&body), [all[0].clone(), all[2].clone()]);
-
-        let snapshot = serde_json::json!({
-            "description": "wide",
-            "changes": [
-                {"path": "dir/file", "action": "upsert", "contentBase64": "aGVsbG8K"},
-                {"path": "dir/link", "action": "symlink", "symlinkTarget": "file"},
-                {"path": "other/link", "action": "symlink", "symlinkTarget": "elsewhere"},
-            ]
-        });
-        let path = "/api/workspaces/wide/snapshot";
-        let (status, _, body) = call(&app, Method::POST, path, json_body(snapshot), None).await;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let wide: SnapshotResponse = serde_json::from_slice(&body).unwrap();
-        for (sparse, trees, files, links) in [
-            (vec![], 3, 1, vec!["elsewhere", "file"]),
-            (vec!["dir"], 2, 1, vec!["file"]),
-            (vec!["dir/link"], 2, 0, vec!["file"]),
-            (vec!["dir/file"], 2, 1, vec![]),
-        ] {
-            let request = serde_json::json!({"rev": wide.commit_id, "sparsePaths": sparse});
-            let (status, _, body) =
-                post("/api/trees:prefetch", request.to_string().into_bytes()).await;
-            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-            let data_of = |wanted| {
-                let found = frames(&body).into_iter();
-                let mut data: Vec<_> = found
-                    .filter(|(kind, _, _)| *kind == wanted)
-                    .map(|(_, _, data)| String::from_utf8_lossy(&data).into_owned())
-                    .collect();
-                data.sort();
-                data
-            };
-            assert_eq!(data_of(wire::KIND_TREE).len(), trees, "{sparse:?}");
-            assert_eq!(
-                data_of(wire::KIND_FILE),
-                vec!["hello\n"; files],
-                "{sparse:?}"
-            );
-            assert_eq!(data_of(wire::KIND_SYMLINK), links, "{sparse:?}");
         }
     }
 

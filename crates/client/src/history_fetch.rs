@@ -18,7 +18,7 @@ use jj_tandem_protocol::history_stream::{
     CommitKey, HistoryItem, HistoryReader, HistoryRecord, HistoryRequest, OperationKey,
     MAX_REQUEST_IDS,
 };
-use jj_tandem_protocol::wire::{self, RepoCapability};
+use jj_tandem_protocol::wire;
 
 use crate::cache::{
     entry_size, RepositoryCache, NAMESPACE_COMMIT, NAMESPACE_OPERATION, NAMESPACE_VIEW,
@@ -65,9 +65,6 @@ impl TandemClient {
         let Some(cache) = self.cache() else {
             return Ok(HistorySummary::default());
         };
-        if !self.supports_capability(RepoCapability::HistoryStream) {
-            return Ok(HistorySummary::default());
-        }
         let own_head = state.workspace_heads.get(workspace_id);
         let mut arrivals = Arrivals::new(cache);
         for head in state.heads.iter().chain(own_head) {

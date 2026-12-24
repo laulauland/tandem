@@ -111,7 +111,7 @@ fn info_endpoint_carries_the_compatibility_handshake() {
     let info = json_at(&fx.addr, "/api/info");
 
     assert_eq!(info["protocolMajor"], 0);
-    assert_eq!(info["protocolMinor"], 1);
+    assert_eq!(info["protocolMinor"], 2);
     assert_eq!(info["backendName"], "tandem");
     assert_eq!(info["opStoreName"], "tandem_op_store");
     assert!(
@@ -130,7 +130,7 @@ fn info_endpoint_carries_the_compatibility_handshake() {
             .iter()
             .map(|c| c.as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["watchHeads", "objectStream", "historyStream"]
+        vec!["watchHeads"]
     );
 }
 
@@ -312,7 +312,6 @@ fn heads_carry_an_etag_and_a_stale_if_match_is_a_conflict() {
         .post(common::api_url(&fx.addr, "/api/heads"))
         .header(reqwest::header::IF_MATCH, format!("\"{}\"", version + 1))
         .json(&serde_json::json!({
-            "oldIds": [head_id],
             "newId": head_id,
             "workspaceId": "",
         }))

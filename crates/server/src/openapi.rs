@@ -900,22 +900,6 @@ const OPENAPI_JSON: &str = r##"{
                     }
                 }
             },
-            "/api/objects:fetch": {
-                "post": {
-                    "operationId": "fetchObjectsV05",
-                    "deprecated": true,
-                    "summary": "Batch read for v0.5.0 clients",
-                    "responses": {"200": {"description": "Object frames"}}
-                }
-            },
-            "/api/trees:prefetch": {
-                "post": {
-                    "operationId": "prefetchTreeV05",
-                    "deprecated": true,
-                    "summary": "Tree prefetch for v0.5.0 clients",
-                    "responses": {"200": {"description": "Object frames"}}
-                }
-            },
             "/api/log": {
                 "get": {
                     "operationId": "getLog",

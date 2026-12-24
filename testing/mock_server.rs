@@ -141,7 +141,7 @@ fn read_request(reader: &mut impl std::io::BufRead) -> Option<Request> {
 }
 
 /// What `/api/info` says about an empty repository.
-pub fn repo_info(capabilities: &[&str]) -> wire::RepoInfoBody {
+pub fn repo_info() -> wire::RepoInfoBody {
     wire::RepoInfoBody {
         protocol_major: wire::PROTOCOL_MAJOR,
         protocol_minor: wire::PROTOCOL_MINOR,
@@ -154,6 +154,6 @@ pub fn repo_info(capabilities: &[&str]) -> wire::RepoInfoBody {
         root_change_id: to_hex(&[0; 16]),
         empty_tree_id: to_hex(&[1; 20]),
         root_operation_id: to_hex(&[0; 64]),
-        capabilities: capabilities.iter().map(|name| name.to_string()).collect(),
+        capabilities: Vec::new(),
     }
 }

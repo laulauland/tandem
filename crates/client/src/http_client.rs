@@ -142,13 +142,6 @@ pub struct HeadsState {
     pub unseen_workspaces: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct HeadsSnapshot {
-    pub heads: Vec<Vec<u8>>,
-    pub version: u64,
-}
-
 /// What the server answered a writer-role claim with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriterClaim {
@@ -351,11 +344,6 @@ impl TandemClient {
 
     pub fn repo_info(&self) -> &RepoInfoResponse {
         &self.repo_info
-    }
-
-    /// Probe one capability without failing the connection over it.
-    pub fn supports_capability(&self, capability: RepoCapability) -> bool {
-        self.repo_info.capabilities.contains(&capability)
     }
 
     // ─── Request plumbing ─────────────────────────────────────────────
@@ -585,11 +573,6 @@ impl TandemClient {
 
     // ─── Store methods ────────────────────────────────────────────────
 
-    #[allow(dead_code)]
-    pub fn get_repo_info(&self) -> Result<RepoInfoResponse> {
-        Ok(self.repo_info.clone())
-    }
-
     /// Take the writer role for a workspace, or keep it.
     ///
     /// The same holder asking again renews; anybody else asking while the
@@ -643,21 +626,9 @@ impl TandemClient {
             true => verify::TreeId::Normalized,
             false => verify::TreeId::Exact,
         };
-        match verify_object(kind, id, &data, tree_id) {
-            Ok(()) => self.store_in_cache(kind_name, id, &data),
-            // Nobody checked it, so it must not reach other workspaces.
-            Err(_) if self.takes_unverified_tree(kind, id, &data) => {}
-            Err(error) => return Err(error),
-        }
+        verify_object(kind, id, &data, tree_id)?;
+        self.store_in_cache(kind_name, id, &data);
         Ok(data)
-    }
-
-    /// Delete with v0.5.0. A server of that time cannot say that a tree with
-    /// old file modes is right, so its client has to believe it.
-    fn takes_unverified_tree(&self, kind: u16, id: &[u8], data: &[u8]) -> bool {
-        kind == wire::KIND_TREE
-            && !self.supports_capability(RepoCapability::ObjectStream)
-            && verify_object(kind, id, data, verify::TreeId::Normalized).is_ok()
     }
 
     pub fn get_cached_object(&self, kind: u16, id: &[u8]) -> Option<Vec<u8>> {
@@ -670,18 +641,7 @@ impl TandemClient {
         }) {
             return Some(data);
         }
-        let cache = self.cache.as_ref()?;
-        let data = cache.get(namespace, id)?;
-        // Older clients stored commits without this check, and jj panics on a
-        // bad one. Everything else was checked against its id.
-        if kind == wire::KIND_COMMIT {
-            if let Err(error) = verify::commit(id, &data) {
-                tracing::warn!(error = %format!("{error:#}"), "discarding a cached commit");
-                cache.discard(namespace, id);
-                return None;
-            }
-        }
-        Some(data)
+        self.cache.as_ref()?.get(namespace, id)
     }
 
     /// Write an object and hand back its id and the bytes the server settled
@@ -890,13 +850,11 @@ impl TandemClient {
 
     pub fn update_op_heads(
         &self,
-        old_ids: &[Vec<u8>],
         new_id: &[u8],
         expected_version: u64,
         workspace_id: &str,
     ) -> Result<UpdateHeadsResult> {
         let body = wire::UpdateHeadsBody {
-            old_ids: old_ids.iter().map(|id| to_hex(id)).collect(),
             new_id: to_hex(new_id),
             workspace_id: workspace_id.to_string(),
         };
@@ -964,21 +922,6 @@ impl TandemClient {
             heads: state.heads,
             version: state.version,
         })
-    }
-
-    /// Not part of the HTTP API surface: no server ever implemented it and no
-    /// caller needs it. It stays as a `None` so the capability gate above it
-    /// keeps its shape.
-    #[allow(dead_code)]
-    pub fn get_heads_snapshot(&self) -> Result<Option<HeadsSnapshot>> {
-        Ok(None)
-    }
-
-    /// Copy tracking has no endpoint. It never had a working RPC either — the
-    /// server answered `unimplemented` and never advertised the capability —
-    /// so `None` here is the same answer the transport this replaced gave.
-    pub fn get_related_copies(&self, _copy_id: &[u8]) -> Result<Option<Vec<Vec<u8>>>> {
-        Ok(None)
     }
 
     pub fn resolve_op_prefix(&self, hex_prefix: &str) -> Result<(PrefixResult, Option<Vec<u8>>)> {
@@ -2371,22 +2314,17 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_with_another_id_needs_the_mark_of_a_server_that_can_give_it() {
+    fn a_tree_with_another_id_needs_the_mark_of_the_server() {
         use crate::mock_server::{repo_info, MockServer, Reply};
         use prost::Message as _;
 
         let tree = jj_tandem_jj::protos::simple_store::Tree::default().encode_to_vec();
         let id = [9; 20];
-        for (capabilities, marked, accepted, cached) in [
-            (&["objectStream"][..], false, false, false),
-            (&["objectStream"], true, true, true),
-            // Nobody checked this one.
-            (&[], false, true, false),
-        ] {
+        for marked in [false, true] {
             let body = tree.clone();
             let server = MockServer::start(move |request| {
                 if request.path == "/api/info" {
-                    return Reply::json(&repo_info(capabilities));
+                    return Reply::json(&repo_info());
                 }
                 let mut reply = Reply::new(200, body.clone());
                 if marked {
@@ -2400,9 +2338,9 @@ mod tests {
                 TandemClient::connect_with_cache(&server.addr, &[], cache_at(tmp.path()), None)
                     .unwrap();
             let got = client.get_object(wire::KIND_TREE, &id);
-            assert_eq!(got.ok(), accepted.then(|| tree.clone()), "{capabilities:?}");
+            assert_eq!(got.ok(), marked.then(|| tree.clone()));
             let held = client.get_cached_object(wire::KIND_TREE, &id);
-            assert_eq!(held, cached.then(|| tree.clone()), "{capabilities:?}");
+            assert_eq!(held, marked.then(|| tree.clone()));
         }
     }
 
@@ -2423,7 +2361,7 @@ mod tests {
             let turn = AtomicUsize::new(0);
             let server = MockServer::start(move |request| {
                 if request.path == "/api/info" {
-                    return Reply::json(&repo_info(&[]));
+                    return Reply::json(&repo_info());
                 }
                 if turn.fetch_add(1, Ordering::SeqCst) < failures {
                     return Reply::new(status, Vec::new());
@@ -2449,7 +2387,7 @@ mod tests {
         let (body, header) = (settled.clone(), to_hex(&id));
         let server = MockServer::start(move |request| {
             if request.path == "/api/info" {
-                return Reply::json(&repo_info(&[]));
+                return Reply::json(&repo_info());
             }
             let mut reply = Reply::new(200, body.clone());
             reply.headers.push((wire::HEADER_OBJECT_ID, header.clone()));

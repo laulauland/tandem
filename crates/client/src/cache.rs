@@ -249,14 +249,6 @@ impl RepositoryCache {
         Ok(())
     }
 
-    /// Remove an entry that is intact but of no use, so that `put` can replace
-    /// it.
-    pub(crate) fn discard(&self, namespace: &str, id: &[u8]) {
-        if let Some(path) = self.entry_path(namespace, id) {
-            let _ = fs::remove_file(path);
-        }
-    }
-
     /// `<namespace>/<first two hex digits>/<rest>` below the scope.
     ///
     /// The two-digit fanout is git's, for the same reason: a flat directory of
@@ -878,7 +870,7 @@ mod tests {
     #[test]
     fn nothing_outside_the_current_layout_is_read_or_removed() {
         let tmp = tempfile::tempdir().expect("temp dir");
-        // What v0.5.0 left behind, and somebody else's file.
+        // An entry outside the layout, and somebody else's file.
         let old = tmp.path().join("file/01/02");
         fs::create_dir_all(old.parent().unwrap()).unwrap();
         fs::write(&old, vec![7; 100_000]).unwrap();

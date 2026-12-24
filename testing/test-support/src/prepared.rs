@@ -111,7 +111,6 @@ impl LocalPreparation {
             view: proto_convert::view_to_proto(op.view().block_on()?.store_view()).encode_to_vec(),
             operation: proto_convert::operation_to_proto(op.store_operation()).encode_to_vec(),
             heads: wire::UpdateHeadsBody {
-                old_ids: op.parent_ids().iter().map(|id| id.hex()).collect(),
                 new_id: op.id().hex(),
                 workspace_id: self.name.as_str().to_owned(),
             },

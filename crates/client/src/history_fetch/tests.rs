@@ -228,10 +228,10 @@ impl Served {
     fn new(
         stored: Arc<Stored>,
         heads: Arc<Mutex<wire::HeadsBody>>,
-        capabilities: &[&str],
+        streams: bool,
         cuts: Cuts,
     ) -> Self {
-        let info = mock_server::repo_info(capabilities);
+        let info = mock_server::repo_info();
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = log.clone();
         let mut breaks = cuts.breaks.into_iter();
@@ -252,6 +252,7 @@ impl Served {
                 ["objects", kind, id] => {
                     read(repository.get_object_sync(kind, &from_hex(id).unwrap()))
                 }
+                ["ops:stream"] if !streams => Reply::new(404, Vec::new()),
                 ["ops:stream"] => {
                     let asked = HistoryRequest::decode(&request.body).unwrap();
                     let mut body = Vec::new();
@@ -391,8 +392,8 @@ fn load_twice(
 ) -> [Round; 2] {
     let stored = Arc::new(Stored::new(graph, damaged));
     let heads = Arc::new(Mutex::new(heads_body(0, Vec::new(), "")));
-    let old = Served::new(stored.clone(), heads.clone(), &[], cuts.clone());
-    let new = Served::new(stored.clone(), heads.clone(), &["historyStream"], cuts);
+    let single = Served::new(stored.clone(), heads.clone(), false, cuts.clone());
+    let streamed = Served::new(stored.clone(), heads.clone(), true, cuts);
     let split = split.index(graph.len()) + 1;
     let tips = |count: usize| -> BTreeSet<usize> {
         let named: BTreeSet<_> = graph[..count].iter().flat_map(|n| &n.parents).collect();
@@ -408,8 +409,8 @@ fn load_twice(
             (loaded, log)
         };
         Round {
-            one_by_one: load(&old),
-            streamed: load(&new),
+            one_by_one: load(&single),
+            streamed: load(&streamed),
         }
     })
 }
@@ -431,8 +432,9 @@ proptest! {
             prop_assert_eq!(&one_by_one.entries, &streamed.entries);
             // Only more history in the cache can prove a head superfluous.
             prop_assert!(streamed.heads.iter().all(|head| one_by_one.heads.contains(head)));
-            let singles = round.streamed.1.iter().filter(|path| !path.ends_with(":stream"));
-            prop_assert!(singles.count() <= round.one_by_one.1.len());
+            let [singles, all] = [&round.streamed.1, &round.one_by_one.1]
+                .map(|log| log.iter().filter(|path| !path.ends_with(":stream")).count());
+            prop_assert!(singles <= all);
         }
     }
 
@@ -475,7 +477,7 @@ fn the_loaded_history_shows_that_the_workspace_head_is_behind() {
         let served = Served::new(
             stored,
             Arc::new(Mutex::new(heads)),
-            &["historyStream"],
+            true,
             Cuts { limits, breaks },
         );
         let heads = futures::executor::block_on(served.store.get_op_heads()).unwrap();
@@ -541,14 +543,7 @@ struct FakeServer {
 
 impl FakeServer {
     fn start(reply: impl Fn(usize, &HistoryRequest) -> Reply + Send + Sync + 'static) -> Self {
-        Self::with_capabilities(&["historyStream"], reply)
-    }
-
-    fn with_capabilities(
-        capabilities: &[&str],
-        reply: impl Fn(usize, &HistoryRequest) -> Reply + Send + Sync + 'static,
-    ) -> Self {
-        let info = mock_server::repo_info(capabilities);
+        let info = mock_server::repo_info();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
         let http = MockServer::start(move |request| {
@@ -868,12 +863,8 @@ fn no_operation_is_cached_without_its_parents() {
 }
 
 #[test]
-fn only_a_client_with_a_cache_asks_and_only_a_server_with_the_route() {
+fn only_a_client_with_a_cache_asks_and_only_for_operations() {
     let wanted = heads(&[row(1)[0].0]);
-    let old = FakeServer::with_capabilities(&["objectStream"], |_, _| panic!("asked"));
-    let summary = old.client().fetch_history(&wanted, WORKSPACE).unwrap();
-    assert_eq!(summary, HistorySummary::default());
-
     let new = FakeServer::start(|_, _| panic!("asked"));
     let without_cache = connect(&new.http, None);
     let summary = without_cache.fetch_history(&wanted, WORKSPACE).unwrap();
@@ -1028,29 +1019,6 @@ fn a_response_that_gives_an_operation_twice_is_read_no_further() {
     assert_eq!(server.requests().len(), 1);
 }
 
-/// v0.5.0 cached commits without a look at their structure.
-#[test]
-fn a_cached_commit_that_jj_cannot_use_is_read_again() {
-    let server = MockServer::start(|request| match request.path.as_str() {
-        "/api/info" => Reply::json(&mock_server::repo_info(&[])),
-        _ => Reply::new(200, commit("whole")),
-    });
-    let directory = tempfile::tempdir().unwrap();
-    let client = connect(&server, Some(Arc::new(DiskCache::open(directory.path()))));
-    let id = [1; 20];
-    let without_tree = simple_store::Commit {
-        change_id: vec![5; 16],
-        ..Default::default()
-    };
-    client.store_in_cache(NAMESPACE_COMMIT, &id, &without_tree.encode_to_vec());
-    let read = client.get_object(wire::KIND_COMMIT, &id).unwrap();
-    assert_eq!(read, commit("whole"));
-    let cache = client.cache().unwrap();
-    assert_eq!(cache.get(NAMESPACE_COMMIT, &id), Some(commit("whole")));
-    let read = client.get_cached_object(wire::KIND_COMMIT, &id);
-    assert_eq!(read, Some(commit("whole")));
-}
-
 #[test]
 fn heads_that_did_not_fit_in_a_request_are_asked_for_next() {
     let operations: BTreeMap<_, _> = (0..=MAX_REQUEST_IDS)
@@ -1085,7 +1053,7 @@ fn a_slow_stream_does_not_bring_back_an_old_version() {
     let loads = AtomicUsize::new(0);
     let row = row(1);
     let server = MockServer::start(move |request| match request.path.as_str() {
-        "/api/info" => Reply::json(&mock_server::repo_info(&["historyStream"])),
+        "/api/info" => Reply::json(&mock_server::repo_info()),
         "/api/heads" => {
             let version = loads.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             let id = to_hex(&row[0].0);

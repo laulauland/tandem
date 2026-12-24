@@ -362,7 +362,7 @@ mod tests {
             let blob =
                 |key: ObjectKey| format!("/api/objects/{}/{}", key.kind.name(), to_hex(&key.id));
             match (request.method.as_str(), request.path.as_str()) {
-                ("GET", "/api/info") => Reply::json(&repo_info(&["objectStream"])),
+                ("GET", "/api/info") => Reply::json(&repo_info()),
                 ("GET", path) if path.starts_with("/api/tree?") => Reply::json(&tree),
                 ("POST", "/api/objects:stream") => {
                     let keys =

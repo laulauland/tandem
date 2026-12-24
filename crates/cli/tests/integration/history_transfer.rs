@@ -91,9 +91,7 @@ fn publish_foreign(fx: &ServerFixture, count: usize) {
         client
             .put_operation_with_view(&view, &operation, &id, &view_id)
             .unwrap();
-        let updated = client
-            .update_op_heads(&state.heads[..1], &id, state.version, FOREIGN)
-            .unwrap();
+        let updated = client.update_op_heads(&id, state.version, FOREIGN).unwrap();
         assert!(updated.ok);
     }
 }

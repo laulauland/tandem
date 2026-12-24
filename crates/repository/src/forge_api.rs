@@ -180,7 +180,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(crate) fn parse_sparse_paths(paths: &[String]) -> Result<Vec<RepoPathBuf>> {
+    fn parse_sparse_paths(paths: &[String]) -> Result<Vec<RepoPathBuf>> {
         let mut parsed = Vec::with_capacity(paths.len());
         for path in paths {
             let repo_path = RepoPathBuf::from_relative_path(Path::new(path))
@@ -641,7 +641,7 @@ impl Repository {
 
     // ─── Server-evaluated queries ─────────────────────────────────────────────
 
-    pub(crate) fn tree_id_hex(commit: &Commit) -> String {
+    fn tree_id_hex(commit: &Commit) -> String {
         commit
             .tree_ids()
             .as_resolved()

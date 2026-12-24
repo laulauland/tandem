@@ -175,7 +175,7 @@ used objects go first. It is safe to delete the directory at any time.
 - If you revoke a grant, the server refuses new reads immediately, but objects
   that were already downloaded stay on the client, as do its workspaces.
 - Releases up to v0.5.0 wrote entries outside `objects-v2`. Tandem does not read
-  or remove them. Delete them when no older client uses the directory.
+  or remove them, and you can delete them.
 
 ## Monitoring
 
@@ -657,7 +657,8 @@ To upgrade, keep the old binary and its configuration, [test the new binary with
 the bucket](#restore-and-test-the-backup), and then
 [update the standby first](#run-a-standby). Without a standby, stop the server, replace the
 binary, and start it. In both cases [check the exact bytes](#check-the-exact-bytes) at the
-end. Upgrade the clients at the same time.
+end. Upgrade the clients at the same time: if the protocol versions differ, the client stops
+with `repo compatibility mismatch`.
 
 ### From v0.5.0
 

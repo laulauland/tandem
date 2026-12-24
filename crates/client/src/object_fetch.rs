@@ -16,7 +16,6 @@ use jj_tandem_protocol::hex::to_hex;
 use jj_tandem_protocol::object_stream::{
     Answer, AnswerReader, ObjectKey, ObjectKind, MAX_REQUEST_OBJECTS,
 };
-use jj_tandem_protocol::wire::RepoCapability;
 use prost::Message as _;
 
 use crate::cache::entry_size;
@@ -139,10 +138,6 @@ impl TandemClient {
                 }
                 Step::Fetch(batch) => batch,
             };
-            ensure!(
-                self.supports_capability(RepoCapability::ObjectStream),
-                "the server cannot stream objects"
-            );
             let before = (summary.objects, summary.refused);
             let result = self.fetch_batch(&batch, walk, &mut receive, &mut summary);
             if (summary.objects, summary.refused) != before {
