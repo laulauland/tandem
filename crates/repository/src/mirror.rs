@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use jj_lib::backend::CommitId;
@@ -21,23 +20,12 @@ use jj_tandem_storage::CasError;
 use serde::{Deserialize, Serialize};
 
 use crate::git_bundle::validate_git_branch_name;
-use crate::{InvalidRequest, Repository};
+use crate::{invalid_request, now_unix_secs, Repository};
 
 pub const MIRROR_KEY: &str = "mirror/github.json";
 /// Where v0.5.0 keeps the status, beside an object with only the settings.
 const OLD_STATUS_KEY: &str = "mirror/status.json";
 const MAX_CAS_ATTEMPTS: usize = 16;
-
-fn invalid_request(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(InvalidRequest(message.into()))
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
 
 /// What the bucket knows about the mirror. No mirror is an empty one.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -451,7 +439,7 @@ mod tests {
                 })
                 .expect_err("invalid owner must fail");
             assert!(
-                err.downcast_ref::<InvalidRequest>().is_some(),
+                err.downcast_ref::<crate::InvalidRequest>().is_some(),
                 "expected InvalidRequest for owner {bad_owner:?}, got {err:#}"
             );
         }
@@ -467,7 +455,7 @@ mod tests {
                 })
                 .expect_err("invalid repo must fail");
             assert!(
-                err.downcast_ref::<InvalidRequest>().is_some(),
+                err.downcast_ref::<crate::InvalidRequest>().is_some(),
                 "expected InvalidRequest for repo {bad_repo:?}, got {err:#}"
             );
         }
@@ -483,7 +471,7 @@ mod tests {
                 })
                 .expect_err("invalid bookmark must fail");
             assert!(
-                err.downcast_ref::<InvalidRequest>().is_some(),
+                err.downcast_ref::<crate::InvalidRequest>().is_some(),
                 "expected InvalidRequest for bookmark {bad_bookmark:?}, got {err:#}"
             );
         }
@@ -792,7 +780,7 @@ mod tests {
         let err = repo
             .materialize_mirror_git_repo_sync(&BTreeMap::new())
             .expect_err("empty refs rejected");
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err.downcast_ref::<crate::InvalidRequest>().is_some());
 
         let binary_bytes = b"binary \x00\x01\xff bytes\n".to_vec();
         let script_bytes = b"#!/bin/sh\necho mirror\n".to_vec();
@@ -874,7 +862,7 @@ mod tests {
                 "not-hex".to_string(),
             )]))
             .expect_err("invalid hex rejected");
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err.downcast_ref::<crate::InvalidRequest>().is_some());
 
         let (_temp, git_dir) = cold
             .materialize_mirror_git_repo_sync(&resolved)

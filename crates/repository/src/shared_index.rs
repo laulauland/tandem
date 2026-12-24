@@ -20,6 +20,7 @@ use jj_lib::op_store::OperationId;
 use jj_lib::operation::Operation;
 use jj_lib::store::Store;
 use jj_tandem_jj::ids::is_root_operation_hex;
+use jj_tandem_storage::segments::blake2b_256_hex;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -30,9 +31,7 @@ use std::sync::Arc;
 
 use super::checkpoint::Checkpoint;
 use super::index_store::{CacheIndexStore, Link};
-use super::storage_v2::{
-    blake2b_256_hex, write_bytes_overwrite, CheckpointPayload, SegmentCatalog, KIND_OPERATION,
-};
+use super::storage_v2::{write_bytes_overwrite, CheckpointPayload, SegmentCatalog, KIND_OPERATION};
 use super::{from_hex, to_hex, write_bytes_if_missing, Directory, Repository};
 
 /// Where jj says which index files an operation has.

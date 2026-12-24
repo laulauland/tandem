@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
@@ -36,8 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use super::group::{Draft, Turn};
 use super::{
-    from_hex, Caller, InvalidRequest, NotFound, PublishAuthority, Repository, ScopeDenied,
-    ShardConflict,
+    from_hex, invalid_request, now_unix_secs, Caller, NotFound, PublishAuthority, Repository,
+    ScopeDenied, ShardConflict,
 };
 
 pub(super) const WORKSPACE_KEY_PREFIX: &str = "workspaces/";
@@ -64,17 +63,6 @@ pub struct WorkspaceShard {
 
 impl Repository {
     // ─── Helpers ──────────────────────────────────────────────────────────────
-
-    pub(crate) fn invalid_request(message: impl Into<String>) -> anyhow::Error {
-        anyhow::Error::new(InvalidRequest(message.into()))
-    }
-
-    fn now_unix_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0)
-    }
 
     fn workspace_key(workspace: &str) -> String {
         format!("{WORKSPACE_KEY_PREFIX}{workspace}.json")
@@ -169,13 +157,13 @@ impl Repository {
     }
 
     fn validate_workspace(workspace: &str) -> Result<()> {
-        validate_workspace_name(workspace).map_err(Self::invalid_request)
+        validate_workspace_name(workspace).map_err(invalid_request)
     }
 
     fn validate_sparse_paths(paths: &[String]) -> Result<()> {
         for path in paths {
             RepoPathBuf::from_relative_path(Path::new(path))
-                .map_err(|e| Self::invalid_request(format!("invalid sparse path `{path}`: {e}")))?;
+                .map_err(|e| invalid_request(format!("invalid sparse path `{path}`: {e}")))?;
         }
         Ok(())
     }
@@ -184,7 +172,7 @@ impl Repository {
         let mut parsed = Vec::with_capacity(paths.len());
         for path in paths {
             let repo_path = RepoPathBuf::from_relative_path(Path::new(path))
-                .map_err(|e| Self::invalid_request(format!("invalid sparse path `{path}`: {e}")))?;
+                .map_err(|e| invalid_request(format!("invalid sparse path `{path}`: {e}")))?;
             parsed.push(repo_path);
         }
         Ok(parsed)
@@ -297,13 +285,10 @@ impl Repository {
     ) -> Result<MergedTree> {
         let mut builder = MergedTreeBuilder::new(base_tree);
         for change in changes {
-            let path = RepoPathBuf::from_relative_path(Path::new(&change.path)).map_err(|e| {
-                Self::invalid_request(format!("invalid path `{}`: {e}", change.path))
-            })?;
+            let path = RepoPathBuf::from_relative_path(Path::new(&change.path))
+                .map_err(|e| invalid_request(format!("invalid path `{}`: {e}", change.path)))?;
             if path.is_root() {
-                return Err(Self::invalid_request(
-                    "file path must not be the repository root",
-                ));
+                return Err(invalid_request("file path must not be the repository root"));
             }
             match change.action {
                 FileChangeAction::Upsert => {
@@ -311,7 +296,7 @@ impl Repository {
                         let bytes = base64::engine::general_purpose::STANDARD
                             .decode(encoded.as_bytes())
                             .map_err(|e| {
-                                Self::invalid_request(format!(
+                                invalid_request(format!(
                                     "invalid base64 for `{}`: {e}",
                                     change.path
                                 ))
@@ -322,7 +307,7 @@ impl Repository {
                         (FileId::new(id), change.executable.unwrap_or(false))
                     } else if let Some(hex) = &change.file_id {
                         let id = FileId::new(from_hex(hex).with_context(|| {
-                            Self::invalid_request(format!(
+                            invalid_request(format!(
                                 "invalid file id `{hex}` for `{}`",
                                 change.path
                             ))
@@ -333,7 +318,7 @@ impl Repository {
                             .with_context(|| format!("read referenced file id `{hex}`"))?;
                         (id, change.executable.unwrap_or(false))
                     } else {
-                        return Err(Self::invalid_request(format!(
+                        return Err(invalid_request(format!(
                             "upsert of `{}` needs contentBase64 or fileId",
                             change.path
                         )));
@@ -352,10 +337,7 @@ impl Repository {
                 }
                 FileChangeAction::Symlink => {
                     let target = change.symlink_target.as_deref().ok_or_else(|| {
-                        Self::invalid_request(format!(
-                            "symlink `{}` needs symlinkTarget",
-                            change.path
-                        ))
+                        invalid_request(format!("symlink `{}` needs symlinkTarget", change.path))
                     })?;
                     let (id, _) = self
                         .write_object_sync("symlink", target.as_bytes())
@@ -392,7 +374,7 @@ impl Repository {
             description: commit.description().to_string(),
             sparse_paths: sparse_paths.clone(),
             has_conflict: commit.has_conflict(),
-            updated_at: Self::now_unix_secs(),
+            updated_at: now_unix_secs(),
         };
         let key = Self::workspace_key(workspace);
         let data = serde_json::to_vec_pretty(&shard).context("encode workspace shard metadata")?;
@@ -491,7 +473,7 @@ impl Repository {
     ) -> Result<Commit> {
         let trimmed = rev.trim();
         if trimmed.is_empty() {
-            return Err(Self::invalid_request("revision is empty"));
+            return Err(invalid_request("revision is empty"));
         }
         if let Some(name) = Self::workspace_named_by(trimmed) {
             if let Some(shard) = self.current_workspace_shard(name)? {
@@ -541,7 +523,7 @@ impl Repository {
                 return self.commit_by_hex(&matches[0]);
             }
             if matches.len() > 1 {
-                return Err(Self::invalid_request(format!(
+                return Err(invalid_request(format!(
                     "commit id prefix `{trimmed}` is ambiguous"
                 )));
             }
@@ -567,7 +549,7 @@ impl Repository {
                 ))))
             }
             [one, other, ..] => {
-                return Err(Self::invalid_request(format!(
+                return Err(invalid_request(format!(
                     "revision `{trimmed}` matched several commits, such as {} and {}",
                     one.hex(),
                     other.hex()
@@ -610,7 +592,7 @@ impl Repository {
             workspace: Some(workspace_ctx),
         };
         let expression = jj_lib::revset::parse(&mut diagnostics, revset, &context)
-            .map_err(|e| Self::invalid_request(format!("invalid revset `{revset}`: {e}")))?;
+            .map_err(|e| invalid_request(format!("invalid revset `{revset}`: {e}")))?;
         let symbol_resolver =
             jj_lib::revset::SymbolResolver::new(head_repo.as_ref(), extensions.symbol_resolvers());
         let resolved = pollster::block_on(
@@ -621,16 +603,16 @@ impl Repository {
             | jj_lib::revset::RevsetResolutionError::WorkspaceMissingWorkingCopy { .. } => {
                 anyhow::Error::new(NotFound(format!("revision `{revset}`: {e}")))
             }
-            _ => Self::invalid_request(format!("resolve revset `{revset}`: {e}")),
+            _ => invalid_request(format!("resolve revset `{revset}`: {e}")),
         })?;
         let evaluated = resolved
             .evaluate()
-            .map_err(|e| Self::invalid_request(format!("evaluate revset `{revset}`: {e}")))?;
+            .map_err(|e| invalid_request(format!("evaluate revset `{revset}`: {e}")))?;
         let mut stream = evaluated.stream();
         let mut ids = Vec::new();
         while let Some(result) = pollster::block_on(stream.next()) {
-            let id = result
-                .map_err(|e| Self::invalid_request(format!("evaluate revset `{revset}`: {e}")))?;
+            let id =
+                result.map_err(|e| invalid_request(format!("evaluate revset `{revset}`: {e}")))?;
             ids.push(id);
             if limit.is_some_and(|limit| ids.len() >= limit) {
                 break;
@@ -670,9 +652,8 @@ impl Repository {
         };
         let path_prefix = match path_prefix {
             Some(prefix) if !prefix.trim().is_empty() => Some(
-                RepoPathBuf::from_relative_path(Path::new(prefix.trim())).map_err(|e| {
-                    Self::invalid_request(format!("invalid path prefix `{prefix}`: {e}"))
-                })?,
+                RepoPathBuf::from_relative_path(Path::new(prefix.trim()))
+                    .map_err(|e| invalid_request(format!("invalid path prefix `{prefix}`: {e}")))?,
             ),
             _ => None,
         };
@@ -719,11 +700,9 @@ impl Repository {
     pub fn read_file_sync(&self, rev: &str, path: &str) -> Result<(String, String, bool, Vec<u8>)> {
         let commit = self.resolve_rev_to_commit(rev)?;
         let repo_path = RepoPathBuf::from_relative_path(Path::new(path))
-            .map_err(|e| Self::invalid_request(format!("invalid path `{path}`: {e}")))?;
+            .map_err(|e| invalid_request(format!("invalid path `{path}`: {e}")))?;
         if repo_path.is_root() {
-            return Err(Self::invalid_request(
-                "file path must not be the repository root",
-            ));
+            return Err(invalid_request("file path must not be the repository root"));
         }
         let value = pollster::block_on(commit.tree().path_value(&repo_path))
             .map_err(|e| anyhow!("read tree path `{path}`: {e}"))?;
@@ -738,16 +717,16 @@ impl Repository {
                 "file `{path}` not found in {}",
                 commit.id().hex()
             )))),
-            Ok(Some(TreeValue::Symlink(_))) => Err(Self::invalid_request(format!(
+            Ok(Some(TreeValue::Symlink(_))) => Err(invalid_request(format!(
                 "`{path}` is a symlink, not a regular file"
             ))),
-            Ok(Some(TreeValue::Tree(_))) => Err(Self::invalid_request(format!(
+            Ok(Some(TreeValue::Tree(_))) => Err(invalid_request(format!(
                 "`{path}` is a directory, not a regular file"
             ))),
-            Ok(Some(TreeValue::GitSubmodule(_))) => Err(Self::invalid_request(format!(
+            Ok(Some(TreeValue::GitSubmodule(_))) => Err(invalid_request(format!(
                 "`{path}` is a git submodule, not a regular file"
             ))),
-            Err(_) => Err(Self::invalid_request(format!(
+            Err(_) => Err(invalid_request(format!(
                 "`{path}` is conflicted in {}",
                 commit.id().hex()
             ))),
@@ -935,9 +914,8 @@ impl Repository {
 
         let prefix_path = match path_prefix {
             Some(prefix) if !prefix.trim().is_empty() => Some(
-                RepoPathBuf::from_relative_path(Path::new(prefix.trim())).map_err(|e| {
-                    Self::invalid_request(format!("invalid path prefix `{prefix}`: {e}"))
-                })?,
+                RepoPathBuf::from_relative_path(Path::new(prefix.trim()))
+                    .map_err(|e| invalid_request(format!("invalid path prefix `{prefix}`: {e}")))?,
             ),
             _ => None,
         };
@@ -1136,12 +1114,12 @@ impl Repository {
         limit: usize,
     ) -> Result<SearchResponse> {
         if query.is_empty() {
-            return Err(Self::invalid_request("search query must not be empty"));
+            return Err(invalid_request("search query must not be empty"));
         }
         let regex = if is_regex {
             Some(
                 regex::Regex::new(query)
-                    .map_err(|e| Self::invalid_request(format!("invalid regex `{query}`: {e}")))?,
+                    .map_err(|e| invalid_request(format!("invalid regex `{query}`: {e}")))?,
             )
         } else {
             None
@@ -1150,9 +1128,8 @@ impl Repository {
         let commit = self.resolve_rev_to_commit(rev)?;
         let prefix_path = match path_prefix {
             Some(prefix) if !prefix.trim().is_empty() => Some(
-                RepoPathBuf::from_relative_path(Path::new(prefix.trim())).map_err(|e| {
-                    Self::invalid_request(format!("invalid path prefix `{prefix}`: {e}"))
-                })?,
+                RepoPathBuf::from_relative_path(Path::new(prefix.trim()))
+                    .map_err(|e| invalid_request(format!("invalid path prefix `{prefix}`: {e}")))?,
             ),
             _ => None,
         };
@@ -1466,7 +1443,7 @@ impl Repository {
             .parent_ids()
             .first()
             .cloned()
-            .ok_or_else(|| Self::invalid_request("cannot squash a commit with no parent"))?;
+            .ok_or_else(|| invalid_request("cannot squash a commit with no parent"))?;
         let parent_commit = self
             .store
             .get_commit(&parent_id)
@@ -1551,9 +1528,7 @@ impl Repository {
 
     pub(super) fn validate_bookmark_name(name: &str) -> Result<()> {
         if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(Self::invalid_request(format!(
-                "invalid bookmark name `{name}`"
-            )));
+            return Err(invalid_request(format!("invalid bookmark name `{name}`")));
         }
         Ok(())
     }
@@ -2301,11 +2276,13 @@ mod tests {
         let bad_regex = repo
             .search_sync("workspace:ws", "[", None, true, 10)
             .expect_err("bad regex must fail");
-        assert!(bad_regex.downcast_ref::<InvalidRequest>().is_some());
+        assert!(bad_regex.downcast_ref::<crate::InvalidRequest>().is_some());
         let empty_query = repo
             .search_sync("workspace:ws", "", None, false, 10)
             .expect_err("empty query must fail");
-        assert!(empty_query.downcast_ref::<InvalidRequest>().is_some());
+        assert!(empty_query
+            .downcast_ref::<crate::InvalidRequest>()
+            .is_some());
     }
 
     #[test]

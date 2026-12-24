@@ -385,7 +385,7 @@ fn segment_id_bytes(id: &str) -> Result<[u8; SEGMENT_ID_LEN]> {
     Ok(bytes)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
         .iter()

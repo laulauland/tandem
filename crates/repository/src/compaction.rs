@@ -14,6 +14,7 @@
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use jj_tandem_protocol::forge::CompactResponse;
 use jj_tandem_storage::runs::{encode_run, run_key, runs_to_merge, Run};
+use jj_tandem_storage::segments::blake2b_256_hex;
 use jj_tandem_storage::CasError;
 use jj_tandem_wal as wal;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use super::checkpoint::{Checkpoint, Manifest, StoredManifest};
 use super::compaction_delta::RunEntries;
 use super::compaction_turns::{step, Effect, Event, Tail};
 use super::faults::CrashWindow;
-use super::storage_v2::{blake2b_256_hex, MANIFEST_KEY};
+use super::storage_v2::MANIFEST_KEY;
 use super::{from_hex, to_hex, Repository};
 
 pub(super) const WAL_PREFIX: &str = "wal/";

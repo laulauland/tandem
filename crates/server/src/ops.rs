@@ -48,13 +48,6 @@ pub(crate) enum Host {
 }
 
 impl Host {
-    pub(crate) fn metrics(&self) -> &Metrics {
-        match self {
-            Self::Forge(forge) => forge.metrics(),
-            Self::Single(server) => server.repository.metrics(),
-        }
-    }
-
     fn prune_writer_claims(&self) {
         match self {
             Self::Forge(forge) => forge.prune_gates(),
@@ -458,8 +451,12 @@ mod tests {
     }
 
     fn ops_of(host: Host, auth_mode: AuthMode) -> Ops {
+        let metrics = match &host {
+            Host::Forge(forge) => forge.metrics(),
+            Host::Single(server) => server.repository.metrics(),
+        };
         let resources = HostResources {
-            metrics: host.metrics().clone(),
+            metrics: metrics.clone(),
             ..HostResources::new(jj_tandem_repository::Directory::Cache)
         };
         let ops = Ops::new(&resources, auth_mode);
@@ -923,14 +920,7 @@ mod tests {
             send(router, land("workspace:missing")).await.0,
             StatusCode::OK
         );
-        let actor = crate::compaction_actor(server.repository.metrics());
-        assert!(server.compact_if_due(&actor).await.unwrap().is_some());
-
-        let events = router
-            .clone()
-            .oneshot(request("GET", "/api/events", &[], ""))
-            .await
-            .unwrap();
+        assert!(server.compact_if_due().await.unwrap().is_some());
         let page = get(router, "/metrics").await.1;
         for line in [
             "tandem_land_duration_seconds_count{outcome=\"ok\"} 1",
@@ -942,7 +932,6 @@ mod tests {
             "tandem_publish_wait_seconds_count{repository=\"single\"} 3",
             "tandem_uncompacted_entries 0",
             "tandem_actor_errors_total{actor=\"compaction\"} 0",
-            "tandem_event_subscribers 1",
             "tandem_resident_engines 1",
         ] {
             assert_line(&page, line);
@@ -953,7 +942,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {name} in {page}"))
         };
         for name in [
-            "tandem_compaction_packed_objects_total",
             "tandem_wal_entry_bytes_sum",
             "tandem_cache_used_bytes",
             "tandem_cache_hits_total",
@@ -967,12 +955,6 @@ mod tests {
         let page = get(router, "/metrics").await.1;
         // An upload goes to the disk. Only a running publish holds memory.
         assert_line(&page, "tandem_staged_bytes 0");
-
-        drop(events);
-        assert_line(
-            &get(router, "/metrics").await.1,
-            "tandem_event_subscribers 0",
-        );
     }
 
     #[tokio::test]
@@ -985,8 +967,7 @@ mod tests {
         let bucket = harness.dir.path().join("repo/.jj/repo/tandem/bucket");
         std::fs::create_dir_all(bucket.join("manifest")).unwrap();
         std::fs::write(bucket.join("manifest/v2.json"), b"not a manifest").unwrap();
-        let actor = crate::compaction_actor(server.repository.metrics());
-        server.compact_if_due(&actor).await.unwrap_err();
+        server.compact_if_due().await.unwrap_err();
         server.compact_sync(false).unwrap_err();
         let page = get(&harness.router, "/metrics").await.1;
         assert_line(&page, "tandem_actor_errors_total{actor=\"compaction\"} 1");

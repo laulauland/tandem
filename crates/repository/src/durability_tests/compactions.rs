@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::closure::ObjectKey;
 use crate::storage_v2::{
-    blake2b_256_hex, catalog_kind, checkpoint_key, CheckpointPayload, ObjectSegmentRef,
-    StorageManifest, KIND_COMMIT, KIND_OPERATION, KIND_TREE, KIND_VIEW, MANIFEST_KEY,
+    catalog_kind, checkpoint_key, CheckpointPayload, ObjectSegmentRef, StorageManifest,
+    KIND_COMMIT, KIND_OPERATION, KIND_TREE, KIND_VIEW, MANIFEST_KEY,
 };
 use jj_tandem_storage::runs::{encode_run, run_key, Location, Run};
-use jj_tandem_storage::segments::{segment_key, SegmentBuilder};
+use jj_tandem_storage::segments::{blake2b_256_hex, segment_key, SegmentBuilder};
 
 /// The entry of the operation is gone, so an index that names it again could not
 /// be opened. It is an ancestor of the heads: the answer is those heads.

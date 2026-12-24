@@ -1594,31 +1594,27 @@ async fn events(
     State(server): State<Arc<Server>>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     tracing::info!(rpc_method = "events", "watcher subscribed");
-    // The stream owns the guard, so the count ends when the connection does.
-    let subscriber = server.repository.metrics().event_subscriber();
-    let stream =
-        BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(move |event| {
-            let _counted = &subscriber;
-            async move {
-                let event = event.ok()?;
-                let (name, data) = match event {
-                    ForgeEvent::HeadsUpdated { version } => {
-                        let body = wire::HeadsEventBody { version };
-                        ("heads", serde_json::to_string(&body).ok()?)
-                    }
-                    ForgeEvent::WorkspaceUpdated { .. } => {
-                        ("workspace_updated", serde_json::to_string(&event).ok()?)
-                    }
-                    ForgeEvent::RepoLanded { .. } => {
-                        ("repo_landed", serde_json::to_string(&event).ok()?)
-                    }
-                    ForgeEvent::CheckUpdated { .. } => {
-                        ("check_updated", serde_json::to_string(&event).ok()?)
-                    }
-                };
-                Some(Ok(Event::default().event(name).data(data)))
-            }
-        });
+    let stream = BroadcastStream::new(server.repository.subscribe_forge_events()).filter_map(
+        |event| async move {
+            let event = event.ok()?;
+            let (name, data) = match event {
+                ForgeEvent::HeadsUpdated { version } => {
+                    let body = wire::HeadsEventBody { version };
+                    ("heads", serde_json::to_string(&body).ok()?)
+                }
+                ForgeEvent::WorkspaceUpdated { .. } => {
+                    ("workspace_updated", serde_json::to_string(&event).ok()?)
+                }
+                ForgeEvent::RepoLanded { .. } => {
+                    ("repo_landed", serde_json::to_string(&event).ok()?)
+                }
+                ForgeEvent::CheckUpdated { .. } => {
+                    ("check_updated", serde_json::to_string(&event).ok()?)
+                }
+            };
+            Some(Ok(Event::default().event(name).data(data)))
+        },
+    );
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

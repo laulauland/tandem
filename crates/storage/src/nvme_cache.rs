@@ -9,7 +9,6 @@
 mod book;
 
 use anyhow::{Context, Result};
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,7 @@ use std::time::SystemTime;
 
 use self::book::{Book, Key};
 use crate::metrics::CacheMetrics;
+use crate::runs::to_hex;
 
 pub const NVME_CACHE_MAX_BYTES_ENV: &str = "TANDEM_NVME_CACHE_MAX_BYTES";
 pub const DEFAULT_NVME_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -85,14 +85,6 @@ fn checksum(kind: u8, id: &[u8], data: &[u8]) -> [u8; 16] {
     out
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    out
-}
-
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     if hex.is_empty() || hex.len() % 2 != 0 {
         return None;
@@ -113,7 +105,7 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 }
 
 fn path_for(root: &Path, kind: u8, id: &[u8]) -> PathBuf {
-    let hex = hex_encode(id);
+    let hex = to_hex(id);
     let (shard, name) = if hex.len() > 2 {
         (&hex[..2], &hex[2..])
     } else {
@@ -145,17 +137,9 @@ impl NvmeCache {
         fs::create_dir_all(&root)
             .with_context(|| format!("create NVMe cache directory {}", root.display()))?;
 
-        let mut found: Vec<(PathBuf, Key, u64, SystemTime)> = Vec::new();
-        let kind_dirs = match fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Self::finish_open(root, max_bytes, Vec::new(), metrics)
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("read NVMe cache directory {}", root.display()))
-            }
-        };
+        let mut found: Vec<(Key, u64, SystemTime)> = Vec::new();
+        let kind_dirs = fs::read_dir(&root)
+            .with_context(|| format!("read NVMe cache directory {}", root.display()))?;
         for kind_entry in kind_dirs {
             let Ok(kind_entry) = kind_entry else { continue };
             let kind_path = kind_entry.path();
@@ -224,23 +208,14 @@ impl NvmeCache {
                         .and_then(|meta| meta.modified().ok())
                         .unwrap_or(SystemTime::UNIX_EPOCH);
                     let size = bytes.len() as u64;
-                    found.push((path, (kind, id), size, modified));
+                    found.push(((kind, id), size, modified));
                 }
             }
         }
 
-        found.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)));
-        Self::finish_open(root, max_bytes, found, metrics)
-    }
-
-    fn finish_open(
-        root: PathBuf,
-        max_bytes: u64,
-        found: Vec<(PathBuf, Key, u64, SystemTime)>,
-        metrics: CacheMetrics,
-    ) -> Result<Self> {
+        found.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
         let mut book = Book::new(max_bytes);
-        for (_path, key, size, _modified) in found {
+        for (key, size, _modified) in found {
             book.found(key, size);
         }
         let victims = book.shrink();

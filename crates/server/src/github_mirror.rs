@@ -12,14 +12,14 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use jj_tandem_protocol::forge::{validate_github_owner, GitHubAppSource, GitHubAppStatusResponse};
 use jj_tandem_protocol::hex::to_hex;
-use jj_tandem_repository::InvalidRequest;
+use jj_tandem_repository::{invalid_request, now_unix_secs};
 use jj_tandem_storage::guard::{Guard, GuardClosed};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::rsa::KeyPair;
@@ -1361,10 +1361,6 @@ fn manifest_conflict(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(ManifestConflictError(message.into()))
 }
 
-fn invalid_request(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(InvalidRequest(message.into()))
-}
-
 /// Replace every non-empty secret occurrence in `text` with `[REDACTED]`.
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
     let mut non_empty: Vec<&str> = secrets
@@ -1378,13 +1374,6 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
         output = output.replace(secret, "[REDACTED]");
     }
     output
-}
-
-pub(crate) fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 fn mirror_error(message: String) -> anyhow::Error {
@@ -2286,7 +2275,9 @@ mod tests {
         let err = slot
             .begin_manifest("https://forge.ts.net", Some("bad--org"), None)
             .unwrap_err();
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err
+            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+            .is_some());
 
         // Sanitization and org action URL.
         let (action_url, manifest) = slot
@@ -2330,7 +2321,9 @@ mod tests {
             .complete_manifest_callback("valid-manifest-code", "00000000000000000000000000000000")
             .await
             .unwrap_err();
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err
+            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+            .is_some());
         assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 0);
 
         // Fallback name when sanitized empty.
@@ -2363,7 +2356,9 @@ mod tests {
             .complete_manifest_callback("valid-manifest-code", &state)
             .await
             .unwrap_err();
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err
+            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+            .is_some());
         assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 1);
 
         // Verify persisted files exist with mode 0600 (state_dir 0700) and zero leaked secrets in JSON.
@@ -2453,7 +2448,9 @@ mod tests {
             .complete_manifest_callback("valid-manifest-code", pending_state)
             .await
             .unwrap_err();
-        assert!(error.downcast_ref::<InvalidRequest>().is_some());
+        assert!(error
+            .downcast_ref::<jj_tandem_repository::InvalidRequest>()
+            .is_some());
         assert_eq!(mock_state.conversion_hits.load(Ordering::Acquire), 1);
 
         mock_server.abort();

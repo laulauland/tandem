@@ -118,7 +118,7 @@ impl Repository {
         let target = repo.view().get_local_bookmark(RefName::new(name));
         let Some(id) = target.as_resolved() else {
             let commits: Vec<_> = target.present_adds().map(|id| id.hex()).collect();
-            return Err(Self::invalid_request(format!(
+            return Err(crate::invalid_request(format!(
                 "bookmark {name} is conflicted: it names {}. Set it to one of these commits, or \
                  to a merge of them, and try again",
                 commits.join(" and ")

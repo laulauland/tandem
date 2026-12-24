@@ -5,7 +5,6 @@
 //! that changes only the commit ID.
 
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use jj_lib::object_id::ObjectId as _;
@@ -14,22 +13,11 @@ use jj_tandem_protocol::hex::{from_hex, to_hex};
 use jj_tandem_storage::CasError;
 use serde::{Deserialize, Serialize};
 
-use crate::{InvalidRequest, Repository};
+use crate::{invalid_request, now_unix_secs, Repository};
 
 const CHECKS_KEY_PREFIX: &str = "checks/";
 const MAX_CHECK_NAME_CHARS: usize = 128;
 const MAX_CAS_ATTEMPTS: usize = 16;
-
-fn invalid_request(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(InvalidRequest(message.into()))
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
 
 fn normalize_hex(value: &str, field: &str) -> Result<String> {
     let lower = value.trim().to_ascii_lowercase();
@@ -690,7 +678,7 @@ mod tests {
                 )
                 .expect_err("invalid check name must fail");
             assert!(
-                err.downcast_ref::<InvalidRequest>().is_some(),
+                err.downcast_ref::<crate::InvalidRequest>().is_some(),
                 "expected InvalidRequest for name {name:?}, got {err:#}"
             );
         }
@@ -709,7 +697,7 @@ mod tests {
                 )
                 .expect_err("malformed hex must fail");
             assert!(
-                err.downcast_ref::<InvalidRequest>().is_some(),
+                err.downcast_ref::<crate::InvalidRequest>().is_some(),
                 "expected InvalidRequest for {change:?}/{commit:?}, got {err:#}"
             );
         }
@@ -717,11 +705,11 @@ mod tests {
         let err = repo
             .list_checks_sync(Some("bad"), None, None)
             .expect_err("bad change id filter");
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err.downcast_ref::<crate::InvalidRequest>().is_some());
         let err = repo
             .list_checks_sync(None, Some("bad"), None)
             .expect_err("bad commit id filter");
-        assert!(err.downcast_ref::<InvalidRequest>().is_some());
+        assert!(err.downcast_ref::<crate::InvalidRequest>().is_some());
 
         // Uppercase hex is normalized to lowercase and trimmed metadata is stored.
         let upper_change = change_id.to_ascii_uppercase();

@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -24,10 +23,10 @@ use jj_tandem_protocol::forge::{
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
-    is_mirror_enabled, Directory, HostBusy, HostResources, ImportLocalGitSummary, LostIndex,
-    Repository, MIRROR_KEY,
+    is_mirror_enabled, now_unix_secs, Directory, HostBusy, HostResources, ImportLocalGitSummary,
+    LostIndex, Repository, MIRROR_KEY,
 };
-use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
+use jj_tandem_storage::metrics::{HostSample, Metrics, RepositoriesBehind};
 use jj_tandem_storage::{AccessFailure, BucketUnavailable, ObjectStore, UntrustedCache};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -35,10 +34,11 @@ use serde::Deserialize;
 use crate::auth::{self, AuthMode, PeerContext};
 use crate::catalog::{CatalogRepo, CatalogStore, DeleteStart, RepoState, Reservation, Retained};
 use crate::rebuild::{self, remove_dir_if_present, Caches};
+use crate::site::escape_html;
 use crate::writer::WriterRoles;
 use crate::Server;
 
-pub const DEFAULT_MAX_RESIDENT_ENGINES: usize = 64;
+const MAX_RESIDENT_ENGINES: usize = 64;
 
 pub struct ForgeServer {
     cache_root: PathBuf,
@@ -55,7 +55,6 @@ pub struct ForgeServer {
     faults: Arc<jj_tandem_repository::FaultPoints>,
     resources: HostResources,
     public_url: String,
-    max_resident_engines: usize,
     github_app: Arc<crate::github_mirror::GitHubAppSlot>,
     mirror_notify: Arc<tokio::sync::Notify>,
 }
@@ -84,7 +83,6 @@ impl ForgeServer {
             .unwrap_or_default()
             .trim_end_matches('/')
             .to_string();
-        let max_resident_engines = DEFAULT_MAX_RESIDENT_ENGINES;
         let github_app = Arc::new(crate::github_mirror::GitHubAppSlot::empty(
             cache_root.join(".tandem-host"),
         ));
@@ -95,14 +93,13 @@ impl ForgeServer {
             bucket,
             repo_gates: Mutex::new(HashMap::new()),
             abandoned: Mutex::default(),
-            engines: LoadingSlots::new(max_resident_engines),
+            engines: LoadingSlots::new(MAX_RESIDENT_ENGINES),
             auth_mode,
             body_admission: crate::BodyAdmission::default(),
             stream_admission: crate::streaming::Admission::new(&resources.metrics),
             faults: jj_tandem_repository::FaultPoints::from_environment(),
             resources,
             public_url,
-            max_resident_engines,
             github_app,
             mirror_notify: Arc::new(tokio::sync::Notify::new()),
         })
@@ -134,20 +131,9 @@ impl ForgeServer {
         self
     }
 
-    pub fn with_max_resident_engines(mut self, maximum: usize) -> Self {
-        let maximum = maximum.max(1);
-        self.max_resident_engines = maximum;
-        self.engines = LoadingSlots::new(maximum);
-        self
-    }
-
     pub fn with_public_url(mut self, public_url: impl Into<String>) -> Self {
         self.public_url = public_url.into().trim_end_matches('/').to_string();
         self
-    }
-
-    pub fn max_resident_engines(&self) -> usize {
-        self.max_resident_engines
     }
 
     pub(crate) fn metrics(&self) -> &Metrics {
@@ -156,23 +142,22 @@ impl ForgeServer {
 
     pub(crate) fn sample(&self, ready: bool) -> HostSample {
         let mut repositories_behind = RepositoriesBehind::default();
-        let (mut uncompacted_entries, mut uncompacted_bytes) = (0, 0);
+        let (mut uncompacted_entries, mut uncompacted_bytes, mut cache_used_bytes) = (0, 0, 0);
         self.engines.for_each_ready(|_, engine| {
             crate::count_lag(&mut repositories_behind, engine.repository.lag());
             let tail = engine.repository.compaction_tail();
             uncompacted_entries = tail.entries.max(uncompacted_entries);
             uncompacted_bytes = tail.bytes.max(uncompacted_bytes);
+            cache_used_bytes += engine.repository.cache_used_bytes();
         });
         HostSample {
             ready,
             lease_left: None,
             resident_engines: self.engines.len(),
-            resident_engines_limit: self.max_resident_engines,
+            resident_engines_limit: MAX_RESIDENT_ENGINES,
             staged_bytes: self.resources.staging_budget.used(),
             staged_bytes_limit: self.resources.staging_budget.limit(),
-            cache_used_bytes: self
-                .engines
-                .sum_ready(|engine| engine.repository.cache_used_bytes()),
+            cache_used_bytes,
             damaged_caches: self.damaged_caches(),
             disk: crate::disk_space(&self.cache_root),
             repositories_behind,
@@ -456,53 +441,44 @@ impl ForgeServer {
 
     /// Compact the open repositories that asked for it. The timer finds the
     /// others with [`Self::compact_due_repos`].
-    pub async fn compact_long_tails(self: &Arc<Self>, actor: &ActorMetrics) -> usize {
+    pub async fn compact_long_tails(self: &Arc<Self>) -> usize {
         let mut names = Vec::new();
         self.engines.for_each_ready(|name, engine| {
             if engine.repository.is_compaction_due() {
                 names.push(name.to_string());
             }
         });
-        self.compact_repos(names, actor).await
+        self.compact_repos(names).await
     }
 
-    /// `actor` is the one compaction handle of this host.
-    pub async fn compact_due_repos(self: &Arc<Self>, actor: &ActorMetrics) -> usize {
+    pub async fn compact_due_repos(self: &Arc<Self>) -> usize {
         let repositories = match blocking(Arc::clone(self), |server| server.ready_repositories())
             .await
         {
             Ok(repositories) => repositories,
             Err(error) => {
                 tracing::warn!(%error, "could not read forge catalog for background compaction");
-                actor.failed();
+                self.metrics().background_compaction_failed();
                 return 0;
             }
         };
         let names = repositories.into_iter().map(|record| record.name);
-        self.compact_repos(names.collect(), actor).await
+        self.compact_repos(names.collect()).await
     }
 
     /// An open repository that asked for a turn must be able to ask again.
     fn give_up_turn(&self, name: &str) {
-        self.engines.for_each_ready(|open, engine| {
-            if open == name {
-                if let Err(error) = engine.repository.give_up_turn() {
-                    tracing::warn!(repository = %name, %error, "could not end a compaction turn");
-                }
-            }
-        });
+        let Some(engine) = self.engines.ready(name) else {
+            return;
+        };
+        if let Err(error) = engine.repository.give_up_turn() {
+            tracing::warn!(repository = %name, %error, "could not end a compaction turn");
+        }
     }
 
-    async fn compact_repos(
-        self: &Arc<Self>,
-        repo_names: Vec<String>,
-        actor: &ActorMetrics,
-    ) -> usize {
-        let queue = actor.queue();
+    async fn compact_repos(self: &Arc<Self>, repo_names: Vec<String>) -> usize {
         let mut compacted = 0usize;
-        let total = repo_names.len();
-        for (index, name) in repo_names.into_iter().enumerate() {
-            queue.waiting(total - index - 1);
+        for name in repo_names {
             let loaded = blocking(Arc::clone(self), {
                 let name = name.clone();
                 move |server| server.load_ready_engine(&name)
@@ -516,11 +492,11 @@ impl ForgeServer {
                 Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(repository = %name, %error, "could not open repository for background compaction");
-                    actor.failed();
+                    self.metrics().background_compaction_failed();
                     continue;
                 }
             };
-            match lease.engine.compact_if_due(actor).await {
+            match lease.engine.compact_if_due().await {
                 Ok(Some(stats)) => {
                     compacted += 1;
                     tracing::info!(
@@ -626,7 +602,7 @@ impl ForgeServer {
     ) -> ForgeResult<(RepoSummary, T)> {
         self.retry_abandoned(name.as_str());
         let id = crate::random_id().map_err(ForgeError::internal)?;
-        let new = CatalogRepo::reserve(name.as_str(), description, unix_now(), id.clone());
+        let new = CatalogRepo::reserve(name.as_str(), description, now_unix_secs(), id.clone());
         let reserved = self
             .catalog
             .update(|catalog| catalog.insert_provisioning(&new, retained));
@@ -690,7 +666,7 @@ impl ForgeServer {
         if !self.engines.insert_ready(name.to_string(), engine) {
             tracing::debug!(
                 repository = name,
-                max_resident_engines = self.max_resident_engines,
+                max_resident_engines = MAX_RESIDENT_ENGINES,
                 "engine not cached because resident capacity is full"
             );
         }
@@ -769,12 +745,6 @@ impl<T> LoadingSlots<T> {
             .lock()
             .map(|entries| entries.len())
             .unwrap_or_else(|error| error.into_inner().len())
-    }
-
-    fn sum_ready(&self, value: impl Fn(&T) -> u64) -> u64 {
-        let mut sum = 0;
-        self.for_each_ready(|_, engine| sum += value(engine));
-        sum
     }
 
     /// Visit the loaded engines in place: a clone of one looks like a user to
@@ -982,13 +952,6 @@ fn repository_bucket_spec(root: &str, storage: &str) -> String {
     } else {
         format!("{}/{suffix}", root.trim_end_matches('/'))
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 fn repo_summary(record: &CatalogRepo) -> RepoSummary {
@@ -1251,10 +1214,6 @@ async fn site_font(axum::extract::Path(name): axum::extract::Path<String>) -> Re
         bytes,
     )
         .into_response()
-}
-
-fn escape_html(value: &str) -> String {
-    crate::site::escape_html(value)
 }
 
 fn first_header_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -2038,7 +1997,7 @@ async fn import_github_repo(
                 .config
                 .context("mirror configuration missing after save")?;
             let repository = &engine.repository;
-            let now = crate::github_mirror::now_unix_secs();
+            let now = now_unix_secs();
             let status = MirrorSyncStatus {
                 state: MirrorSyncState::Synced,
                 last_attempt_at: Some(now),
@@ -2886,7 +2845,7 @@ mod tests {
 
     fn reserve_repo(server: &ForgeServer, name: &str) -> CatalogRepo {
         let id = crate::random_id().unwrap();
-        let record = CatalogRepo::reserve(name, None, unix_now(), id);
+        let record = CatalogRepo::reserve(name, None, now_unix_secs(), id);
         let reserved = server
             .catalog
             .update(|catalog| catalog.insert_provisioning(&record, Retained::Reopen))
@@ -2996,7 +2955,7 @@ mod tests {
         let barrier = std::sync::Barrier::new(8);
         let reserve = || {
             let id = crate::random_id().unwrap();
-            let record = CatalogRepo::reserve("raced", None, unix_now(), id);
+            let record = CatalogRepo::reserve("raced", None, now_unix_secs(), id);
             barrier.wait();
             let answer = server
                 .catalog
@@ -3971,7 +3930,9 @@ mod tests {
         let second = slots.load("second".into(), || Ok(Arc::new(2))).unwrap();
         assert_eq!(slots.len(), 2);
         assert_eq!(slots.evict_idle(), 0, "held engines are not idle");
-        assert_eq!(slots.sum_ready(|value| *value as u64 * 10), 30);
+        let mut sum = 0;
+        slots.for_each_ready(|_, value| sum += **value);
+        assert_eq!(sum, 3);
         assert_eq!(slots.ready("second").as_deref(), Some(&2));
         assert_eq!(slots.ready("third"), None);
 
@@ -4436,10 +4397,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(
-            harness.forge.max_resident_engines(),
-            DEFAULT_MAX_RESIDENT_ENGINES
-        );
         assert_eq!(harness.forge.evict_idle(), 1);
         assert_eq!(harness.forge.evict_idle(), 0);
     }
@@ -5172,9 +5129,8 @@ mod tests {
         assert!(exported.starts_with(b"# v2 git bundle"));
 
         // Background compaction compacts dirty repo once, then idles cleanly.
-        let actor = crate::compaction_actor(harness.forge.metrics());
-        assert_eq!(harness.forge.compact_due_repos(&actor).await, 1);
-        assert_eq!(harness.forge.compact_due_repos(&actor).await, 0);
+        assert_eq!(harness.forge.compact_due_repos().await, 1);
+        assert_eq!(harness.forge.compact_due_repos().await, 0);
 
         // Soft delete keeps bucket objects; purge deletes every prefix object.
         let (status, _) = call_simple(
@@ -5224,46 +5180,6 @@ mod tests {
             .is_empty());
     }
 
-    #[tokio::test]
-    async fn the_compaction_queue_has_only_waiting_work_and_ends_with_the_pass() {
-        let harness = harness();
-        for name in ["a", "b", "c"] {
-            let body = serde_json::json!({ "name": name });
-            let (status, _) =
-                call_simple(&harness.router, Method::POST, "/api/repos", Some(body), &[]).await;
-            assert_eq!(status, StatusCode::CREATED);
-        }
-        let depth = |expected: usize| {
-            harness
-                .forge
-                .metrics()
-                .render(HostSample::default())
-                .contains(&format!(
-                    "tandem_actor_queue_depth{{actor=\"compaction\"}} {expected}\n"
-                ))
-        };
-        // The pass stops at the first repository.
-        harness.forge.faults.hold_next_compaction();
-        let pass = tokio::spawn({
-            let forge = Arc::clone(&harness.forge);
-            async move {
-                let actor = crate::compaction_actor(forge.metrics());
-                forge.compact_due_repos(&actor).await
-            }
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !depth(2) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("one repository is in progress, and two wait");
-        pass.abort();
-        assert!(pass.await.unwrap_err().is_cancelled());
-        assert!(depth(0), "an aborted pass leaves no queue");
-        harness.forge.faults.release_compaction();
-    }
-
     async fn set_bookmark(harness: &Harness, repo: &str, name: &str) {
         let (status, body) = call_simple(
             &harness.router,
@@ -5286,8 +5202,7 @@ mod tests {
             assert_eq!(status, StatusCode::CREATED);
             set_bookmark(&harness, name, "first").await;
         }
-        let actor = crate::compaction_actor(harness.forge.metrics());
-        assert_eq!(harness.forge.compact_long_tails(&actor).await, 0);
+        assert_eq!(harness.forge.compact_long_tails().await, 0);
 
         let due = harness.forge.compaction_due();
         for number in 0..128 {
@@ -5302,7 +5217,7 @@ mod tests {
         harness.forge.faults.hold_next_compaction();
         let pass = tokio::spawn({
             let forge = Arc::clone(&harness.forge);
-            async move { forge.compact_long_tails(&actor).await }
+            async move { forge.compact_long_tails().await }
         });
         let faults = Arc::clone(&harness.forge.faults);
         tokio::task::spawn_blocking(move || faults.wait_for_held_compaction())
@@ -5323,7 +5238,6 @@ mod tests {
         let (status, _) =
             call_simple(&harness.router, Method::POST, "/api/repos", Some(body), &[]).await;
         assert_eq!(status, StatusCode::CREATED);
-        let actor = crate::compaction_actor(harness.forge.metrics());
         let due = harness.forge.compaction_due();
         for turn in 0..2 {
             for number in 0..128 {
@@ -5334,7 +5248,7 @@ mod tests {
                 .expect("the repository asks for a compaction");
             let gate = harness.forge.repo_gate("long");
             let in_use = (turn == 0).then(|| gate.try_enter_exclusive().unwrap());
-            let compacted = harness.forge.compact_long_tails(&actor).await;
+            let compacted = harness.forge.compact_long_tails().await;
             assert_eq!(compacted, usize::from(in_use.is_none()));
         }
     }

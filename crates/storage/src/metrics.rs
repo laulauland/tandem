@@ -71,7 +71,6 @@ struct Inner {
 
     http_requests: Counters<3>,
     http_duration: Histograms<2>,
-    event_subscribers: Gauge,
     body_wait: Histogram,
 
     object_streams: StreamMetrics,
@@ -93,17 +92,14 @@ struct Inner {
 
     land_duration: Histograms<1>,
     compaction_duration: Histograms<1>,
-    compaction_packed: Counter,
     untrusted_caches: Counter,
-    compaction_last: Gauge<f64, AtomicU64>,
     lock_wait: Histograms<1>,
     lock_hold: Histograms<1>,
 
     cache: CacheMetrics,
 
-    actor_state: Gauges<2>,
-    actor_queue_depth: Gauges<1>,
-    actor_errors: Counters<1>,
+    /// Of the actor `compaction`, the only one.
+    compaction_errors: Counter,
 
     lease_epoch: Gauge,
     lease_renewal_failures: Counter,
@@ -245,6 +241,12 @@ impl Default for Metrics {
             ),
         };
 
+        let actor_errors: Counters<1> = register(
+            r,
+            "actor_errors",
+            "Work items that failed in a background actor",
+            Family::default(),
+        );
         let inner = Inner {
             repositories: Mutex::default(),
             http_requests: register(
@@ -258,7 +260,6 @@ impl Default for Metrics {
                 "http_request_duration_seconds",
                 "Time to the response headers",
             ),
-            event_subscribers: gauge(r, "event_subscribers", "Open event streams"),
             body_wait: register(
                 r,
                 "body_admission_wait_seconds",
@@ -376,18 +377,6 @@ impl Default for Metrics {
                 "compaction_duration_seconds",
                 "Compactions by outcome",
             ),
-            compaction_last: register(
-                r,
-                "compaction_last_duration_seconds",
-                "Time of the last compaction of this host that succeeded",
-                Gauge::default(),
-            ),
-            compaction_packed: register(
-                r,
-                "compaction_packed_objects",
-                "Objects that compaction moved into segments",
-                Counter::default(),
-            ),
             untrusted_caches: register(
                 r,
                 "untrusted_caches",
@@ -430,24 +419,7 @@ impl Default for Metrics {
                     Counter::default(),
                 ),
             },
-            actor_state: register(
-                r,
-                "actor_state",
-                "1 for the state that a background actor is in",
-                Family::default(),
-            ),
-            actor_queue_depth: register(
-                r,
-                "actor_queue_depth",
-                "Work items that wait for a background actor",
-                Family::default(),
-            ),
-            actor_errors: register(
-                r,
-                "actor_errors",
-                "Work items that failed in a background actor",
-                Family::default(),
-            ),
+            compaction_errors: actor_errors.get_or_create_owned(&[("actor", "compaction".into())]),
             lease_epoch: gauge(
                 r,
                 "lease_epoch",
@@ -595,11 +567,6 @@ impl Metrics {
             .inc();
     }
 
-    /// Count one open event stream until the guard drops.
-    pub fn event_subscriber(&self) -> GaugeGuard {
-        GaugeGuard::enter(&self.0.event_subscribers)
-    }
-
     /// A request had to wait this long before the host read its body.
     pub fn body_waited(&self, elapsed: Duration) {
         self.0.body_wait.observe(elapsed.as_secs_f64());
@@ -670,23 +637,11 @@ impl Metrics {
             .observe(elapsed.as_secs_f64());
     }
 
-    /// `packed_objects` is `None` when the compaction failed.
-    pub fn compacted(&self, packed_objects: Option<usize>, elapsed: Duration) {
-        if packed_objects.is_some() {
-            self.0.compaction_last.set(elapsed.as_secs_f64());
-        }
-        let outcome = if packed_objects.is_some() {
-            "ok"
-        } else {
-            "error"
-        };
+    pub fn compacted(&self, outcome: &'static str, elapsed: Duration) {
         self.0
             .compaction_duration
             .get_or_create(&[("outcome", outcome.into())])
             .observe(elapsed.as_secs_f64());
-        self.0
-            .compaction_packed
-            .inc_by(packed_objects.unwrap_or(0) as u64);
     }
 
     pub fn repository_lock_waited(&self, operation: &'static str, elapsed: Duration) {
@@ -731,29 +686,15 @@ impl Metrics {
         }
     }
 
-    /// The seam for a background actor: one handle, and one line per report.
-    ///
-    /// `states` is the complete set of states. All of them are reported from
-    /// the start, so an alert on a state works before the actor enters it.
-    pub fn actor(&self, name: &'static str, states: &'static [&'static str]) -> ActorMetrics {
-        let labels: Labels<1> = [("actor", name.into())];
-        ActorMetrics {
-            states: states
-                .iter()
-                .map(|state| {
-                    let labels = [("actor", name.into()), ("state", (*state).into())];
-                    (*state, self.0.actor_state.get_or_create_owned(&labels))
-                })
-                .collect(),
-            queue_depth: self.0.actor_queue_depth.get_or_create_owned(&labels),
-            errors: self.0.actor_errors.get_or_create_owned(&labels),
-        }
+    /// The background loop did not compact a repository that it had to look at.
+    pub fn background_compaction_failed(&self) {
+        self.0.compaction_errors.inc();
     }
 }
 
 /// Adds one to a gauge for as long as it lives.
 #[derive(Debug)]
-pub struct GaugeGuard(Gauge);
+struct GaugeGuard(Gauge);
 
 impl GaugeGuard {
     fn enter(gauge: &Gauge) -> Self {
@@ -906,53 +847,6 @@ impl PublishMetrics {
     }
 }
 
-/// Reports of one background actor. See [`Metrics::actor`].
-#[derive(Debug, Clone)]
-pub struct ActorMetrics {
-    states: Vec<(&'static str, Gauge)>,
-    queue_depth: Gauge,
-    errors: Counter,
-}
-
-impl ActorMetrics {
-    pub fn set_state(&self, state: &'static str) {
-        debug_assert!(
-            self.states.iter().any(|(name, _)| *name == state),
-            "{state} is not a declared state"
-        );
-        for (name, gauge) in &self.states {
-            gauge.set(i64::from(*name == state));
-        }
-    }
-
-    /// The queue of one pass over the work. It is empty again when the guard
-    /// drops, also when the pass is aborted.
-    pub fn queue(&self) -> QueueGuard {
-        QueueGuard(self.queue_depth.clone())
-    }
-
-    pub fn failed(&self) {
-        self.errors.inc();
-    }
-}
-
-/// See [`ActorMetrics::queue`].
-#[derive(Debug)]
-pub struct QueueGuard(Gauge);
-
-impl QueueGuard {
-    /// `items` does not include the one in progress.
-    pub fn waiting(&self, items: usize) {
-        self.0.set(items as i64);
-    }
-}
-
-impl Drop for QueueGuard {
-    fn drop(&mut self) {
-        self.0.set(0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,10 +945,10 @@ mod tests {
     }
 
     #[test]
-    fn compaction_reports_outcome_and_packed_objects() {
+    fn compaction_reports_its_outcome() {
         let metrics = Metrics::default();
-        metrics.compacted(Some(7), 2 * MS);
-        metrics.compacted(None, MS);
+        metrics.compacted("ok", 2 * MS);
+        metrics.compacted("error", MS);
         let page = page(&metrics);
         assert_line(
             &page,
@@ -1064,8 +958,6 @@ mod tests {
             &page,
             "tandem_compaction_duration_seconds_count{outcome=\"error\"} 1",
         );
-        assert_line(&page, "tandem_compaction_packed_objects_total 7");
-        assert_line(&page, "tandem_compaction_last_duration_seconds 0.002");
     }
 
     #[test]
@@ -1087,15 +979,6 @@ mod tests {
         ] {
             assert_line(&page, line);
         }
-    }
-
-    #[test]
-    fn an_event_subscriber_counts_while_its_guard_lives() {
-        let metrics = Metrics::default();
-        let guard = metrics.event_subscriber();
-        assert_line(&page(&metrics), "tandem_event_subscribers 1");
-        drop(guard);
-        assert_line(&page(&metrics), "tandem_event_subscribers 0");
     }
 
     #[test]
@@ -1130,36 +1013,6 @@ mod tests {
                 &format!("tandem_{kind}_stream_hold_seconds_count 1"),
             );
         }
-    }
-
-    #[test]
-    fn an_actor_is_in_exactly_one_of_its_states() {
-        let metrics = Metrics::default();
-        let actor = metrics.actor("lease", &["standby", "active"]);
-        assert_line(
-            &page(&metrics),
-            "tandem_actor_state{actor=\"lease\",state=\"active\"} 0",
-        );
-
-        actor.set_state("standby");
-        actor.set_state("active");
-        let queue = actor.queue();
-        queue.waiting(3);
-        actor.failed();
-        let during = page(&metrics);
-        for line in [
-            "tandem_actor_state{actor=\"lease\",state=\"standby\"} 0",
-            "tandem_actor_state{actor=\"lease\",state=\"active\"} 1",
-            "tandem_actor_queue_depth{actor=\"lease\"} 3",
-            "tandem_actor_errors_total{actor=\"lease\"} 1",
-        ] {
-            assert_line(&during, line);
-        }
-        drop(queue);
-        assert_line(
-            &page(&metrics),
-            "tandem_actor_queue_depth{actor=\"lease\"} 0",
-        );
     }
 
     #[test]

@@ -45,7 +45,7 @@ use jj_tandem_repository::{
     Repository, ScopeDenied, UpdateResult,
 };
 use jj_tandem_storage::guard::Guard;
-use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
+use jj_tandem_storage::metrics::{HostSample, Metrics, RepositoriesBehind};
 use jj_tandem_storage::DiskSpace;
 use tokio::sync::broadcast;
 
@@ -593,7 +593,7 @@ impl Server {
         .await
         .map_err(|error| anyhow::anyhow!("mirror materialization task failed: {error}"))??;
 
-        let attempt_at = github_mirror::now_unix_secs();
+        let attempt_at = jj_tandem_repository::now_unix_secs();
         let force_push = config.force || force_override;
         let push_result: Result<()> = async {
             let installation_id = github_app
@@ -684,10 +684,10 @@ impl Server {
     ) -> Result<jj_tandem_protocol::forge::CompactResponse> {
         let started = std::time::Instant::now();
         let result = self.repository.compact_sync(gc);
-        self.repository.metrics().compacted(
-            result.as_ref().ok().map(|response| response.packed_objects),
-            started.elapsed(),
-        );
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        self.repository
+            .metrics()
+            .compacted(outcome, started.elapsed());
         result
     }
 
@@ -703,10 +703,8 @@ impl Server {
         self.repository.needs_background_compaction()
     }
 
-    /// `actor` is the one compaction handle of this host.
     pub async fn compact_if_due(
         self: &Arc<Self>,
-        actor: &ActorMetrics,
     ) -> Result<Option<jj_tandem_protocol::forge::CompactResponse>> {
         let server = Arc::clone(self);
         let result = tokio::task::spawn_blocking(move || {
@@ -722,7 +720,7 @@ impl Server {
             ))
         });
         if result.is_err() {
-            actor.failed();
+            self.repository.metrics().background_compaction_failed();
         }
         result
     }
@@ -748,14 +746,6 @@ fn land_failure(error: &anyhow::Error) -> &'static str {
     } else {
         "error"
     }
-}
-
-const COMPACTION_IDLE: &str = "idle";
-const COMPACTION_RUNNING: &str = "running";
-
-/// The background compaction loop, as an actor in the metrics.
-fn compaction_actor(metrics: &Metrics) -> ActorMetrics {
-    metrics.actor("compaction", &[COMPACTION_IDLE, COMPACTION_RUNNING])
 }
 
 // Compatibility test hooks belong to the host, not the repository authority.
@@ -1217,14 +1207,12 @@ async fn compaction_loop(
     every: Duration,
     mut stopping: tokio::sync::watch::Receiver<bool>,
 ) {
-    let compaction = compaction_actor(host.metrics());
     let compaction_due = host.compaction_due();
     tracing::info!(interval = ?every, "starting background compaction loop");
     let mut interval = tokio::time::interval(every);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     loop {
-        compaction.set_state(COMPACTION_IDLE);
         // One loop for both, so one compaction at a time on this host. What
         // comes due during a pass gets the next one.
         let is_timer = tokio::select! {
@@ -1232,17 +1220,16 @@ async fn compaction_loop(
             _ = compaction_due.notified() => false,
             _ = stopping.wait_for(|stopping| *stopping) => return,
         };
-        compaction.set_state(COMPACTION_RUNNING);
         match &host {
             ops::Host::Forge(forge) => {
                 let compacted = if is_timer {
-                    forge.compact_due_repos(&compaction).await
+                    forge.compact_due_repos().await
                 } else {
-                    forge.compact_long_tails(&compaction).await
+                    forge.compact_long_tails().await
                 };
                 tracing::debug!(compacted, is_timer, "background compaction pass complete");
             }
-            ops::Host::Single(server) => match server.compact_if_due(&compaction).await {
+            ops::Host::Single(server) => match server.compact_if_due().await {
                 Ok(Some(stats)) => tracing::info!(
                     checkpoint_id = %stats.checkpoint_id,
                     packed_objects = stats.packed_objects,

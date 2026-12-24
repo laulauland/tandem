@@ -126,16 +126,6 @@ impl jj_lib::content_hash::ContentHash for RawHashBytes<'_> {
     }
 }
 
-pub(super) fn blake2b_256_hex(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let digest = blake2b_hash(&RawHashBytes(data));
-    let mut out = String::with_capacity(64);
-    for byte in &digest[..32] {
-        write!(&mut out, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    out
-}
-
 pub(super) fn catalog_kind(kind: wal::RecordKind) -> u8 {
     match kind {
         wal::RecordKind::File => KIND_FILE,

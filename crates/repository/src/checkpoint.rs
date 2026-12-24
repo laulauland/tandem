@@ -14,6 +14,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::OperationId;
 use jj_tandem_jj::ids::{self, is_root_operation_hex};
 use jj_tandem_storage::runs::{encode_run, run_key, Location, Run};
+use jj_tandem_storage::segments::blake2b_256_hex;
 use jj_tandem_wal::{self as wal, RecordKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -23,8 +24,8 @@ use super::bucket::is_metadata;
 use super::closure::ObjectKey;
 use super::shared_index::{IndexFiles, SharedIndex};
 use super::storage_v2::{
-    blake2b_256_hex, catalog_kind, checkpoint_key, CheckpointPayload, StorageManifest, KIND_COMMIT,
-    KIND_OPERATION, KIND_TREE, KIND_VIEW, MANIFEST_KEY,
+    catalog_kind, checkpoint_key, CheckpointPayload, StorageManifest, KIND_COMMIT, KIND_OPERATION,
+    KIND_TREE, KIND_VIEW, MANIFEST_KEY,
 };
 use super::{from_hex, to_hex, write_bytes_if_missing, Repository};
 

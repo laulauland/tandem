@@ -67,7 +67,7 @@ fn plan_landing(
     match message {
         Some(message) if message != source.description() => {
             if source.id() == repo.store().root_commit_id() {
-                return Err(Repository::invalid_request(
+                return Err(crate::invalid_request(
                     "the root commit cannot take a landed description",
                 ));
             }

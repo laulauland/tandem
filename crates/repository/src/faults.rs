@@ -115,18 +115,80 @@ pub struct FaultPoints {
     /// The step of a publish group after which the server panics, and how many
     /// groups pass it before.
     panic_after: Mutex<Option<(&'static str, u32)>>,
-    wal_gate: (Mutex<WalGate>, Condvar),
-    object_gate: (Mutex<WalGate>, Condvar),
-    replay_apply_gate: (Mutex<WalGate>, Condvar),
-    compaction_gate: (Mutex<WalGate>, Condvar),
+    wal_gate: Gate,
+    object_gate: Gate,
+    replay_apply_gate: Gate,
+    compaction_gate: Gate,
     replay_apply_failures: AtomicU64,
 }
 
+/// Holds one step of the server until a test releases it.
 #[derive(Default)]
-struct WalGate {
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
     armed: bool,
     entered: bool,
     released: bool,
+}
+
+impl Gate {
+    fn hold_next(&self) {
+        let state = self.state.lock().unwrap();
+        // A step that was released must leave before the gate closes again.
+        let leaves = |state: &mut GateState| state.entered && state.released;
+        let mut state = self.changed.wait_while(state, leaves).unwrap();
+        *state = GateState {
+            armed: true,
+            ..GateState::default()
+        };
+    }
+
+    fn wait_for_held(&self) {
+        let state = self.state.lock().unwrap();
+        let _held = self
+            .changed
+            .wait_while(state, |state| !state.entered)
+            .unwrap();
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().released = true;
+        self.changed.notify_all();
+    }
+
+    fn release_and_hold_next(&self) {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.entered, "no step is held");
+        state.armed = true;
+        state.released = true;
+        self.changed.notify_all();
+        let _left = self
+            .changed
+            .wait_while(state, |state| state.released)
+            .unwrap();
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.entered = true;
+        self.changed.notify_all();
+        let mut state = self
+            .changed
+            .wait_while(state, |state| !state.released)
+            .unwrap();
+        state.entered = false;
+        state.released = false;
+        self.changed.notify_all();
+    }
 }
 
 /// Take one of the faults that are left, and return how many there were. Several
@@ -141,166 +203,72 @@ fn take_one(left: &AtomicU64) -> Option<u64> {
 impl FaultPoints {
     /// Hold exactly the next WAL write until [`Self::release_wal_write`].
     pub fn hold_next_wal_write(&self) {
-        let mut gate = self.wal_gate.0.lock().unwrap();
-        // A write that was released must leave before the gate closes again.
-        while gate.entered && gate.released {
-            gate = self.wal_gate.1.wait(gate).unwrap();
-        }
-        *gate = WalGate {
-            armed: true,
-            entered: false,
-            released: false,
-        };
+        self.wal_gate.hold_next();
     }
 
     pub fn wait_for_held_wal_write(&self) {
-        let mut gate = self.wal_gate.0.lock().unwrap();
-        while !gate.entered {
-            gate = self.wal_gate.1.wait(gate).unwrap();
-        }
+        self.wal_gate.wait_for_held();
     }
 
     pub fn release_wal_write(&self) {
-        let mut gate = self.wal_gate.0.lock().unwrap();
-        gate.released = true;
-        self.wal_gate.1.notify_all();
+        self.wal_gate.release();
     }
 
     /// Release the held WAL write and hold the one after it. In two calls, the
     /// next write could pass between them.
     pub fn release_wal_write_and_hold_next(&self) {
-        let mut gate = self.wal_gate.0.lock().unwrap();
-        assert!(gate.entered, "no WAL write is held");
-        gate.armed = true;
-        gate.released = true;
-        self.wal_gate.1.notify_all();
-        while gate.released {
-            gate = self.wal_gate.1.wait(gate).unwrap();
-        }
+        self.wal_gate.release_and_hold_next();
     }
 
     pub(super) fn hold_wal_write_if_armed(&self) {
-        let mut gate = self.wal_gate.0.lock().unwrap();
-        if !gate.armed {
-            return;
-        }
-        gate.armed = false;
-        gate.entered = true;
-        self.wal_gate.1.notify_all();
-        while !gate.released {
-            gate = self.wal_gate.1.wait(gate).unwrap();
-        }
-        gate.entered = false;
-        gate.released = false;
-        self.wal_gate.1.notify_all();
+        self.wal_gate.pass();
     }
 
     pub fn hold_next_object_write(&self) {
-        let mut gate = self.object_gate.0.lock().unwrap();
-        *gate = WalGate {
-            armed: true,
-            entered: false,
-            released: false,
-        };
-    }
-
-    pub fn wait_for_held_object_write(&self) {
-        let mut gate = self.object_gate.0.lock().unwrap();
-        while !gate.entered {
-            gate = self.object_gate.1.wait(gate).unwrap();
-        }
+        self.object_gate.hold_next();
     }
 
     pub fn release_object_write(&self) {
-        let mut gate = self.object_gate.0.lock().unwrap();
-        gate.released = true;
-        self.object_gate.1.notify_all();
+        self.object_gate.release();
     }
 
     pub(super) fn hold_object_write_if_armed(&self) {
-        let mut gate = self.object_gate.0.lock().unwrap();
-        if !gate.armed {
-            return;
-        }
-        gate.armed = false;
-        gate.entered = true;
-        self.object_gate.1.notify_all();
-        while !gate.released {
-            gate = self.object_gate.1.wait(gate).unwrap();
-        }
+        self.object_gate.pass();
     }
 
     /// Pause after one WAL entry has been applied locally but before the
     /// bucket index can be adopted. Used by replacement recovery drills.
     pub fn hold_next_replay_apply(&self) {
-        let mut gate = self.replay_apply_gate.0.lock().unwrap();
-        *gate = WalGate {
-            armed: true,
-            entered: false,
-            released: false,
-        };
+        self.replay_apply_gate.hold_next();
     }
 
     pub fn wait_for_held_replay_apply(&self) {
-        let mut gate = self.replay_apply_gate.0.lock().unwrap();
-        while !gate.entered {
-            gate = self.replay_apply_gate.1.wait(gate).unwrap();
-        }
+        self.replay_apply_gate.wait_for_held();
     }
 
     pub fn release_replay_apply(&self) {
-        let mut gate = self.replay_apply_gate.0.lock().unwrap();
-        gate.released = true;
-        self.replay_apply_gate.1.notify_all();
+        self.replay_apply_gate.release();
     }
 
     pub(super) fn hold_replay_apply_if_armed(&self) {
-        let mut gate = self.replay_apply_gate.0.lock().unwrap();
-        if !gate.armed {
-            return;
-        }
-        gate.armed = false;
-        gate.entered = true;
-        self.replay_apply_gate.1.notify_all();
-        while !gate.released {
-            gate = self.replay_apply_gate.1.wait(gate).unwrap();
-        }
+        self.replay_apply_gate.pass();
     }
 
     /// Pause a compaction between its cut and its swap.
     pub fn hold_next_compaction(&self) {
-        let mut gate = self.compaction_gate.0.lock().unwrap();
-        *gate = WalGate {
-            armed: true,
-            entered: false,
-            released: false,
-        };
+        self.compaction_gate.hold_next();
     }
 
     pub fn wait_for_held_compaction(&self) {
-        let mut gate = self.compaction_gate.0.lock().unwrap();
-        while !gate.entered {
-            gate = self.compaction_gate.1.wait(gate).unwrap();
-        }
+        self.compaction_gate.wait_for_held();
     }
 
     pub fn release_compaction(&self) {
-        let mut gate = self.compaction_gate.0.lock().unwrap();
-        gate.released = true;
-        self.compaction_gate.1.notify_all();
+        self.compaction_gate.release();
     }
 
     pub(super) fn hold_compaction_if_armed(&self) {
-        let mut gate = self.compaction_gate.0.lock().unwrap();
-        if !gate.armed {
-            return;
-        }
-        gate.armed = false;
-        gate.entered = true;
-        self.compaction_gate.1.notify_all();
-        while !gate.released {
-            gate = self.compaction_gate.1.wait(gate).unwrap();
-        }
+        self.compaction_gate.pass();
     }
 
     /// Lose the reply to the next manifest write: the bucket has the new
@@ -321,6 +289,7 @@ impl FaultPoints {
     pub(super) fn take_replay_apply_failure(&self) -> bool {
         take_one(&self.replay_apply_failures).is_some()
     }
+
     /// Reject the next index writes while leaving the server running, allowing
     /// another workspace to publish after the failed caller abandons its work.
     pub fn fail_index_writes(&self, count: u64) {

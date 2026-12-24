@@ -40,7 +40,8 @@ fn blake2b_128(data: &[u8]) -> [u8; 16] {
     out
 }
 
-pub(crate) fn blake2b_256_hex(data: &[u8]) -> String {
+/// The first half of a Blake2b-512 digest, which names the immutable files.
+pub fn blake2b_256_hex(data: &[u8]) -> String {
     use blake2::Digest as _;
     let mut hasher = blake2::Blake2b512::new();
     hasher.update(data);
