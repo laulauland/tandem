@@ -1083,7 +1083,7 @@ impl Repository {
             nvme_cache_max_bytes: self.nvme_cache_max_bytes,
             nvme_cache_entries: objects.entries + segments.entries,
             nvme_cache_hits: objects.hits + segments.hits,
-            nvme_cache_misses: objects.misses + segments.misses,
+            nvme_cache_misses: segments.misses,
             nvme_cache_evictions: objects.evictions + segments.evictions,
         })
     }

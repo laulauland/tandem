@@ -112,7 +112,6 @@ fn the_statistics_are_of_both_caches() {
             segments.used_bytes,
         ),
         (all.nvme_cache_hits, objects.hits, segments.hits),
-        (all.nvme_cache_misses, objects.misses, segments.misses),
         (
             all.nvme_cache_evictions,
             objects.evictions,
@@ -127,4 +126,7 @@ fn the_statistics_are_of_both_caches() {
         assert!(a > 0 && b > 0, "{objects:?} {segments:?}");
         assert_eq!(sum, a + b);
     }
+    // An object that is not in the first cache is no miss: it costs no download.
+    assert_eq!(all.nvme_cache_misses, 4);
+    assert_eq!(all.nvme_cache_hits, 8 + 15);
 }

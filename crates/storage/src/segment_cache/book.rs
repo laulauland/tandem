@@ -1,7 +1,7 @@
 //! Which segments are on the disk and which are open, and what has to go when
 //! there is no room. No I/O and no clock: the cache does what this says.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// `S` is what the readers of one segment share.
 pub(super) struct Book<S> {
@@ -9,6 +9,8 @@ pub(super) struct Book<S> {
     max_entries: usize,
     places: HashMap<String, Place<S>>,
     used: u64,
+    /// The downloaded segments, until the first of them has to come again.
+    downloaded: Option<HashSet<String>>,
 }
 
 struct Place<S> {
@@ -33,6 +35,7 @@ impl<S: Clone> Book<S> {
             max_entries,
             places: HashMap::new(),
             used: 0,
+            downloaded: Some(HashSet::new()),
         };
         for (id, bytes) in files {
             let place = Place {
@@ -80,6 +83,19 @@ impl<S: Clone> Book<S> {
         if let Some(place) = self.places.get_mut(id) {
             place.file = None;
         }
+    }
+
+    /// A download of this segment ended. Returns whether it is the first one that
+    /// came again because it had to make room, and only once.
+    pub(super) fn is_first_return(&mut self, id: &str) -> bool {
+        let is_return = match &mut self.downloaded {
+            Some(downloaded) => !downloaded.insert(id.to_owned()),
+            None => false,
+        };
+        if is_return {
+            self.downloaded = None;
+        }
+        is_return
     }
 
     /// Give a segment that loads room for its file. Returns whose files must go
@@ -169,11 +185,15 @@ impl<S: Clone> Book<S> {
             Some(Held::Loading(slot) | Held::Open(slot, _)) => is_same(slot),
             Some(Held::No) | None => false,
         };
-        is_held
-            && self
-                .places
-                .remove(id)
-                .is_some_and(|place| place.file.is_some())
+        if !is_held {
+            return false;
+        }
+        // It comes again because it is damaged, not because it had no room.
+        if let Some(downloaded) = &mut self.downloaded {
+            downloaded.remove(id);
+        }
+        let place = self.places.remove(id);
+        place.is_some_and(|place| place.file.is_some())
     }
 
     pub(super) fn file_bytes(&self) -> u64 {

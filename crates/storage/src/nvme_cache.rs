@@ -59,7 +59,6 @@ pub struct NvmeCacheStats {
     pub used_bytes: u64,
     pub entries: usize,
     pub hits: u64,
-    pub misses: u64,
     pub evictions: u64,
 }
 
@@ -69,7 +68,6 @@ pub struct NvmeCache {
     /// Never held during file work.
     book: Mutex<Book>,
     hits: AtomicU64,
-    misses: AtomicU64,
     evictions: AtomicU64,
     metrics: CacheMetrics,
 }
@@ -140,7 +138,8 @@ fn validate_file<'a>(kind: u8, id: &[u8], bytes: &'a [u8]) -> Option<&'a [u8]> {
 }
 
 impl NvmeCache {
-    /// `metrics` also counts hits, misses, and evictions for the whole host.
+    /// `metrics` also counts hits and evictions for the whole host. A miss there is
+    /// a download, and an object that is not here can still be on the disk.
     pub fn open(root: impl Into<PathBuf>, max_bytes: u64, metrics: CacheMetrics) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root)
@@ -250,7 +249,6 @@ impl NvmeCache {
             max_bytes,
             book: Mutex::new(book),
             hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             metrics,
         };
@@ -271,12 +269,10 @@ impl NvmeCache {
 
     pub fn get(&self, kind: u8, id: &[u8]) -> Option<Vec<u8>> {
         let payload = self.read(kind, id);
-        let (count, metric) = match &payload {
-            Some(_) => (&self.hits, &self.metrics.hits),
-            None => (&self.misses, &self.metrics.misses),
-        };
-        count.fetch_add(1, Ordering::Relaxed);
-        metric.inc();
+        if payload.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics.hits.inc();
+        }
         payload
     }
 
@@ -367,7 +363,6 @@ impl NvmeCache {
             used_bytes: book.used_bytes(),
             entries: book.entries(),
             hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
@@ -439,7 +434,7 @@ mod tests {
             assert!(cache.get(1, b"b").is_none(), "the file is gone");
         }
         assert_eq!(host.hits.get(), 2);
-        assert_eq!(host.misses.get(), 4);
+        assert_eq!(host.misses.get(), 0);
         assert_eq!(host.evictions.get(), 2);
     }
 
@@ -687,12 +682,11 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.entries, 0);
         assert_eq!(stats.used_bytes, 0);
-        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.hits, 0);
         assert!(!path.exists(), "corrupt cache file must be removed");
 
         // Repeated get is a clean miss.
         assert!(cache.get(7, b"object-id").is_none());
-        assert_eq!(cache.stats().misses, 2);
         assert_eq!(cache.stats().used_bytes, 0);
 
         // A missing file behind a live map entry also self-heals.

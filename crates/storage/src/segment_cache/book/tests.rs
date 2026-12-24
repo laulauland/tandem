@@ -158,3 +158,22 @@ fn the_oldest_files_of_an_earlier_process_go_first() {
     // "b" loads, so its file stays.
     assert_eq!(book.make_room("e", 10), Some(vec!["c".to_owned()]));
 }
+
+#[test]
+fn a_segment_that_comes_again_for_want_of_room_is_told_once() {
+    let mut book: Book<u32> = Book::new(MAX_BYTES, MAX_ENTRIES, Vec::new());
+    let load = |book: &mut Book<u32>, id: &str| {
+        book.slot(id, || 1);
+        let is_return = book.is_first_return(id);
+        book.make_room(id, 60).unwrap();
+        book.opened(id, 1);
+        is_return
+    };
+    assert!(!load(&mut book, "damaged"));
+    assert!(book.discard("damaged", |_| true));
+    assert!(!load(&mut book, "damaged"));
+    // Both together have no room.
+    assert!(!load(&mut book, "other"));
+    assert!(load(&mut book, "damaged"));
+    assert!(!load(&mut book, "other"));
+}

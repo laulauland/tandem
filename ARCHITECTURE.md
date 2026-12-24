@@ -252,8 +252,9 @@ files of the previous one again and adds what is new.
   Nobody syncs the copy, so its hash must give the segment ID when it arrives and
   when a later process opens it, and the checksum of an object must be right at
   each read. A copy that fails is deleted and downloaded again. For each
-  repository, at most 8 segments load at the same time, and the open indexes name
-  at most 250,000 objects (about 25 MB). The newest index stays open whatever its
+  repository, at most 8 downloads and 8 reads of a whole file run at the same
+  time, each with one segment in memory. The open indexes name at most 1,000,000
+  objects (about 100 MB). The newest index stays open whatever its
   size, and a segment that the disk limit has no room for stays in memory until
   the next one like it.
 - When 128 entries or 64 MiB are not compacted, the repository asks its host for

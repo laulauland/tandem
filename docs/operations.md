@@ -208,6 +208,9 @@ Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
 - The cache metrics are about the cache of the host. The
   [client object cache](#client-object-cache) is in another process, on another
   machine, and reports only to the debug log of the client.
+- A miss is one download of a segment. A hit is one read of a cached object, or
+  of a segment, that needed no download. So `hits / (hits + misses)` is the part
+  of these reads that needed no download. Evictions count objects and segments.
 - The `uncompacted` metrics show the open repository that has the most. A
   repository counts from its first publish after it was opened.
 - Counters are per process. Use `rate()` or `increase()`.
@@ -235,7 +238,14 @@ permissions; do not proxy it over a network.
 
 Check `td repo status` or `GET /api/storage` before and after maintenance. Tune
 the NVMe cache via `TANDEM_NVME_CACHE_MAX_BYTES` (bytes, default 2 GiB) in the
-service environment with headroom for other disk users.
+service environment with headroom for other disk users. The limit is for each
+repository.
+
+One half of the limit is for segments. Make that half larger than the packed data
+(`segments/`) of your largest repository. If it is smaller, a client that reads all
+files goes from segment to segment, and each file can cost the download of one
+segment, up to 16 MiB or one larger object. The forge logs one warning for each
+opened repository when a segment has to come again for want of room.
 
 The forge compacts a repository, with garbage collection (GC), when 128 WAL
 entries or 64 MiB are not compacted. By default it also checks hourly (3600

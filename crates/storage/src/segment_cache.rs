@@ -20,7 +20,7 @@ use std::time::SystemTime;
 use anyhow::{anyhow, ensure, Context, Result};
 
 use crate::metrics::CacheMetrics;
-use crate::nvme_cache::NvmeCacheStats;
+use crate::nvme_cache::NVME_CACHE_MAX_BYTES_ENV;
 use crate::segments::{segment_key, SegmentIndex, SegmentReader};
 use crate::{BucketUnavailable, ObjectStore};
 
@@ -28,11 +28,27 @@ mod book;
 
 use book::Book;
 
-/// The objects that the open indexes name, at about 100 bytes each. The newest
-/// index stays open whatever its size.
-const MAX_OPEN_ENTRIES: usize = 250_000;
+/// The objects that the open indexes name: 20 full segments, in about 100 MB.
+/// The newest index stays open whatever its size. Above the limit, a read can
+/// have to read and hash a whole segment file.
+const MAX_OPEN_ENTRIES: usize = 1_000_000;
 /// Each one has a whole segment in memory.
-const MAX_LOADS: usize = 8;
+const MAX_DOWNLOADS: usize = 8;
+/// Each one has a whole segment in memory. They do not wait for the downloads,
+/// because those can take long.
+const MAX_FILE_READS: usize = 8;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SegmentCacheStats {
+    pub max_bytes: u64,
+    pub used_bytes: u64,
+    pub entries: usize,
+    /// Reads that needed no download.
+    pub hits: u64,
+    /// Downloads.
+    pub misses: u64,
+    pub evictions: u64,
+}
 
 pub struct SegmentCache {
     bucket: Arc<dyn ObjectStore>,
@@ -40,8 +56,11 @@ pub struct SegmentCache {
     max_bytes: u64,
     /// Held for a deletion, but never for a read or a write of a file.
     book: Mutex<Book<Slot>>,
-    loads: Gate,
+    downloads: Gate,
+    file_reads: Gate,
+    /// Reads that needed no download.
     hits: AtomicU64,
+    /// Downloads.
     misses: AtomicU64,
     evictions: AtomicU64,
     metrics: CacheMetrics,
@@ -118,7 +137,8 @@ impl SegmentCache {
             root,
             max_bytes,
             book: Mutex::new(Book::new(max_bytes, MAX_OPEN_ENTRIES, files)),
-            loads: Gate::new(MAX_LOADS),
+            downloads: Gate::new(MAX_DOWNLOADS),
+            file_reads: Gate::new(MAX_FILE_READS),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -134,26 +154,38 @@ impl SegmentCache {
     pub fn get(&self, segment: &str, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
         // The first copy can be damaged, or make room for another segment
         // between the lookup and the read.
+        let mut has_downloaded = false;
         for _ in 0..2 {
-            let (slot, open) = self.open_segment(segment)?;
+            let (slot, open) = self.open_segment(segment, &mut has_downloaded)?;
             match open.get(kind, id) {
-                Ok(found) => return Ok(found),
+                Ok(found) => {
+                    if !has_downloaded {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.hits.inc();
+                    }
+                    return Ok(found);
+                }
                 Err(error) => self.discard(segment, &slot, &error),
             }
         }
-        let _permit = self.loads.enter();
+        let _permit = self.downloads.enter();
         self.download(segment)?.get(kind, id)
     }
 
-    fn open_segment(&self, id: &str) -> Result<(Slot, Arc<OpenSegment>)> {
+    /// Those who only wait for the download of another reader do not set
+    /// `has_downloaded`.
+    fn open_segment(
+        &self,
+        id: &str,
+        has_downloaded: &mut bool,
+    ) -> Result<(Slot, Arc<OpenSegment>)> {
         let slot = self.book().slot(id, Slot::default);
-        let mut was_local = true;
         let loaded = slot.get_or_init(|| {
-            let _permit = self.loads.enter();
             let open = match self.read_file(id) {
                 Some(open) => open,
                 None => {
-                    was_local = false;
+                    *has_downloaded = true;
+                    let _permit = self.downloads.enter();
                     let segment = self.download(id)?;
                     self.keep(id, segment)
                 }
@@ -162,13 +194,7 @@ impl SegmentCache {
             Ok(Arc::new(open))
         });
         match loaded {
-            Ok(open) => {
-                if was_local {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    self.metrics.hits.inc();
-                }
-                Ok((slot.clone(), open.clone()))
-            }
+            Ok(open) => Ok((slot.clone(), open.clone())),
             Err(error) => {
                 // The next reader tries again.
                 let is_same = |other: &Slot| Arc::ptr_eq(other, &slot);
@@ -187,7 +213,17 @@ impl SegmentCache {
             .get(&key)
             .with_context(|| format!("read segment {key}"))?
             .ok_or_else(|| anyhow!("segment {key} is missing from the bucket"))?;
-        check(id, bytes).with_context(|| format!("open segment {key}"))
+        let segment = check(id, bytes).with_context(|| format!("open segment {key}"))?;
+        if self.book().is_first_return(id) {
+            tracing::warn!(
+                segment = id,
+                max_bytes = self.max_bytes,
+                variable = NVME_CACHE_MAX_BYTES_ENV,
+                "the packed data in use does not fit in the segment cache, which has half of the \
+                 limit, so segments are downloaded again; a higher limit prevents this"
+            );
+        }
+        Ok(segment)
     }
 
     /// The file of an earlier download, if it is still good.
@@ -195,6 +231,7 @@ impl SegmentCache {
         if !self.book().has_file(id) {
             return None;
         }
+        let _permit = self.file_reads.enter();
         let path = self.path(id);
         let segment = fs::read(&path).map_err(anyhow::Error::from);
         match segment.and_then(|bytes| check(id, bytes)) {
@@ -271,9 +308,9 @@ impl SegmentCache {
         self.book().file_bytes()
     }
 
-    pub fn stats(&self) -> NvmeCacheStats {
+    pub fn stats(&self) -> SegmentCacheStats {
         let book = self.book();
-        NvmeCacheStats {
+        SegmentCacheStats {
             max_bytes: self.max_bytes,
             used_bytes: book.file_bytes(),
             entries: book.files(),

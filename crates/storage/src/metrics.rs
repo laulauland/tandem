@@ -184,7 +184,7 @@ impl Default for Metrics {
             cache_used_bytes: gauge(
                 r,
                 "cache_used_bytes",
-                "Object cache bytes on local disk for the open repositories",
+                "Bytes of the object caches and segment caches of the open repositories",
             ),
             damaged_caches: gauge(
                 r,
@@ -369,12 +369,22 @@ impl Default for Metrics {
                 "Time an operation held the repository lock",
             ),
             cache: CacheMetrics {
-                hits: register(r, "cache_hits", "Object cache hits", Counter::default()),
-                misses: register(r, "cache_misses", "Object cache misses", Counter::default()),
+                hits: register(
+                    r,
+                    "cache_hits",
+                    "Reads of cached objects and segments that needed no download",
+                    Counter::default(),
+                ),
+                misses: register(
+                    r,
+                    "cache_misses",
+                    "Segments downloaded from the bucket",
+                    Counter::default(),
+                ),
                 evictions: register(
                     r,
                     "cache_evictions",
-                    "Objects evicted from the object cache",
+                    "Objects and segments evicted from the caches",
                     Counter::default(),
                 ),
             },
@@ -721,7 +731,7 @@ impl Drop for StreamGuard {
     }
 }
 
-/// Object cache counters, shared by every cache of one host.
+/// Counters of the object and segment caches, shared by every cache of one host.
 ///
 /// They are counters of the host and not sums over the open caches: a sum gets
 /// smaller when a repository closes, and Prometheus reads that as a restart.

@@ -328,15 +328,105 @@ fn a_segment_that_the_disk_cannot_have_is_still_read_once() {
     }
 }
 
+/// The bucket holds all permitted downloads back.
+#[test]
+fn a_read_of_a_local_segment_does_not_wait_for_downloads() {
+    let bucket = Arc::new(Bucket {
+        together: Some(Barrier::new(MAX_DOWNLOADS + 1)),
+        ..Bucket::default()
+    });
+    let local = bucket.add(&[(b"a", b"local")]);
+    let slow: Vec<String> = (0..MAX_DOWNLOADS as u8)
+        .map(|n| bucket.add(&[(b"a", &[n])]))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = bucket.segments.lock().unwrap()[&segment_key(&local)].clone();
+    fs::write(dir.path().join(format!("{local}.seg")), bytes).unwrap();
+    let cache = cache(&bucket, dir.path(), PLENTY);
+    let found = std::thread::scope(|scope| {
+        for id in &slow {
+            scope.spawn(|| cache.get(id, 3, b"a").unwrap());
+        }
+        while bucket.now.load(Ordering::SeqCst) < MAX_DOWNLOADS as u64 {
+            std::thread::yield_now();
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        let (cache, local) = (&cache, &local);
+        scope.spawn(move || done.send(cache.get(local, 3, b"a")));
+        let found = result.recv_timeout(std::time::Duration::from_secs(10));
+        bucket.together.as_ref().unwrap().wait();
+        found
+    });
+    let found = found.expect("the read waited for the bucket");
+    assert_eq!(found.unwrap().unwrap(), b"local");
+}
+
+/// The hit rate is the part of the reads that needed no download.
+#[test]
+fn a_miss_is_one_download_and_a_hit_a_read_without_one() {
+    let bucket = Arc::new(Bucket::default());
+    let segment = bucket.add(&[(b"a", b"one")]);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(&bucket, dir.path(), PLENTY);
+    let counts = || (cache.stats().hits, cache.stats().misses);
+    let read = || cache.get(&segment, 3, b"a").unwrap().unwrap();
+    read();
+    assert_eq!(counts(), (0, 1));
+    read();
+    assert_eq!(counts(), (1, 1));
+    // The read finds the damage and downloads.
+    fs::write(cache.path(&segment), b"").unwrap();
+    read();
+    assert_eq!(counts(), (1, 2));
+    assert_eq!(bucket.reads(), 2);
+}
+
+#[test]
+fn a_late_reader_does_not_delete_the_newer_file() {
+    let bucket = Arc::new(Bucket::default());
+    let segments = [1, 2].map(|n| bucket.add(&[(b"a", &noise(1000, n))]));
+    let size = bucket.size(&segments[0]);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(&bucket, dir.path(), size + 20);
+    let open = |n: usize| cache.open_segment(&segments[n], &mut false).unwrap().0;
+    let late = open(0);
+    open(1);
+    open(0);
+    cache.discard(&segments[0], &late, &anyhow!("the file was gone"));
+    assert!(cache.path(&segments[0]).exists());
+    assert_eq!(cache.used_bytes(), size);
+}
+
+/// An index that is not open costs a read and a hash of the whole file.
+#[test]
+fn indexes_stay_open_up_to_the_limit() {
+    let bucket = Arc::new(Bucket::default());
+    let segment = bucket.add(&[(b"a", b"one")]);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(&bucket, dir.path(), PLENTY);
+    let slot = || cache.open_segment(&segment, &mut false).unwrap().0;
+    let add = |id: &str, entries| {
+        let mut book = cache.book();
+        book.slot(id, Slot::default);
+        book.make_room(id, 1).unwrap();
+        book.opened(id, entries);
+    };
+    let first = slot();
+    add("large", MAX_OPEN_ENTRIES - 1);
+    assert!(Arc::ptr_eq(&slot(), &first));
+    add("larger", MAX_OPEN_ENTRIES);
+    assert!(!Arc::ptr_eq(&slot(), &first));
+}
+
 /// Each download has a whole segment in memory. The barrier shows that the
 /// permitted number does run together.
 #[test]
 fn only_some_segments_load_at_the_same_time() {
     let bucket = Arc::new(Bucket {
-        together: Some(Barrier::new(MAX_LOADS)),
+        together: Some(Barrier::new(MAX_DOWNLOADS)),
         ..Bucket::default()
     });
-    let segments: Vec<String> = (0..4 * MAX_LOADS as u8)
+    let segments: Vec<String> = (0..4 * MAX_DOWNLOADS as u8)
         .map(|n| bucket.add(&[(b"a", &[n])]))
         .collect();
     let dir = tempfile::tempdir().unwrap();
@@ -349,7 +439,7 @@ fn only_some_segments_load_at_the_same_time() {
             });
         }
     });
-    assert_eq!(bucket.most.load(Ordering::SeqCst), MAX_LOADS as u64);
+    assert_eq!(bucket.most.load(Ordering::SeqCst), MAX_DOWNLOADS as u64);
 }
 
 /// Readers never see that others push segments out below them.

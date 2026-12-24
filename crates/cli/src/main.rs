@@ -82,8 +82,10 @@ ENVIRONMENT:
                             5368709120 (5 GiB), 0 disables the cache
     TANDEM_DISABLE_CACHE    Set to 1/true to read everything from the server
     TANDEM_NVME_CACHE_MAX_BYTES
-                            Maximum bytes the server keeps in its local NVMe
-                            cache of immutable objects. Defaults to 2 GiB
+                            Maximum bytes that the server keeps in its local
+                            caches for each repository: one half for objects that
+                            it wrote, one half for segments of the bucket.
+                            Defaults to 2 GiB
     TANDEM_COMPACT_INTERVAL_SECS
                             Interval in seconds for background compaction and GC
                             in `td serve` (default: 3600). Many new publishes
