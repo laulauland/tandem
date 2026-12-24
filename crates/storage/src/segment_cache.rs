@@ -187,6 +187,11 @@ impl SegmentCache {
         Ok(cache)
     }
 
+    /// A caller found bytes in a segment that are not the object they are for.
+    pub fn object_lost(&self) {
+        self.metrics.lost_objects.inc();
+    }
+
     /// The contents of an object, or `None` if the segment does not have it.
     /// Nobody may have checked that they are the object that the ID names.
     pub fn get(&self, segment: &str, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {

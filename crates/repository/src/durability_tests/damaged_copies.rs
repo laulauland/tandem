@@ -282,8 +282,10 @@ fn wrong_bytes_in_a_segment_are_a_lost_object() {
             }
             let cold = host.start_on_new_disk().unwrap();
             for _ in 0..2 {
+                let counted = lost_objects(&cold);
                 let error = get(&cold, key).expect_err(&format!("{kind:?}: {bad:?}"));
                 assert!(error.is::<NotFound>(), "{kind:?}: {error:#}");
+                assert!(lost_objects(&cold) > counted, "{kind:?}: {bad:?}");
             }
             if !matches!(kind, RecordKind::View | RecordKind::Operation) {
                 let error = cold.why_missing(key);

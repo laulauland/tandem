@@ -269,6 +269,7 @@ impl SegmentCatalog {
                     id = %to_hex(id),
                     "a segment has other bytes for this object, so it counts as lost"
                 );
+                self.segments.object_lost();
                 return Ok(None);
             }
             packed.set_checked();
