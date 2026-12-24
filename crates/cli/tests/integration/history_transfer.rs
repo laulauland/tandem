@@ -24,6 +24,8 @@ use crate::workspace_daemon::DaemonProcess;
 
 const FOREIGN: &str = "somebody";
 const STREAM_ROUTE: &str = "/api/ops:stream";
+/// What a save asks for that has nothing to load.
+const SAVE_ROUTES: [&str; 3] = ["/api/heads", "/api/publish", "/api/workspaces/{id}/writer"];
 
 /// Finished requests by route template.
 type Requests = BTreeMap<String, u64>;
@@ -126,14 +128,20 @@ fn land_foreign(fx: &ServerFixture, count: usize) {
     }
 }
 
-/// One save of a daemon that slept while `foreign` operations arrived. Asleep
+/// What a daemon needed until it had saved and knew what the others did.
+struct CatchUp {
+    cost: Requests,
+    saves: u64,
+    elapsed: Duration,
+}
+
+/// The save of a daemon that slept while `foreign` operations arrived. Asleep
 /// for real: an idle one can look at the heads at any moment, and then the
 /// save would find a part of the work done.
-fn save_after(
-    publish: fn(&ServerFixture, usize),
-    foreign: usize,
-    rtt_ms: u64,
-) -> (Requests, Duration) {
+///
+/// It can fall asleep in a save that has already loaded the heads. That save
+/// goes on when it wakes up and knows nothing of the others; the next one does.
+fn save_after(publish: fn(&ServerFixture, usize), foreign: usize, rtt_ms: u64) -> CatchUp {
     let fx = ServerFixture::start();
     let (root, _) = clone_workspace(&fx, "mine", "agent-a");
     let mut daemon = DaemonProcess::start_with_env(
@@ -151,20 +159,36 @@ fn save_after(
     std::fs::write(root.join("mine.txt"), b"second\n").unwrap();
     daemon.resume();
     daemon.wait_for_publish();
+    let mut cost = since(&before, requests(&fx));
+    let mut saves = 1;
+    let mut content: &[u8] = b"second\n";
+    if cost
+        .keys()
+        .all(|route| SAVE_ROUTES.contains(&route.as_str()))
+    {
+        content = b"third\n";
+        std::fs::write(root.join("mine.txt"), content).unwrap();
+        daemon.wait_for_publish();
+        cost = since(&before, requests(&fx));
+        saves = 2;
+    }
     let elapsed = started.elapsed();
-    let cost = since(&before, requests(&fx));
     daemon.stop();
 
-    assert_saved(&fx, &root);
-    (cost, elapsed)
+    assert_saved(&fx, &root, content);
+    CatchUp {
+        cost,
+        saves,
+        elapsed,
+    }
 }
 
-fn assert_saved(fx: &ServerFixture, root: &Path) {
+fn assert_saved(fx: &ServerFixture, root: &Path, content: &[u8]) {
     let args = ["file", "show", "-r", "@", "mine.txt"];
     let shown = fx.run(root, &args);
     common::assert_ok(&shown, "read the saved file");
-    assert_eq!(shown.stdout, b"second\n");
-    assert!(tree_of(root).contains(&("mine.txt".into(), b"second\n".to_vec())));
+    assert_eq!(shown.stdout, content);
+    assert!(tree_of(root).contains(&("mine.txt".into(), content.to_vec())));
 }
 
 #[test]
@@ -179,12 +203,18 @@ fn a_save_costs_the_same_requests_after_50_and_200_foreign_lands() {
 
 fn assert_flat_cost(publish: fn(&ServerFixture, usize)) {
     let [few, many] = [50, 200].map(|foreign| {
-        let (cost, elapsed) = save_after(publish, foreign, 20);
+        let CatchUp {
+            cost,
+            saves,
+            elapsed,
+        } = save_after(publish, foreign, 20);
         let total: u64 = cost.values().sum();
-        println!("{foreign} foreign operations: {total} requests, {elapsed:?}, {cost:?}");
-        // One load, one look after the event of the save, and room for one
+        println!(
+            "{foreign} foreign operations, {saves} saves: {total} requests, {elapsed:?}, {cost:?}"
+        );
+        // For each save: one load, one look after the event of the save, and room for one
         // more event. A load that publishes what it resolved takes four.
-        assert!(cost["/api/heads"] <= 3, "{cost:?}");
+        assert!(cost["/api/heads"] <= 3 * saves, "{cost:?}");
         total
     });
     assert!(few <= 20, "{few} requests after 50 operations");
@@ -224,7 +254,7 @@ fn publish_foreign_and_fill_the_streams(fx: &ServerFixture, count: usize) {
 
 #[test]
 fn a_save_waits_for_a_stream_and_does_not_read_operations_one_by_one() {
-    let (cost, elapsed) = save_after(publish_foreign_and_fill_the_streams, 200, 0);
+    let CatchUp { cost, elapsed, .. } = save_after(publish_foreign_and_fill_the_streams, 200, 0);
     let total: u64 = cost.values().sum();
     println!("a full host: {total} requests, {elapsed:?}, {cost:?}");
     // The 16 that held the places count too.
