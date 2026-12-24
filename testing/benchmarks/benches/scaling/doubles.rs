@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{RawPathParams, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::routing::any;
 use axum::Router;
 use futures::TryStreamExt as _;
 use serde::Serialize;
@@ -116,7 +117,10 @@ impl S3Double {
     pub fn start() -> Result<Self> {
         let runtime = runtime()?;
         let state = Arc::new(S3State::default());
-        let router = Router::new().fallback(s3).with_state(Arc::clone(&state));
+        let router = Router::new()
+            .route("/{bucket}", any(s3))
+            .route("/{bucket}/{*key}", any(s3))
+            .with_state(Arc::clone(&state));
         let endpoint = spawn(&runtime, router)?;
         Ok(Self {
             state,
@@ -138,7 +142,12 @@ impl S3Double {
 
 /// The part of the S3 API that the bucket client uses: conditional PUT, GET,
 /// HEAD, DELETE, bulk delete, and an unpaginated ListObjectsV2.
-async fn s3(State(state): State<Arc<S3State>>, request: Request) -> Response {
+async fn s3(
+    State(state): State<Arc<S3State>>,
+    // The client encodes some characters of a key, for example `@`.
+    decoded: RawPathParams,
+    request: Request,
+) -> Response {
     const MODIFIED: &str = "Tue, 01 Sep 2026 00:00:00 GMT";
     let (parts, body) = request.into_parts();
     let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
@@ -150,11 +159,9 @@ async fn s3(State(state): State<Arc<S3State>>, request: Request) -> Response {
     ))
     .map(|url| url.query_pairs().into_owned().collect())
     .unwrap_or_default();
-    let key = parts
-        .uri
-        .path()
-        .trim_start_matches('/')
-        .split_once('/')
+    let key = decoded
+        .iter()
+        .find(|(name, _)| *name == "key")
         .map(|(_, key)| key.to_string())
         .unwrap_or_default();
     // A host probes its bucket on a timer. That is not work of the scenario.
