@@ -208,8 +208,8 @@ impl Observation {
         }
         self.cores = Some(pids.ticks().cores_since(ticks));
         (self.daemon, self.server) = (sizes(&pids.daemons), size(pids.server));
-        let status =
-            fs::read_to_string(format!("/proc/{}/status", host.child.id())).unwrap_or_default();
+        let status = fs::read_to_string(format!("/proc/{}/status", host.server().child.id()))
+            .unwrap_or_default();
         self.peak_kib = status
             .lines()
             .find(|s| s.starts_with("VmHWM:"))

@@ -6,8 +6,10 @@ pub(super) fn check(host: &mut Host, cfg: Config, agents: &[Agent]) -> Result<Va
     let disk = host.root.path().join("disk");
     fs::remove_dir_all(&disk)?;
     isolated_home(&disk)?;
-    host.child = host.command.spawn()?;
-    let ready = host.wait_until_ready()?;
+    let mut server = host.server();
+    server.start_again()?;
+    let ready = server.wait_until_ready(&host.http, &host.origin)?;
+    drop(server);
     eprintln!(
         "   the new server was ready after {:.1} s",
         ready.as_secs_f64()

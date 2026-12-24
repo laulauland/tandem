@@ -231,7 +231,7 @@ fn run_seed(host: &mut Host, cfg: Config) -> Result<Value> {
 
     host.set_distance(true);
     let pids = usage::Pids {
-        server: host.child.id(),
+        server: host.server().child.id(),
         daemons: agents
             .iter()
             .filter_map(|agent| Some(agent.daemon.as_ref()?.pid()))
@@ -254,8 +254,7 @@ fn run_seed(host: &mut Host, cfg: Config) -> Result<Value> {
         let start = *clock.get_or_init(Instant::now);
         let measured = observation.measure(host, cfg, &pids, start);
         observation.refused = proxy.take_refusals();
-        host.child.kill()?;
-        host.child.wait()?;
+        host.server().kill()?;
         measured
     });
     for agent in &mut agents {

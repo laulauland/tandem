@@ -35,7 +35,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -133,10 +133,80 @@ struct Host {
     root: TempDir,
     origin: String,
     http: Client,
-    command: Command,
-    child: Child,
+    server: Mutex<Server>,
     bucket: Bucket,
     bucket_spec: String,
+}
+
+/// A `tandem serve` process, which ends with this value.
+struct Server {
+    command: Command,
+    child: Child,
+}
+
+impl Server {
+    fn start(mut command: Command) -> Result<Self> {
+        let child = command.spawn()?;
+        Ok(Self { command, child })
+    }
+
+    fn start_again(&mut self) -> Result<()> {
+        self.child = self.command.spawn()?;
+        Ok(())
+    }
+
+    fn kill(&mut self) -> Result<()> {
+        self.child.kill()?;
+        self.child.wait()?;
+        Ok(())
+    }
+
+    /// Wait until the server can work, and return how long that was. A server
+    /// without `/readyz` is ready when it answers.
+    fn wait_until_ready(&mut self, http: &Client, origin: &str) -> Result<Duration> {
+        let started = Instant::now();
+        wait_for_server(origin.trim_start_matches("http://"), &mut self.child)?;
+        loop {
+            let answer = http
+                .get(format!("{origin}/readyz"))
+                .timeout(Duration::from_secs(5))
+                .send();
+            let state = match answer {
+                Ok(answer)
+                    if answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND =>
+                {
+                    return Ok(started.elapsed());
+                }
+                Ok(answer) => answer.text().unwrap_or_default(),
+                Err(error) => error.to_string(),
+            };
+            if let Some(status) = self.child.try_wait()? {
+                bail!("the server ended before it was ready ({status})");
+            }
+            ensure!(
+                started.elapsed() < READY_LIMIT,
+                "the server was not ready after {READY_LIMIT:?}: {state}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stop it as a supervisor does, so that the next server of the bucket does
+    /// not wait for the end of a lease.
+    fn stop(&mut self) -> Result<()> {
+        let pid = self.child.id().to_string();
+        let sent = Command::new("kill").arg(pid).status()?;
+        ensure!(sent.success(), "kill: {sent}");
+        let ended = self.child.wait()?;
+        ensure!(ended.success(), "the server did not stop well: {ended}");
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.kill();
+    }
 }
 
 fn serve(addr: &str, disk: &Path, bucket_spec: &str) -> Result<Command> {
@@ -150,13 +220,6 @@ fn serve(addr: &str, disk: &Path, bucket_spec: &str) -> Result<Command> {
     isolate_env(&mut command, &home);
     command.stdout(Stdio::null());
     Ok(command)
-}
-
-impl Drop for Host {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Host {
@@ -200,68 +263,41 @@ impl Host {
                 .args(["--compact-interval-secs", "0", "--log-level", "error"])
                 .stderr(Stdio::null());
         }
-        let child = command.spawn()?;
-        let mut host = Self {
+        let host = Self {
             root,
             origin: format!("http://{addr}"),
             http: Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(600))
                 .build()?,
-            command,
-            child,
+            server: Mutex::new(Server::start(command)?),
             bucket,
             bucket_spec: spec,
         };
-        host.wait_until_ready()?;
+        host.server().wait_until_ready(&host.http, &host.origin)?;
         Ok(host)
     }
 
-    /// Wait until the server can work, and return how long that was. A server
-    /// without `/readyz` is ready when it answers.
-    fn wait_until_ready(&mut self) -> Result<Duration> {
-        let started = Instant::now();
-        wait_for_server(self.origin.trim_start_matches("http://"), &mut self.child)?;
-        loop {
-            let answer = self
-                .http
-                .get(format!("{}/readyz", self.origin))
-                .timeout(Duration::from_secs(5))
-                .send();
-            let state = match answer {
-                Ok(answer)
-                    if answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND =>
-                {
-                    return Ok(started.elapsed());
-                }
-                Ok(answer) => answer.text().unwrap_or_default(),
-                Err(error) => error.to_string(),
-            };
-            if let Some(status) = self.child.try_wait()? {
-                bail!("the server ended before it was ready ({status})");
-            }
-            ensure!(
-                started.elapsed() < READY_LIMIT,
-                "the server was not ready after {READY_LIMIT:?}: {state}"
-            );
-            thread::sleep(Duration::from_millis(100));
-        }
+    fn server(&self) -> MutexGuard<'_, Server> {
+        self.server.lock().expect("no lane has the server")
     }
 
-    /// How long another server with an empty disk needs, from its start to its
-    /// first answer about `repository`. `None`: more than a minute.
+    /// How long a server with an empty disk needs, from its start to its first
+    /// answer about `repository`. `None`: more than a minute. A bucket has one
+    /// active server, so that of this host stops in the meantime.
     fn cold_open_ms(&self, repository: &str) -> Result<Option<f64>> {
         let disk = TempDir::new()?;
         let addr = free_addr()?;
+        let origin = format!("http://{addr}");
         let mut command = serve(&addr, disk.path(), &self.bucket_spec)?;
         command
             .args(["--compact-interval-secs", "0", "--log-level", "error"])
             .stderr(Stdio::null());
-        let open = |child: &mut Child| -> Result<bool> {
-            wait_for_server(&addr, child)?;
+        let open = |server: &mut Server| -> Result<bool> {
+            server.wait_until_ready(&self.http, &origin)?;
             let answer = self
                 .http
-                .get(format!("http://{addr}/repos/{repository}/api/bookmarks"))
+                .get(format!("{origin}/repos/{repository}/api/bookmarks"))
                 .timeout(Duration::from_secs(60))
                 .send();
             let answer = match answer {
@@ -272,13 +308,16 @@ impl Host {
             ensure!(bookmarks.contains("\"main\""), "no `main`: {bookmarks}");
             Ok(true)
         };
+        let mut own = self.server();
+        own.stop()?;
         let started = Instant::now();
-        let mut child = command.spawn()?;
-        let opened = open(&mut child);
+        let mut cold = Server::start(command)?;
+        let in_time = open(&mut cold)?;
         let elapsed = started.elapsed().as_secs_f64() * 1e3;
-        let _ = child.kill();
-        let _ = child.wait();
-        opened.map(|in_time| in_time.then_some(elapsed))
+        cold.stop()?;
+        own.start_again()?;
+        own.wait_until_ready(&self.http, &self.origin)?;
+        Ok(in_time.then_some(elapsed))
     }
 
     fn version(&self) -> Result<String> {
