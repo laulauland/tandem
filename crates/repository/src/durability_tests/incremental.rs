@@ -352,8 +352,9 @@ fn an_interrupted_compaction_loses_nothing() {
                 faults.fail_at(Some(window));
             }
             let stopped = repo.compact_sync(gc).is_err();
-            let is_reached = gc || window != CrashWindow::DuringSweep;
-            assert_eq!(stopped, is_reached, "{window:?}, gc: {gc}");
+            // Without a crash, a failed sweep leaves only garbage behind.
+            let is_fatal = window != CrashWindow::DuringSweep || (gc && crash);
+            assert_eq!(stopped, is_fatal, "{window:?}, gc: {gc}");
             faults.crash_at(None);
             history.assert_is_in(&host.start_on_new_disk().unwrap());
             if crash {
@@ -366,6 +367,47 @@ fn an_interrupted_compaction_loses_nothing() {
             history.assert_is_in(&host.start_on_new_disk().unwrap());
         }
     }
+}
+
+/// A bucket that refuses deletes gets checkpoints all the same.
+#[test]
+fn a_failed_sweep_does_not_fail_the_compaction() {
+    let host = Host::new();
+    let faults = Arc::new(FaultPoints::default());
+    let repo = host.start_with(faults.clone());
+    let mut history = History::new(&repo);
+    for _ in 0..3 {
+        history.save(&repo);
+        repo.compact_sync(true).unwrap();
+    }
+    for _ in 0..3 {
+        history.save(&repo);
+        let before = repo.catalog.checkpoint_id();
+        faults.fail_at(Some(CrashWindow::DuringSweep));
+        let done = repo.compact_sync(true).unwrap();
+        assert!(done.sweep_error.is_some());
+        assert_ne!(repo.catalog.checkpoint_id(), before);
+        assert_eq!(repo.compaction_tail().entries, 0);
+        assert!(!repo.is_compaction_due());
+    }
+    history.save(&repo);
+    assert_eq!(repo.compact_sync(true).unwrap().sweep_error, None);
+    // What the last checkpoint retired goes one compaction later.
+    history.save(&repo);
+    repo.compact_sync(true).unwrap();
+    let used = {
+        let checkpoint = repo.catalog.checkpoint();
+        let manifest = checkpoint.manifest().unwrap();
+        manifest.runs.len()
+            + manifest
+                .retired
+                .iter()
+                .filter(|key| key.starts_with("runs/"))
+                .count()
+    };
+    assert_eq!(count(&host, "runs/"), used);
+    assert!(!repo.needs_background_compaction().unwrap());
+    history.assert_is_in(&host.start_on_new_disk().unwrap());
 }
 
 #[test]

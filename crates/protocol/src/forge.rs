@@ -478,6 +478,10 @@ pub struct CompactResponse {
     pub swept_wal_entries: usize,
     pub swept_segments: usize,
     pub swept_checkpoints: usize,
+    /// The checkpoint is in place, but not all garbage could be deleted. The
+    /// next compaction with GC tries again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_error: Option<String>,
 }
 
 // ─── GitHub push mirror ─────────────────────────────────────────────────────
@@ -1386,6 +1390,7 @@ mod tests {
             swept_wal_entries: 40,
             swept_segments: 3,
             swept_checkpoints: 2,
+            sweep_error: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["checkpointId"], "cp-2");

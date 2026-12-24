@@ -98,12 +98,16 @@ impl Repository {
         let mut retired = base
             .manifest()
             .map_or(Vec::new(), |old| old.retired.clone());
+        let mut sweep_error = None;
         let mut swept_checkpoints = 0;
         if gc {
             // The checkpoint that needed them is not the newest since the last
             // compaction. A host that is still opening it reads the newest.
-            swept_checkpoints = self.sweep_retired(&retired)?;
-            retired.clear();
+            let swept = self.note_failed_sweep(self.sweep_retired(&retired), &mut sweep_error)?;
+            if let Some(swept) = swept {
+                swept_checkpoints = swept;
+                retired.clear();
+            }
         }
 
         let cut = {
@@ -124,6 +128,7 @@ impl Repository {
             swept_wal_entries: 0,
             swept_segments: 0,
             swept_checkpoints,
+            sweep_error: None,
         };
         let base_is_current = base.legacy_key().is_none();
         let is_new = !base_is_current
@@ -139,8 +144,11 @@ impl Repository {
         response.checkpoint_id = checkpoint.id().context("no checkpoint")?.to_string();
         response.live_segments = checkpoint.segments().len();
         if gc {
-            response.swept_wal_entries = self.sweep_entries(&checkpoint)?;
+            let swept =
+                self.note_failed_sweep(self.sweep_entries(&checkpoint), &mut sweep_error)?;
+            response.swept_wal_entries = swept.unwrap_or(0);
         }
+        response.sweep_error = sweep_error;
         Ok(response)
     }
 
@@ -247,6 +255,23 @@ impl Repository {
     }
 
     // ─── Garbage ──────────────────────────────────────────────────────────────
+
+    /// Garbage that stays does no harm, so a failed sweep is only noted in
+    /// `error`: a bucket that refuses deletes still gets its checkpoints.
+    fn note_failed_sweep(
+        &self,
+        swept: Result<usize>,
+        error: &mut Option<String>,
+    ) -> Result<Option<usize>> {
+        match swept {
+            Ok(swept) => Ok(Some(swept)),
+            Err(failure) => {
+                self.faults.refuse_if_halted()?;
+                error.get_or_insert(format!("{failure:#}"));
+                Ok(None)
+            }
+        }
+    }
 
     /// Returns how many of these files were still there.
     fn sweep_retired(&self, keys: &[String]) -> Result<usize> {

@@ -291,6 +291,8 @@ export interface CompactResponse {
   sweptWalEntries: number;
   sweptSegments: number;
   sweptCheckpoints: number;
+  /** Set when the checkpoint is in place but not all garbage could be deleted. */
+  sweepError?: string;
 }
 
 // ─── GitHub push mirror ─────────────────────────────────────────────────────

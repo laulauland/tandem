@@ -2331,7 +2331,8 @@ const OPENAPI_JSON: &str = r##"{
                         "liveSegments": {"type": "integer", "minimum": 0},
                         "sweptWalEntries": {"type": "integer", "minimum": 0},
                         "sweptSegments": {"type": "integer", "minimum": 0},
-                        "sweptCheckpoints": {"type": "integer", "minimum": 0}
+                        "sweptCheckpoints": {"type": "integer", "minimum": 0},
+                        "sweepError": {"type": "string"}
                     }
                 },
                 "MirrorSyncState": {

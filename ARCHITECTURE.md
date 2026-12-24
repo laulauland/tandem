@@ -298,7 +298,8 @@ files of the previous one again and adds what is new.
   keeps those of its heads. An entry that no indexed operation reaches stays: its
   publish can be in progress. Files that only the previous checkpoint needed are
   named in the manifest and go at the next compaction with GC, so a host that
-  still opens the previous checkpoint finds them.
+  still opens the previous checkpoint finds them. A failed delete does not fail the
+  compaction: the garbage stays for the next one, and the answer has `sweepError`.
 - A host downloads a segment as a whole, one time for all readers, and reads
   single objects from its local copy (`crates/storage/src/segment_cache.rs`).
   Nobody syncs the copy, so its hash must give the segment ID when it arrives and

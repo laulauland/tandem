@@ -3179,6 +3179,7 @@ mod tests {
             swept_wal_entries: 40,
             swept_segments: 3,
             swept_checkpoints: 2,
+            sweep_error: None,
         };
         let server = ForgeServer::start(HashMap::from([(
             (

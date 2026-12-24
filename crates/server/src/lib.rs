@@ -719,7 +719,11 @@ impl Server {
                 "background compaction task failed: {error}"
             ))
         });
-        if result.is_err() {
+        let is_complete = match &result {
+            Ok(done) => done.as_ref().is_none_or(|done| done.sweep_error.is_none()),
+            Err(_) => false,
+        };
+        if !is_complete {
             self.repository.metrics().background_compaction_failed();
         }
         result
@@ -1230,12 +1234,17 @@ async fn compaction_loop(
                 tracing::debug!(compacted, is_timer, "background compaction pass complete");
             }
             ops::Host::Single(server) => match server.compact_if_due().await {
-                Ok(Some(stats)) => tracing::info!(
-                    checkpoint_id = %stats.checkpoint_id,
-                    packed_objects = stats.packed_objects,
-                    swept_wal_entries = stats.swept_wal_entries,
-                    "background compaction completed"
-                ),
+                Ok(Some(stats)) => {
+                    tracing::info!(
+                        checkpoint_id = %stats.checkpoint_id,
+                        packed_objects = stats.packed_objects,
+                        swept_wal_entries = stats.swept_wal_entries,
+                        "background compaction completed"
+                    );
+                    if let Some(error) = &stats.sweep_error {
+                        tracing::warn!(%error, "background compaction left garbage");
+                    }
+                }
                 Ok(None) => {
                     tracing::debug!("background compaction skipped; repository is up to date");
                 }

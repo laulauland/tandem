@@ -506,6 +506,9 @@ impl ForgeServer {
                         swept_wal_entries = stats.swept_wal_entries,
                         "background forge compaction completed"
                     );
+                    if let Some(error) = &stats.sweep_error {
+                        tracing::warn!(repository = %name, %error, "background forge compaction left garbage");
+                    }
                 }
                 Ok(None) => {
                     tracing::debug!(repository = %name, "background forge compaction skipped; repository is up to date");
@@ -5228,6 +5231,20 @@ mod tests {
         assert_eq!(pass.await.unwrap(), 1, "only the long one");
         // Each has the one publish that no checkpoint covers, or two.
         assert!(harness.forge.sample(true).uncompacted_entries <= 2);
+    }
+
+    #[tokio::test]
+    async fn a_compaction_that_leaves_garbage_is_done_and_counts_as_an_error() {
+        let harness = harness();
+        create(&harness.router, "app").await;
+        set_bookmark(&harness, "app", "first").await;
+        assert_eq!(harness.forge.compact_due_repos().await, 1);
+        set_bookmark(&harness, "app", "second").await;
+        let window = jj_tandem_repository::CrashWindow::DuringSweep;
+        harness.forge.faults.fail_at(Some(window));
+        assert_eq!(harness.forge.compact_due_repos().await, 1);
+        let page = harness.forge.metrics().render(harness.forge.sample(true));
+        assert!(page.contains("tandem_actor_errors_total{actor=\"compaction\"} 1"));
     }
 
     /// The turn of a repository that the pass cannot use must not stay open.

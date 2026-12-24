@@ -1973,6 +1973,9 @@ fn run_repo_compact(server_addr: &str, name: Option<&str>, gc: bool, json: bool)
                     compact.swept_wal_entries, compact.swept_segments, compact.swept_checkpoints
                 );
             }
+            if let Some(error) = &compact.sweep_error {
+                eprintln!("warning: the checkpoint is in place, but garbage stays: {error}");
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

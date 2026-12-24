@@ -332,8 +332,9 @@ action, also when the cause seems clear.
 
 #### TandemCompactionBehind
 
-- **Meaning:** Compactions fail or are too slow. Nothing is lost and saves go on, but
-  a cold start reads all entries that are not compacted, and the bucket grows.
+- **Meaning:** Compactions fail, are too slow, or cannot delete garbage. Nothing is
+  lost and saves go on, but a cold start reads all entries that are not compacted,
+  and the bucket grows.
 - **First check:** The log names the repository and the error. If it has no error, see
   `tandem_compaction_duration_seconds`, and look if automatic compaction is off
   (`TANDEM_COMPACT_INTERVAL_SECS=0`).
