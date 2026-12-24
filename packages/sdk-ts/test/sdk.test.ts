@@ -78,29 +78,29 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function waitForHealth(): Promise<void> {
+async function waitUntilReady(): Promise<void> {
   const deadline = Date.now() + 20_000;
   let lastError: unknown = null;
   while (Date.now() < deadline) {
     if (serverProcess !== null && isExited(serverProcess)) {
       throw new Error(
-        `tandem server exited before becoming healthy (code ${serverProcess.exitCode}):\n${serverLog}`,
+        `tandem server exited before it was ready (code ${serverProcess.exitCode}):\n${serverLog}`,
       );
     }
     try {
-      const response = await fetch(`${baseUrl}/healthz`);
+      const response = await fetch(`${baseUrl}/readyz`);
       if (response.status === 200) {
         await response.arrayBuffer();
         return;
       }
-      lastError = new Error(`healthz returned HTTP ${response.status}`);
+      lastError = new Error(`readyz returned HTTP ${response.status}`);
     } catch (error) {
       lastError = error;
     }
     await new Promise<void>((resolveWait) => setTimeout(resolveWait, 50));
   }
   throw new Error(
-    `tandem server did not become healthy: ${String(lastError)}\n${serverLog}`,
+    `tandem server did not become ready: ${String(lastError)}\n${serverLog}`,
   );
 }
 
@@ -172,7 +172,7 @@ beforeAll(async () => {
   serverProcess.stderr?.on("data", (chunk: unknown) => {
     serverLog += String(chunk);
   });
-  await waitForHealth();
+  await waitUntilReady();
 });
 
 afterAll(async () => {
