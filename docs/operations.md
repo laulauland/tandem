@@ -375,6 +375,10 @@ the local materialization.
 - An index naming a missing or corrupt WAL entry cannot be safely replayed.
 - A manifest naming a missing/corrupt run, index file, or segment, or a workspace
   pointer naming a missing shard bundle, cannot be safely replayed.
+- A segment can be intact and hold the bytes of another object, which an older
+  release packed from a damaged disk. The server logs `a segment has other bytes
+  for this object, so it counts as lost`, with the segment and the ID, and
+  requests for that object fail.
 - A local repo ahead of an empty bucket is not a supported backfill path.
 
 A damaged file in the local materialization is not bucket damage. A publish that

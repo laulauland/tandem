@@ -4,7 +4,8 @@
 
 use super::compactions::pack_without;
 use super::*;
-use crate::{InvalidRequest, MissingObject};
+use crate::lane::MAX_PLANS;
+use crate::{HostBusy, InvalidRequest, MissingObject};
 
 /// Publish a commit with `kept` and `lost`, then remove the object of `lost`
 /// from the WAL entry, as a restart before the publish did in v0.5.0.
@@ -610,6 +611,88 @@ fn a_snapshot_fills_a_gap_once() {
     assert_eq!(repo.bucket.list_prefix("shards/").unwrap().len(), 1);
     drop(repo);
     assert_eq!(host.read_after_disk_loss(&saved, "w"), Ok(b"w".to_vec()));
+}
+
+/// Only the published parent names the lost file: the save removes it, so the
+/// shard of the save does not bring it.
+fn save_on_a_gap(repo: &Repository, base: &[u8]) -> anyhow::Result<String> {
+    snapshot_on(repo, "w", Some(&to_hex(base)), "lost", b"replaced")
+}
+
+/// Another writer moves the index while a save fills the gap below it. The save
+/// must not be acknowledged while only this disk has the file of its parent.
+#[test]
+fn a_save_fills_the_gap_below_it_after_a_lost_race() {
+    for races in 0..MAX_PLANS.into() {
+        let host = Host::new();
+        let repo = host.start();
+        let (_, base, _) = publish_with_a_gap(&repo, b"lost");
+        drop(repo);
+        let faults = Arc::new(FaultPoints::default());
+        let repo = host.start_with(faults.clone());
+
+        faults.set_index_cas_conflicts(races);
+        let saved = save_on_a_gap(&repo, &base).unwrap();
+        drop(repo);
+
+        for (commit, bytes) in [(saved, &b"replaced"[..]), (to_hex(&base), b"lost")] {
+            let read = host.read_after_disk_loss(&commit, "lost");
+            assert_eq!(read, Ok(bytes.to_vec()), "{races} lost races");
+        }
+    }
+}
+
+#[test]
+fn a_save_that_cannot_fill_the_gap_below_it_fails() {
+    let host = Host::new();
+    let repo = host.start();
+    let (_, base, _) = publish_with_a_gap(&repo, b"lost");
+    drop(repo);
+    let faults = Arc::new(FaultPoints::default());
+    let repo = host.start_with(faults.clone());
+
+    faults.set_index_cas_conflicts(MAX_PLANS.into());
+    let error = save_on_a_gap(&repo, &base).unwrap_err();
+
+    assert_eq!(error.downcast_ref(), Some(&HostBusy::Overtaken));
+    assert!(repo.bucket.list_prefix("workspaces/").unwrap().is_empty());
+    save_on_a_gap(&repo, &base).unwrap();
+    drop(repo);
+    let read = host.read_after_disk_loss(&to_hex(&base), "lost");
+    assert_eq!(read, Ok(b"lost".to_vec()));
+}
+
+/// The same race with a real second host.
+#[test]
+fn a_save_fills_the_gap_below_it_while_another_host_publishes() {
+    let host = Host::new();
+    let repo = host.start();
+    let start = initial_op(&repo);
+    let (_, base, _) = publish_with_a_gap(&repo, b"lost");
+    drop(repo);
+    let other = host.start_on_new_disk().unwrap();
+    let theirs = upload_file(&other, b"theirs");
+    let faults = Arc::new(FaultPoints::default());
+    let repo = host.start_with(faults.clone());
+
+    faults.hold_next_wal_write();
+    let their_commit = std::thread::scope(|scope| {
+        let save = scope.spawn(|| save_on_a_gap(&repo, &base).unwrap());
+        faults.wait_for_held_wal_write();
+        let (_, commit) = save_note(&other, &start, 7, &theirs);
+        faults.release_wal_write();
+        save.join().unwrap();
+        commit
+    });
+    drop((repo, other));
+
+    for (commit, path, bytes) in [
+        (to_hex(&base), "lost", &b"lost"[..]),
+        (their_commit, "note", b"theirs"),
+    ] {
+        let read = host.read_after_disk_loss(&commit, path);
+        assert_eq!(read, Ok(bytes.to_vec()));
+    }
 }
 
 /// Give the local copy of a file other contents, as a bad disk does. The cache

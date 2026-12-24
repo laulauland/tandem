@@ -129,6 +129,28 @@ fn disk_bytes(root: &Path) -> u64 {
 }
 
 #[test]
+fn an_object_is_checked_once_for_an_open_segment() {
+    let bucket = Arc::new(Bucket::default());
+    let segment = bucket.add(&[(b"a", b"one"), (b"b", b"two")]);
+    let root = tempfile::tempdir().unwrap();
+    let open = || cache(&bucket, root.path(), PLENTY);
+    let read = |cache: &SegmentCache, id: &[u8]| cache.read(&segment, 3, id).unwrap().unwrap();
+
+    let first = open();
+    let a = read(&first, b"a");
+    assert_eq!(a.data(), b"one");
+    assert!(!a.is_checked());
+    assert!(!read(&first, b"a").is_checked());
+    a.set_checked();
+    assert!(read(&first, b"a").is_checked());
+    assert!(!read(&first, b"b").is_checked());
+    assert_eq!(read(&first, b"b").into_data(), b"two");
+
+    // The file says nothing about it.
+    assert!(!read(&open(), b"a").is_checked());
+}
+
+#[test]
 fn all_objects_and_all_readers_share_one_download() {
     let bucket = Arc::new(Bucket::default());
     let ids: Vec<[u8; 2]> = (0..500u16).map(u16::to_be_bytes).collect();

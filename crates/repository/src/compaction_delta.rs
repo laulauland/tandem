@@ -399,7 +399,7 @@ impl Repository {
     ) -> Result<bool> {
         let mut has_more = false;
         for (kind, id) in lost {
-            if let Some(data) = self.catalog.fetch(catalog_kind(*kind), id)? {
+            if let Some(data) = self.catalog.fetch_unchecked(catalog_kind(*kind), id)? {
                 let (kind, id) = (*kind, id.clone());
                 has_more |= self.restore_copy(&WalRecord { kind, id, data })?;
             }

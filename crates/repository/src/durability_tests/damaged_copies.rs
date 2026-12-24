@@ -1,12 +1,15 @@
 //! A compaction deletes the entries of what it packs, so it packs only bytes
 //! that give the id of their object.
 
-use super::compactions::pack_like_an_old_release;
+use super::compactions::{pack_like_an_old_release, pack_with, pack_wrong};
 use super::gaps::local_file;
 use super::incremental::{contents, History};
-use super::raw_objects::{import_tree, tree_of, upload_commit_of};
+use super::raw_objects::{import_tree, raw_commit, tree_of, upload_commit_of};
 use super::*;
 use crate::closure::ObjectKey;
+use crate::record::is_loss;
+use crate::storage_v2::catalog_kind;
+use crate::NotFound;
 
 const KINDS: [RecordKind; 6] = [
     RecordKind::File,
@@ -229,6 +232,66 @@ fn a_conversion_replaces_a_damaged_record_of_a_segment() {
 
         host.start().compact_sync(true).unwrap();
         saved.assert_is_in_the_bucket(&host, None);
+    }
+}
+
+/// Read an object as a client does.
+fn get(repo: &Repository, (kind, id): &ObjectKey) -> anyhow::Result<Vec<u8>> {
+    match kind {
+        RecordKind::View => repo.get_view_sync(id),
+        RecordKind::Operation => repo.get_operation_sync(id),
+        _ => repo.get_object_sync(crate::bucket::object_kind_for_record(*kind).unwrap(), id),
+    }
+}
+
+/// The segment is intact, so its hash and checksums say nothing. A read must not
+/// give the bytes of another object, and the answer is the one for a lost object.
+#[test]
+fn wrong_bytes_in_a_segment_are_a_lost_object() {
+    for (kind, is_old) in KINDS
+        .iter()
+        .flat_map(|kind| [(*kind, false), (*kind, true)])
+    {
+        let host = Host::new();
+        let repo = host.start();
+        let saved = Saved::new(&repo);
+        repo.compact_sync(true).unwrap();
+        let (key, _) = saved.object(kind);
+        let good = get(&repo, key).unwrap();
+        let other = saved.others.iter().find(|(of, _)| *of == kind).unwrap();
+        let packed_other = repo.catalog.fetch_unchecked(catalog_kind(kind), &other.1);
+        let mut bads = vec![b"damaged".to_vec(), Vec::new()];
+        match kind {
+            RecordKind::Tree => bads.push(git_object::raw_record(Kind::Tree, b"")),
+            RecordKind::Commit => {
+                let raw = raw_commit(&repo, &other.1);
+                bads.push(git_object::raw_record(Kind::Commit, &raw));
+            }
+            _ => {}
+        }
+        // jj's form of another tree or commit is what v0.5.0 made of an import,
+        // and its checkpoints do not say where they did that.
+        if !is_old || !matches!(kind, RecordKind::Tree | RecordKind::Commit) {
+            bads.push(packed_other.unwrap().unwrap());
+        }
+        for bad in &bads {
+            if is_old {
+                pack_with(&repo, &key.1, bad);
+            } else {
+                pack_wrong(&repo, key, bad);
+            }
+            let cold = host.start_on_new_disk().unwrap();
+            for _ in 0..2 {
+                let error = get(&cold, key).expect_err(&format!("{kind:?}: {bad:?}"));
+                assert!(error.is::<NotFound>(), "{kind:?}: {error:#}");
+            }
+            if !matches!(kind, RecordKind::View | RecordKind::Operation) {
+                let error = cold.why_missing(key);
+                assert!(is_loss(&error), "{kind:?}: {error:#}");
+            }
+            // The disk that wrote it has a good copy.
+            assert_eq!(get(&host.start(), key).unwrap(), good, "{kind:?}");
+        }
     }
 }
 

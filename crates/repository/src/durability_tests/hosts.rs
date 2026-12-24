@@ -37,6 +37,9 @@ fn a_publish_that_is_overtaken_each_time_is_a_conflict() {
     let op = upload_operation(&repo, &start, &commit);
     let theirs = upload_file(&other, b"theirs");
 
+    // A merge of the heads would be a second WAL write of the same plan, and the
+    // gate must hold each plan once.
+    faults.fail_reconciles(MAX_PLANS.into());
     let mut revs = vec![(to_hex(&commit), b"mine".to_vec())];
     let refused = std::thread::scope(|scope| {
         faults.hold_next_wal_write();
@@ -57,6 +60,7 @@ fn a_publish_that_is_overtaken_each_time_is_a_conflict() {
     assert!(!refused.ok);
     assert_eq!(refused.version, index(&repo).version);
 
+    faults.fail_reconciles(0);
     assert!(publish_at(&repo, &op, refused.version).unwrap().ok);
     let cold = host.start_on_new_disk().unwrap();
     for (rev, bytes) in revs {

@@ -8,6 +8,10 @@
 //! segment arrives, and again when a file is opened later, because nobody syncs
 //! these files. Each object also has a checksum in the index, for a file that
 //! changes after that. A copy that fails goes away and is downloaded again.
+//!
+//! None of these say that the segment was right when somebody wrote it. The
+//! caller knows what an object ID means, so it checks each [`Packed`] object
+//! once, and that is remembered while the index of the segment is open.
 
 use std::fs::{self, File};
 use std::io;
@@ -81,19 +85,52 @@ enum Contents {
 }
 
 impl OpenSegment {
-    fn get(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        let Some(entry) = self.index.find(kind, id) else {
+    fn read(self: Arc<Self>, kind: u8, id: &[u8]) -> Result<Option<Packed>> {
+        let Some(position) = self.index.position(kind, id) else {
             return Ok(None);
         };
-        match &self.contents {
-            Contents::Memory(bytes) => entry.read_from(bytes).map(Some),
+        let entry = self.index.at(position);
+        let data = match &self.contents {
+            Contents::Memory(bytes) => entry.read_from(bytes)?,
             // A file that stays open would cost each repository many descriptors.
             Contents::File(path) => {
                 let mut compressed = vec![0; entry.compressed_len()];
                 File::open(path)?.read_exact_at(&mut compressed, entry.offset())?;
-                entry.decode(&compressed).map(Some)
+                entry.decode(&compressed)?
             }
-        }
+        };
+        Ok(Some(Packed {
+            data,
+            segment: self,
+            position,
+        }))
+    }
+}
+
+/// An object as its segment has it.
+pub struct Packed {
+    data: Vec<u8>,
+    segment: Arc<OpenSegment>,
+    position: usize,
+}
+
+impl Packed {
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// Whether a reader of the open segment has called [`Self::set_checked`].
+    pub fn is_checked(&self) -> bool {
+        self.segment.index.at(self.position).is_checked()
+    }
+
+    /// Say that the data is the object that its ID names.
+    pub fn set_checked(&self) {
+        self.segment.index.at(self.position).set_checked();
     }
 }
 
@@ -151,13 +188,19 @@ impl SegmentCache {
     }
 
     /// The contents of an object, or `None` if the segment does not have it.
+    /// Nobody may have checked that they are the object that the ID names.
     pub fn get(&self, segment: &str, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.read(segment, kind, id)?.map(Packed::into_data))
+    }
+
+    /// The object, or `None` if the segment does not have it.
+    pub fn read(&self, segment: &str, kind: u8, id: &[u8]) -> Result<Option<Packed>> {
         // The first copy can be damaged, or make room for another segment
         // between the lookup and the read.
         let mut has_downloaded = false;
         for _ in 0..2 {
             let (slot, open) = self.open_segment(segment, &mut has_downloaded)?;
-            match open.get(kind, id) {
+            match open.read(kind, id) {
                 Ok(found) => {
                     if !has_downloaded {
                         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -169,7 +212,9 @@ impl SegmentCache {
             }
         }
         let _permit = self.downloads.enter();
-        self.download(segment)?.get(kind, id)
+        let (bytes, index) = self.download(segment)?.into_parts();
+        let contents = Contents::Memory(bytes);
+        Arc::new(OpenSegment { index, contents }).read(kind, id)
     }
 
     /// Those who only wait for the download of another reader do not set

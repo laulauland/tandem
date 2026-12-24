@@ -1527,7 +1527,7 @@ impl Repository {
         match fs::read(&path) {
             Ok(bytes) => Ok(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(bytes) = self.catalog.fetch(storage_v2::KIND_OPERATION, id)? {
+                if let Some(bytes) = self.catalog.fetch(RecordKind::Operation, id)? {
                     Ok(bytes)
                 } else {
                     Err(file_read_error(err, "operation", &hex))
@@ -1579,7 +1579,7 @@ impl Repository {
         match fs::read(&path) {
             Ok(bytes) => Ok(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(bytes) = self.catalog.fetch(storage_v2::KIND_VIEW, id)? {
+                if let Some(bytes) = self.catalog.fetch(RecordKind::View, id)? {
                     Ok(bytes)
                 } else {
                     Err(file_read_error(err, "view", &hex))

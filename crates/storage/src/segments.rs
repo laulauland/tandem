@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SEGMENT_MAGIC: &[u8; 8] = b"TDMSEG\0\x01";
 
@@ -145,7 +146,7 @@ impl SegmentBuilder {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct IndexEntry {
     kind: u8,
     id: Vec<u8>,
@@ -153,9 +154,19 @@ pub(crate) struct IndexEntry {
     compressed_len: u32,
     raw_len: u32,
     checksum: [u8; 16],
+    /// Somebody has checked that the object is the one that the ID names.
+    is_checked: AtomicBool,
 }
 
 impl IndexEntry {
+    pub(crate) fn is_checked(&self) -> bool {
+        self.is_checked.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_checked(&self) {
+        self.is_checked.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn offset(&self) -> u64 {
         self.offset
     }
@@ -201,11 +212,18 @@ impl SegmentIndex {
     }
 
     pub(crate) fn find(&self, kind: u8, id: &[u8]) -> Option<&IndexEntry> {
+        Some(self.at(self.position(kind, id)?))
+    }
+
+    pub(crate) fn position(&self, kind: u8, id: &[u8]) -> Option<usize> {
         let wanted = (kind, id);
-        let position = self
-            .0
-            .binary_search_by(|entry| (entry.kind, entry.id.as_slice()).cmp(&wanted));
-        Some(&self.0[position.ok()?])
+        self.0
+            .binary_search_by(|entry| (entry.kind, entry.id.as_slice()).cmp(&wanted))
+            .ok()
+    }
+
+    pub(crate) fn at(&self, position: usize) -> &IndexEntry {
+        &self.0[position]
     }
 }
 
@@ -321,6 +339,7 @@ impl SegmentReader {
                 compressed_len,
                 raw_len,
                 checksum,
+                is_checked: AtomicBool::new(false),
             });
         }
         if cursor != raw_index.len() {

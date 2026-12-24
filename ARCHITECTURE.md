@@ -257,6 +257,12 @@ files of the previous one again and adds what is new.
   objects (about 100 MB). The newest index stays open whatever its
   size, and a segment that the disk limit has no room for stays in memory until
   the next one like it.
+- A right hash does not say that the writer of the segment packed the right
+  bytes. So the first read of an object, while the index of its segment is open,
+  also checks that the bytes give the object ID. If they do not, the object is as
+  lost as one that no segment has. There is one limit: a checkpoint of v0.5.0 does
+  not say which trees and commits it holds as jj read them, without the Git
+  original. The server serves such a record if jj can decode it.
 - When 128 entries or 64 MiB are not compacted, the repository asks its host for
   a compaction (`crates/repository/src/compaction_turns.rs`). The host does one
   at a time, and a timer finds the rest.

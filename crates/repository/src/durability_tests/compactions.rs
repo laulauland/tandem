@@ -1,10 +1,14 @@
 //! What a compaction changes for the publishes after it.
 
+use std::collections::BTreeMap;
+
 use super::*;
+use crate::closure::ObjectKey;
 use crate::storage_v2::{
-    blake2b_256_hex, checkpoint_key, CheckpointPayload, ObjectSegmentRef, StorageManifest,
-    KIND_COMMIT, KIND_OPERATION, KIND_TREE, KIND_VIEW, MANIFEST_KEY,
+    blake2b_256_hex, catalog_kind, checkpoint_key, CheckpointPayload, ObjectSegmentRef,
+    StorageManifest, KIND_COMMIT, KIND_OPERATION, KIND_TREE, KIND_VIEW, MANIFEST_KEY,
 };
+use jj_tandem_storage::runs::{encode_run, run_key, Location, Run};
 use jj_tandem_storage::segments::{segment_key, SegmentBuilder};
 
 /// The entry of the operation is gone, so an index that names it again could not
@@ -51,7 +55,7 @@ pub(super) fn pack_like_an_old_release(repo: &Repository) {
     pack_again(repo, |kind, id| match kind {
         KIND_TREE => repo.get_object_sync("tree", id).ok(),
         KIND_COMMIT => repo.get_object_sync("commit", id).ok(),
-        _ => repo.catalog.fetch(kind, id).unwrap(),
+        _ => repo.catalog.fetch_unchecked(kind, id).unwrap(),
     });
     for key in repo.bucket.list_prefix("wal/").unwrap() {
         records_as_v050(repo, &key);
@@ -80,7 +84,7 @@ pub(super) fn records_as_v050(repo: &Repository, key: &str) -> usize {
 pub(super) fn pack_without(repo: &Repository, left_out: &[&[u8]]) {
     pack_again(repo, |kind, id| {
         let kept = !left_out.contains(&id);
-        kept.then(|| repo.catalog.fetch(kind, id).unwrap().unwrap())
+        kept.then(|| repo.catalog.fetch_unchecked(kind, id).unwrap().unwrap())
     });
 }
 
@@ -88,8 +92,34 @@ pub(super) fn pack_without(repo: &Repository, left_out: &[&[u8]]) {
 pub(super) fn pack_with(repo: &Repository, id: &[u8], data: &[u8]) {
     pack_again(repo, |kind, of| match of == id {
         true => Some(data.to_vec()),
-        false => repo.catalog.fetch(kind, of).unwrap(),
+        false => repo.catalog.fetch_unchecked(kind, of).unwrap(),
     });
+}
+
+/// Let the checkpoint of today have `data` in the place of the object.
+pub(super) fn pack_wrong(repo: &Repository, (kind, id): &ObjectKey, data: &[u8]) {
+    let mut builder = SegmentBuilder::new();
+    builder.insert(catalog_kind(*kind), id.clone(), data.to_vec());
+    let (segment, bytes, _) = builder.finish().unwrap();
+    let bucket = &repo.bucket;
+    bucket
+        .put_immutable(&segment_key(&segment), &bytes)
+        .unwrap();
+    let location = Location {
+        segment,
+        incomplete: false,
+        lossy: false,
+    };
+    let objects = BTreeMap::from([((catalog_kind(*kind), id.clone()), location)]);
+    let run = Run::open(encode_run(&objects).unwrap()).unwrap();
+    bucket
+        .put_immutable(&run_key(run.id()), run.bytes())
+        .unwrap();
+    let mut manifest = repo.catalog.checkpoint().manifest().unwrap().clone();
+    manifest.runs.insert(0, run.id().to_string());
+    bucket
+        .put_overwrite(MANIFEST_KEY, &manifest.encode().unwrap())
+        .unwrap();
 }
 
 /// Put what `record` gives for each packed object in one new segment, under a

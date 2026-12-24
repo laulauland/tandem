@@ -31,14 +31,14 @@ const CONTENTS_AND_METADATA: [RecordKind; 4] = [
 ];
 
 /// What a replay makes from a record.
-enum Replay {
+pub(super) enum Replay {
     /// The Git object, operation or view with this id.
     Object(Vec<u8>),
     /// The commit that jj writes from this.
     Commit(Commit),
 }
 
-fn replay_of(kind: RecordKind, data: &[u8]) -> Result<Replay> {
+pub(super) fn replay_of(kind: RecordKind, data: &[u8]) -> Result<Replay> {
     let object = |kind, contents| {
         let id = git_object::id(kind, contents)?;
         Ok(Replay::Object(id.as_bytes().to_vec()))
@@ -68,6 +68,21 @@ fn replay_of(kind: RecordKind, data: &[u8]) -> Result<Replay> {
         }
         RecordKind::View => Ok(Replay::Object(ids::view_with_id(data)?.0)),
         RecordKind::Operation => Ok(Replay::Object(ids::operation_with_id(data)?.0)),
+    }
+}
+
+/// Whether this can be what jj reads in a Git object that nobody can write back
+/// from it, because of an old file mode or a signature. Which object that was,
+/// the bytes do not say.
+pub(super) fn is_as_read(kind: RecordKind, data: &[u8]) -> bool {
+    match kind {
+        RecordKind::Tree => protos::simple_store::Tree::decode(data).is_ok_and(|tree| {
+            // The empty tree does come back under its id.
+            !tree.entries.is_empty() && proto_convert::validate_git_tree(&tree).is_ok()
+        }),
+        RecordKind::Commit => protos::simple_store::Commit::decode(data)
+            .is_ok_and(|commit| proto_convert::validate_commit(&commit).is_ok()),
+        _ => false,
     }
 }
 
@@ -239,7 +254,7 @@ impl Repository {
             let record = WalRecord { kind, id, data };
             Ok(self.replays(&record)?.then_some(record))
         };
-        let packed = self.catalog.fetch(catalog_kind(*kind), id)?;
+        let packed = self.catalog.fetch_unchecked(catalog_kind(*kind), id)?;
         let mut found = packed.map(sound).transpose()?.flatten();
         if found.is_none() {
             if let Some(Ok(entry)) = self.unchecked_entry(operation)? {

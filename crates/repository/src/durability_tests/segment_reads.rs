@@ -31,7 +31,7 @@ fn requests_for_all_files(cache_limit: u64) -> u64 {
             scope.spawn(|| {
                 start.wait();
                 for (id, data) in ids.iter().zip(&contents) {
-                    let found = cold.catalog.fetch(KIND_FILE, id).unwrap();
+                    let found = cold.catalog.fetch(RecordKind::File, id).unwrap();
                     assert_eq!(found.as_ref(), Some(data));
                 }
             });
@@ -87,7 +87,11 @@ fn the_statistics_are_of_both_caches() {
         Repository::new_with_cache_limit(&settings(), disk, Some(&host.bucket), 300_000).unwrap();
     for file in [&packed[0], &packed[1], &packed[0], &packed[1]] {
         for _ in 0..3 {
-            assert!(cold.catalog.fetch(KIND_FILE, file).unwrap().is_some());
+            assert!(cold
+                .catalog
+                .fetch(RecordKind::File, file)
+                .unwrap()
+                .is_some());
         }
     }
     for n in 3..=7 {

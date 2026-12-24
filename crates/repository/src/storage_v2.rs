@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use super::checkpoint::Checkpoint;
 use super::closure::ObjectKey;
 use super::commit_metadata::CommitMetadata;
+use super::record::{is_as_read, replay_of, Replay};
 use super::shared_index::CheckpointIndexStore;
 use super::{from_hex, to_hex, write_bytes_if_missing, Directory, Repository};
 
@@ -237,8 +238,56 @@ impl SegmentCatalog {
         Ok(())
     }
 
-    /// The packed object, or `None` if no segment has it.
-    pub fn fetch(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// The packed object, or `None` if no segment has it. A segment with other
+    /// bytes under the id does not have it: the object is as lost as one that is
+    /// in no segment. For a commit, see [`DemandPagedBackend::fetch_commit`].
+    pub fn fetch(&self, kind: wal::RecordKind, id: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.fetch_if(kind, id, |data| match replay_of(kind, data) {
+            Ok(Replay::Object(found)) => Ok(found == id),
+            Ok(Replay::Commit(_)) => bail!("only the backend knows the id of a commit"),
+            Err(_) => Ok(false),
+        })
+    }
+
+    /// `is_it` says whether the bytes give the id. It runs until it has said so
+    /// once for the open segment, because a segment does not change.
+    fn fetch_if(
+        &self,
+        kind: wal::RecordKind,
+        id: &[u8],
+        is_it: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<Option<Vec<u8>>> {
+        let checkpoint = self.checkpoint();
+        let Some(location) = checkpoint.find(catalog_kind(kind), id) else {
+            return Ok(None);
+        };
+        let segment = location.segment;
+        let packed = self
+            .segments
+            .read(segment, catalog_kind(kind), id)
+            .with_context(|| format!("read {kind:?} from segment {segment}"))?;
+        let Some(packed) = packed else {
+            return Ok(None);
+        };
+        if !packed.is_checked() {
+            // An old checkpoint does not say which records are lossy.
+            let may_be_lossy = location.lossy || checkpoint.legacy_key().is_some();
+            if !is_it(packed.data())? && !(may_be_lossy && is_as_read(kind, packed.data())) {
+                tracing::error!(
+                    segment,
+                    ?kind,
+                    id = %to_hex(id),
+                    "a segment has other bytes for this object, so it counts as lost"
+                );
+                return Ok(None);
+            }
+            packed.set_checked();
+        }
+        Ok(Some(packed.into_data()))
+    }
+
+    /// For those who check the bytes themselves, or look for wrong ones.
+    pub(super) fn fetch_unchecked(&self, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>> {
         match self.checkpoint().find(kind, id) {
             Some(location) => self.fetch_from(location.segment, kind, id),
             None => Ok(None),
@@ -390,11 +439,7 @@ impl DemandPagedBackend {
                 if parent == *self.inner.root_commit_id() || !seen.insert(parent.clone()) {
                     continue;
                 }
-                let payload = self
-                    .catalog
-                    .fetch(KIND_COMMIT, parent.as_bytes())
-                    .map_err(|err| Self::commit_error(&parent, err))?;
-                match payload {
+                match self.fetch_commit(&parent)? {
                     Some(payload) => match git_object::raw_contents(Kind::Commit, &payload) {
                         Some(raw) => pending.push((parent, raw.to_vec())),
                         None => {
@@ -414,6 +459,25 @@ impl DemandPagedBackend {
             }
         }
         Ok(())
+    }
+
+    /// As [`SegmentCatalog::fetch`], for a commit.
+    fn fetch_commit(&self, id: &CommitId) -> BackendResult<Option<Vec<u8>>> {
+        let is_it = |data: &[u8]| match replay_of(wal::RecordKind::Commit, data) {
+            Ok(Replay::Object(found)) => Ok(found == id.as_bytes()),
+            Ok(Replay::Commit(commit)) => {
+                match pollster::block_on(self.id_when_written(&commit)) {
+                    Ok(found) => Ok(found.as_ref() == Some(id)),
+                    // Nobody can write it without its first side.
+                    Err(BackendError::ObjectNotFound { .. }) => Ok(false),
+                    Err(error) => Err(error.into()),
+                }
+            }
+            Err(_) => Ok(false),
+        };
+        self.catalog
+            .fetch_if(wal::RecordKind::Commit, id.as_bytes(), is_it)
+            .map_err(|err| Self::commit_error(id, err))
     }
 
     /// The id that jj gives `commit` when it writes it, or `None` if it cannot.
@@ -461,7 +525,7 @@ impl DemandPagedBackend {
         // The cache can have the tree as jj writes it, and a segment the original.
         let packed = self
             .catalog
-            .fetch(KIND_TREE, side.as_bytes())
+            .fetch(wal::RecordKind::Tree, side.as_bytes())
             .map_err(|err| Self::read_error("tree", side.hex(), err))?;
         if let Some(bytes) = packed {
             self.decode_tree_payload(side, &bytes).await?;
@@ -487,11 +551,7 @@ impl DemandPagedBackend {
     /// at the local disk, and the other commit can be in a segment.
     async fn avoid_packed_ids(&self, commit: &mut Commit) -> BackendResult<()> {
         while let Some(id) = self.id_when_written(commit).await? {
-            let payload = self
-                .catalog
-                .fetch(KIND_COMMIT, id.as_bytes())
-                .map_err(|err| Self::commit_error(&id, err))?;
-            let Some(payload) = payload else {
+            let Some(payload) = self.fetch_commit(&id)? else {
                 break;
             };
             let predecessors = match git_object::raw_contents(Kind::Commit, &payload) {
@@ -631,7 +691,7 @@ impl Backend for DemandPagedBackend {
             Err(err @ BackendError::ObjectNotFound { .. }) => {
                 let Some(bytes) = self
                     .catalog
-                    .fetch(KIND_FILE, id.as_bytes())
+                    .fetch(wal::RecordKind::File, id.as_bytes())
                     .map_err(|e| Self::read_error("file", id.hex(), e))?
                 else {
                     return Err(err);
@@ -676,7 +736,7 @@ impl Backend for DemandPagedBackend {
             Err(err @ BackendError::ObjectNotFound { .. }) => {
                 let Some(bytes) = self
                     .catalog
-                    .fetch(KIND_SYMLINK, id.as_bytes())
+                    .fetch(wal::RecordKind::Symlink, id.as_bytes())
                     .map_err(|e| Self::read_error("symlink", id.hex(), e))?
                 else {
                     return Err(err);
@@ -721,7 +781,7 @@ impl Backend for DemandPagedBackend {
             Err(err @ BackendError::ObjectNotFound { .. }) => {
                 let Some(bytes) = self
                     .catalog
-                    .fetch(KIND_TREE, id.as_bytes())
+                    .fetch(wal::RecordKind::Tree, id.as_bytes())
                     .map_err(|e| Self::read_error("tree", id.hex(), e))?
                 else {
                     return Err(err);
@@ -746,11 +806,7 @@ impl Backend for DemandPagedBackend {
         match self.inner.read_commit(id).await {
             Ok(commit) => Ok(commit),
             Err(err @ BackendError::ObjectNotFound { .. }) => {
-                let payload = self
-                    .catalog
-                    .fetch(KIND_COMMIT, id.as_bytes())
-                    .map_err(|e| Self::commit_error(id, e))?;
-                if let Some(bytes) = payload {
+                if let Some(bytes) = self.fetch_commit(id)? {
                     return self.decode_commit_payload(id, &bytes).await;
                 }
                 // The object that jj did not find can be an ancestor.
@@ -881,7 +937,7 @@ impl OpStore for DemandPagedOpStore {
             Err(err) => {
                 let Some(bytes) = self
                     .catalog
-                    .fetch(KIND_VIEW, id.as_bytes())
+                    .fetch(wal::RecordKind::View, id.as_bytes())
                     .map_err(|e| Self::op_read_error("view", id.hex(), e))?
                 else {
                     return Err(err);
@@ -919,7 +975,7 @@ impl OpStore for DemandPagedOpStore {
             Err(err) => {
                 let Some(bytes) = self
                     .catalog
-                    .fetch(KIND_OPERATION, id.as_bytes())
+                    .fetch(wal::RecordKind::Operation, id.as_bytes())
                     .map_err(|e| Self::op_read_error("operation", id.hex(), e))?
                 else {
                     return Err(err);
@@ -1686,7 +1742,37 @@ mod tests {
         repo.bucket
             .put_overwrite(&segment_key(&segment), &wrong)
             .unwrap();
-        assert!(repo.catalog.fetch(KIND_OPERATION, &head).is_err());
+        assert!(repo
+            .catalog
+            .fetch(wal::RecordKind::Operation, &head)
+            .is_err());
+    }
+
+    /// A second read does not hash the bytes again.
+    #[test]
+    fn a_packed_object_is_checked_by_its_first_reader() {
+        let (_root, repo) = test_repo("checked-once");
+        repo.durably_initialize().unwrap();
+        repo.compact_sync(false).unwrap();
+        let head = from_hex(&repo.read_jj_op_heads().unwrap()[0]).unwrap();
+        let (kind, checks) = (wal::RecordKind::Operation, std::cell::Cell::new(0));
+        let read = |is_good| {
+            let check = |_: &[u8]| {
+                checks.set(checks.get() + 1);
+                Ok(is_good)
+            };
+            repo.catalog.fetch_if(kind, &head, check).unwrap()
+        };
+
+        assert_eq!(read(false), None);
+        assert_eq!(read(false), None);
+        let found = read(true);
+        assert_eq!(
+            found,
+            repo.catalog.fetch_unchecked(KIND_OPERATION, &head).unwrap()
+        );
+        assert_eq!(read(false), found);
+        assert_eq!(checks.get(), 3);
     }
 
     #[test]

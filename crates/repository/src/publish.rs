@@ -20,7 +20,7 @@ use jj_lib::op_store::OperationId;
 use std::collections::BTreeMap;
 use std::sync::{MutexGuard, TryLockError};
 
-use super::lane::Index;
+use super::lane::{Index, MAX_PLANS};
 use super::restorable::RestorableHeads;
 use super::{CrashWindow, HeadsMetadata, HostBusy, Repository, RepositoryLockGuard};
 use jj_tandem_protocol::hex::from_hex;
@@ -335,16 +335,24 @@ impl Repository {
         Ok(true)
     }
 
-    /// Publish what this disk has and published history lacks, unless another
-    /// writer moves the index first. The caller holds no repository lock.
+    /// Publish what this disk has and published history lacks. Fails if other
+    /// writers move the index first each time. The caller holds no repository
+    /// lock.
     pub(super) fn fill_gaps(&self) -> Result<()> {
-        let _guard = self.begin_publish("fill gaps")?;
-        self.follow_new_index()?;
-        let metadata = self.read_heads_metadata()?;
-        if self.republish_local_heads(&metadata)? {
-            self.notify_watchers(metadata.version);
+        for _ in 0..MAX_PLANS {
+            let _guard = self.begin_publish("fill gaps")?;
+            self.follow_new_index()?;
+            // Whoever moved the index may have filled them.
+            if !self.has_gap_to_fill()? {
+                return Ok(());
+            }
+            let metadata = self.read_heads_metadata()?;
+            if self.republish_local_heads(&metadata)? {
+                self.notify_watchers(metadata.version);
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(HostBusy::Overtaken.into())
     }
 
     // ─── What is known of the index ───────────────────────────────────────────
