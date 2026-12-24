@@ -126,6 +126,11 @@ pub trait ObjectStore: Send + Sync + fmt::Debug {
     /// not a directory name.
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>>;
 
+    /// A key that sorts after `after`, or none if there is no such key.
+    ///
+    /// This is one request of limited size, however many keys there are.
+    fn any_key_after(&self, after: &str) -> Result<Option<String>>;
+
     /// Remove the key. Missing keys are not an error.
     fn delete(&self, key: &str) -> Result<()>;
 
@@ -668,6 +673,26 @@ impl ObjectStore for S3ObjectStore {
         Ok(keys)
     }
 
+    fn any_key_after(&self, after: &str) -> Result<Option<String>> {
+        let offset = self.location(after)?;
+        let prefix = match self.prefix.is_empty() {
+            true => None,
+            false => Some(object_store::path::Path::from(self.prefix.as_str())),
+        };
+        let inner = self.inner.clone();
+        // The stream asks for the next page only when somebody reads that far.
+        let first = self
+            .block_on(async move {
+                let mut keys = inner.list_with_offset(prefix.as_ref(), &offset);
+                futures::TryStreamExt::try_next(&mut keys).await
+            })
+            .with_context(|| format!("list one key after {after}"))?;
+        Ok(first.and_then(|meta| {
+            let key = meta.location.as_ref().strip_prefix(&self.prefix)?;
+            Some(key.to_string())
+        }))
+    }
+
     fn delete(&self, key: &str) -> Result<()> {
         let location = self.location(key)?;
         let inner = self.inner.clone();
@@ -748,6 +773,58 @@ mod tests {
                 "bucket_write_failed"
             );
         });
+    }
+
+    /// A repository without its index can have any number of objects.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn any_s3_key_is_found_with_one_request() {
+        use std::io::{Read, Write};
+        for (prefix, start) in [("", "_z"), ("repos/a%40b/", "repos%2Fa%40b%2F_z")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let key = format!("{}wal/one", prefix.replace("%40", "@"));
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0].into());
+                }
+                // There is a second page, and nobody answers a request for it.
+                let body = format!(
+                    "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                     <NextContinuationToken>next</NextContinuationToken>\
+                     <Contents><Key>{key}</Key><Size>1</Size><ETag>\"e\"</ETag>\
+                     <LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents>\
+                     </ListBucketResult>"
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                request
+            });
+            with_http_trace(|| {
+                let prefix = prefix.replace("%40", "@");
+                let spec = format!("bucket/{prefix}?endpoint=http://{address}&anonymous=true");
+                let store = S3ObjectStore::open(&spec, &Guard::default()).unwrap();
+                assert_eq!(
+                    store.any_key_after("_z").unwrap().as_deref(),
+                    Some("wal/one")
+                );
+            });
+            let request = server.join().unwrap();
+            let parameter = format!("start-after={start}");
+            let line = request.lines().next().unwrap().to_owned();
+            assert!(
+                line.split(['?', '&', ' ']).any(|part| part == parameter),
+                "{line}"
+            );
+        }
     }
 
     /// A compaction deletes hundreds of entries. One request for each would be
@@ -913,6 +990,9 @@ mod tests {
         assert_eq!(bytes, b"v2");
         assert_eq!(read_etag, etag2);
 
+        let after = format!("wal/{salt}");
+        assert_eq!(store.any_key_after(&after).unwrap(), Some(immutable));
+
         check_conditional_writes(store, salt).unwrap();
         assert_eq!(store.list_prefix(PROBE_PREFIX).unwrap(), [""; 0]);
     }
@@ -980,6 +1060,9 @@ mod tests {
         fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
             self.inner.list_prefix(prefix)
         }
+        fn any_key_after(&self, after: &str) -> Result<Option<String>> {
+            self.inner.any_key_after(after)
+        }
         fn delete(&self, key: &str) -> Result<()> {
             self.inner.delete(key)
         }
@@ -1030,6 +1113,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = FsObjectStore::open(tmp.path()).unwrap();
         assert_bucket_contract(&store, "fs");
+        assert_eq!(store.any_key_after("wal/z").unwrap(), None);
         assert_eq!(store.backend_name(), "filesystem");
     }
 

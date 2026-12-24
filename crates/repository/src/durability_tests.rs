@@ -11,6 +11,7 @@ mod groups;
 mod hosts;
 mod incremental;
 mod interleavings;
+mod lost_index;
 mod old_checkpoints;
 mod old_records;
 mod raw_objects;
@@ -72,8 +73,12 @@ impl Host {
     }
 
     fn start_with(&self, faults: Arc<FaultPoints>) -> Repository {
-        let disk = self.root.path().join("disk");
-        Repository::new_with_faults(&settings(), disk, Some(&self.bucket), faults).unwrap()
+        self.open("disk", faults).unwrap()
+    }
+
+    fn open(&self, disk: &str, faults: Arc<FaultPoints>) -> anyhow::Result<Repository> {
+        let disk = self.root.path().join(disk);
+        Repository::new_with_faults(&settings(), disk, Some(&self.bucket), faults)
     }
 
     /// Start on an empty disk, so that only the bucket can supply data.

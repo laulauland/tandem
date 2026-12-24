@@ -212,9 +212,15 @@ the publish may be committed. The next publish of any kind, compaction, or a
 background repair then applies the index of the bucket again, with the newest
 checkpoint if another host has compacted. While that is not possible, this
 repository answers reads and refuses writes with HTTP 503; other repositories are
-not affected. An index that is lost or has gone back to an older version blocks
-writes until the server opens the repository again: after a restart, or after it
-closed the repository because nobody used it.
+not affected. An index that has gone back to an older version blocks writes until
+the server opens the repository again: after a restart, or after it closed the
+repository because nobody used it.
+
+The first object of a new repository is an index that names only the root
+operation of jj. So a bucket with objects of a repository and no index has lost
+it, and is never taken for a new one (`crates/repository/src/first_index.rs`). Only
+a disk that knows all operations in the bucket may write the index again when the
+repository opens. In all other cases this repository does not open.
 
 A head goes away only in favour of its child: a publish replaces the parents of
 its operation, whatever the client asks. A repeated publish of an operation below

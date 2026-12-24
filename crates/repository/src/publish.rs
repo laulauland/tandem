@@ -138,18 +138,14 @@ impl Repository {
     /// wrote it. The caller has the lock from [`Self::begin_publish`].
     pub(super) fn follow_new_index(&self) -> Result<wal::IndexObject> {
         let stored = self.bucket.get_with_etag(wal::INDEX_KEY)?;
-        let etag = stored.map(|(_, etag)| etag);
-        if self.index_seen()?.etag != etag {
+        if self.index_seen()?.etag != stored.map(|(_, etag)| etag) {
             self.set_local(LocalHeads::Behind)?;
             self.follow_if_behind()?;
         }
         let local = self.read_heads_metadata()?;
         Ok(wal::IndexObject {
             version: local.version,
-            op_heads: match etag {
-                Some(_) => self.indexed_heads()?,
-                None => self.read_jj_op_heads()?,
-            },
+            op_heads: self.indexed_heads()?,
             workspace_heads: local.workspace_heads,
         })
     }
@@ -163,14 +159,11 @@ impl Repository {
 
     fn follow_index_above_checkpoint(&self) -> Result<HeadsMetadata> {
         let local = self.read_heads_metadata()?;
-        let (had_index, version) = {
-            let seen = self.index_seen()?;
-            (seen.etag.is_some(), seen.version.max(local.version))
-        };
+        let version = self.index_seen()?.version.max(local.version);
         let Some((bytes, etag)) = self.bucket.get_with_etag(wal::INDEX_KEY)? else {
-            ensure!(!had_index, "the bucket has lost its index");
-            self.see_index(None, 0, &[], LocalHeads::InStep)?;
-            return Ok(local);
+            // An open repository has one, so this is no new repository.
+            self.host.metrics.object_lost();
+            bail!("the bucket has lost its index ({})", wal::INDEX_KEY);
         };
         let index = wal::IndexObject::decode(&bytes)?;
         ensure!(

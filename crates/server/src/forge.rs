@@ -24,8 +24,8 @@ use jj_tandem_protocol::forge::{
 use jj_tandem_protocol::names::RepositoryName;
 use jj_tandem_protocol::wire;
 use jj_tandem_repository::{
-    is_mirror_enabled, Directory, HostBusy, HostResources, ImportLocalGitSummary, Repository,
-    MIRROR_KEY,
+    is_mirror_enabled, Directory, HostBusy, HostResources, ImportLocalGitSummary, LostIndex,
+    Repository, MIRROR_KEY,
 };
 use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
 use jj_tandem_storage::{AccessFailure, BucketUnavailable, ObjectStore, UntrustedCache};
@@ -368,8 +368,10 @@ impl ForgeServer {
         // not publish. So it is replaced only if it is the cause of the error,
         // and it is never deleted. A failed call to the bucket, also one for
         // another repository, says nothing about the cache.
+        // Neither does a lost index, and the repository has counted that one.
         let is_damage = |error: &anyhow::Error| {
             !initialize
+                && !error.is::<LostIndex>()
                 && self.resources.metrics.bucket_failures() == failures
                 && !error.is::<BucketUnavailable>()
                 && !error.is::<HostBusy>()
@@ -4934,6 +4936,83 @@ mod tests {
 
         let answer = read_the_gap(&harness, &path).await;
         assert_eq!(answer, (StatusCode::OK, ONLY_HERE.to_vec()));
+    }
+
+    /// The heads are only in the index, so neither the cache nor an empty
+    /// history may take its place. The other repositories do not notice.
+    #[tokio::test]
+    async fn a_repository_that_lost_its_index_is_refused_alone() {
+        let harness = harness();
+        let forge = &harness.forge;
+        for name in ["other", "app"] {
+            create(&harness.router, name).await;
+        }
+        let save = |name: &'static str, bytes: &'static str| {
+            let change = serde_json::json!({
+                "path": "note", "action": "upsert", "contentBase64": bytes
+            });
+            let uri = format!("/repos/{name}/api/workspaces/w/snapshot");
+            let router = &harness.router;
+            async move {
+                let body = serde_json::json!({"changes": [change]});
+                let (status, body) = call_simple(router, Method::POST, &uri, Some(body), &[]).await;
+                assert_eq!(status, StatusCode::OK, "{body:?}");
+                let saved: SnapshotResponse = serde_json::from_slice(&body).unwrap();
+                format!("/repos/{name}/api/files/note?rev={}", saved.commit_id)
+            }
+        };
+        let other = save("other", "b3RoZXIA/w==").await;
+        save("app", "b25l").await;
+        let record = record(forge, "app").unwrap();
+        let cache = forge.repo_cache_dir(record.storage());
+        let old_cache = harness.cache_root.join("old");
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .args([&cache, &old_cache])
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let newer = save("app", "bmV3ZXIA/w==").await;
+        // A save moves only the pointer of its workspace, and a land the heads.
+        let land = serde_json::json!({"source": "workspace:w", "targetBookmark": "main"});
+        let uri = "/repos/app/api/land";
+        let landed = call_simple(&harness.router, Method::POST, uri, Some(land), &[]).await;
+        assert_eq!(landed.0, StatusCode::OK, "{:?}", landed.1);
+        forge.evict_idle();
+
+        let key = &format!("{}index/heads.json", record.bucket_prefix());
+        let index = forge.bucket.get(key).unwrap().unwrap();
+        forge.bucket.delete(key).unwrap();
+        // First with a cache that does not have the last save, then with none.
+        std::fs::remove_dir_all(&cache).unwrap();
+        std::fs::rename(&old_cache, &cache).unwrap();
+        for lost in 1..=2 {
+            let error = forge.open_engine(&record, false).err().unwrap();
+            assert!(error.is::<LostIndex>(), "{error:#}");
+            let message = format!("{error:#}");
+            assert!(message.contains(record.storage()), "{message}");
+            assert!(message.contains("index/heads.json"), "{message}");
+            assert!(!forge.bucket.exists(key).unwrap());
+            let sample = forge.sample(true);
+            assert_eq!(sample.damaged_caches, 0);
+            let page = forge.metrics().render(sample);
+            let count = format!("\ntandem_lost_objects_total {lost}\n");
+            assert!(page.contains(&count), "{page}");
+            let _ = std::fs::remove_dir_all(&cache);
+        }
+        let (status, _) = read_the_gap(&harness, &newer).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!forge.bucket.exists(key).unwrap());
+        assert_eq!(
+            read_the_gap(&harness, &other).await,
+            (StatusCode::OK, b"other\x00\xff".to_vec())
+        );
+
+        forge.bucket.put_overwrite(key, &index).unwrap();
+        assert_eq!(
+            read_the_gap(&harness, &newer).await,
+            (StatusCode::OK, b"newer\x00\xff".to_vec())
+        );
     }
 
     #[test]

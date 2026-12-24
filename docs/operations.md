@@ -617,11 +617,20 @@ Stop the forge and all other writers first. Do not delete, rename, compact,
 or overwrite objects while diagnosing. Snapshot or version the affected prefix and keep server logs and
 the local materialization.
 
-- A missing index loses the authoritative head set even if WAL entries remain. If a
-  server opens such a repository, it takes the heads of its local cache, or those of the
-  last checkpoint. If it has neither, it starts an **empty history** and answers `200`.
-  The log line is `the bucket has the data of a repository, but no index of its heads`,
-  with [TandemObjectLost](#tandemobjectlost).
+- A missing index (`index/heads.json`) loses the only record of the acknowledged heads.
+  The server does not open that repository, and writes no index for it. The other
+  repositories work. The error says `the repository in <bucket and prefix> has lost
+  index/heads.json`, with [TandemObjectLost](#tandemobjectlost). Restore the **newest**
+  `index/heads.json` of that prefix from an old version of the object, if the bucket keeps
+  versions. Then the repository opens at the next request. If you must use a backup,
+  restore the whole set, as below: the saves after the backup are lost.
+  - If the local disk has all operations that the bucket has, the server writes the index
+    again from that disk and opens the repository. The log line is `the bucket has lost
+    the index of this repository; writing the heads of this disk`. Thus try the server
+    with the most recent data directory before you use a backup.
+  - v0.5.0 could stop during the creation of a repository and leave a WAL entry without an
+    index. No save was acknowledged there. It opens with the data directory of that
+    server. Without that directory, delete the repository with its data and create it again.
 - An index naming a missing or corrupt WAL entry cannot be safely replayed.
 - A manifest naming a missing/corrupt run, index file, or segment, or a workspace
   pointer naming a missing shard bundle, cannot be safely replayed.

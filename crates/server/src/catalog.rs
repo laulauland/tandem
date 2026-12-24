@@ -407,6 +407,9 @@ pub(crate) mod tests {
         fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
             self.inner.list_prefix(prefix)
         }
+        fn any_key_after(&self, after: &str) -> Result<Option<String>> {
+            self.inner.any_key_after(after)
+        }
         fn delete(&self, key: &str) -> Result<()> {
             self.inner.delete(key)
         }

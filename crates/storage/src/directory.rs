@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read as _};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -328,10 +329,22 @@ impl ObjectStore for FsObjectStore {
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         validate_prefix(prefix)?;
         let mut keys = Vec::new();
-        collect_fs_keys(&self.root, &self.root, &mut keys)?;
-        keys.retain(|key| key.starts_with(prefix));
+        let _: ControlFlow<()> = visit_fs_keys(&self.root, &self.root, &mut |key| {
+            if key.starts_with(prefix) {
+                keys.push(key);
+            }
+            ControlFlow::Continue(())
+        })?;
         keys.sort();
         Ok(keys)
+    }
+
+    fn any_key_after(&self, after: &str) -> Result<Option<String>> {
+        let found = visit_fs_keys(&self.root, &self.root, &mut |key| match *key > *after {
+            true => ControlFlow::Break(key),
+            false => ControlFlow::Continue(()),
+        })?;
+        Ok(found.break_value())
     }
 
     fn delete(&self, key: &str) -> Result<()> {
@@ -361,10 +374,15 @@ impl ObjectStore for FsObjectStore {
     }
 }
 
-fn collect_fs_keys(dir: &Path, root: &Path, keys: &mut Vec<String>) -> Result<()> {
+/// Give each key below `dir` to `visit`, in no order, until it breaks.
+fn visit_fs_keys<B>(
+    dir: &Path,
+    root: &Path,
+    visit: &mut impl FnMut(String) -> ControlFlow<B>,
+) -> Result<ControlFlow<B>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(ControlFlow::Continue(())),
         Err(err) => return Err(anyhow!("read directory {}: {err}", dir.display())),
     };
     for entry in entries {
@@ -392,8 +410,8 @@ fn collect_fs_keys(dir: &Path, root: &Path, keys: &mut Vec<String>) -> Result<()
         if name == ".tandem-bucket-lock" || (!file_type.is_dir() && temporary) {
             continue;
         }
-        if file_type.is_dir() {
-            collect_fs_keys(&path, root, keys)?;
+        let visited = if file_type.is_dir() {
+            visit_fs_keys(&path, root, visit)?
         } else {
             let relative = path
                 .strip_prefix(root)
@@ -403,10 +421,13 @@ fn collect_fs_keys(dir: &Path, root: &Path, keys: &mut Vec<String>) -> Result<()
                 .map(|component| component.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            keys.push(key);
+            visit(key)
+        };
+        if visited.is_break() {
+            return Ok(visited);
         }
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Advisory `flock` held for the lifetime of the value. Released by the kernel

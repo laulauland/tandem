@@ -92,6 +92,9 @@ impl ObjectStore for Bucket {
     fn list_prefix(&self, _: &str) -> Result<Vec<String>> {
         unreachable!()
     }
+    fn any_key_after(&self, _: &str) -> Result<Option<String>> {
+        unreachable!()
+    }
     fn delete(&self, _: &str) -> Result<()> {
         unreachable!()
     }

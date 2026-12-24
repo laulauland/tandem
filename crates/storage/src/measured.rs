@@ -227,6 +227,15 @@ impl ObjectStore for MeasuredObjectStore {
         )
     }
 
+    fn any_key_after(&self, after: &str) -> Result<Option<String>> {
+        self.call(
+            "any_key_after",
+            after,
+            |store| store.any_key_after(after),
+            Done::new,
+        )
+    }
+
     fn delete(&self, key: &str) -> Result<()> {
         self.call("delete", key, |store| store.delete(key), Done::new)
     }
@@ -341,6 +350,10 @@ mod tests {
         count("exists", "ok", 1);
         assert_eq!(store.list_prefix("index/").unwrap(), ["index/head"]);
         count("list_prefix", "ok", 1);
+        let found = store.any_key_after("index/").unwrap();
+        assert_eq!(found.as_deref(), Some("index/head"));
+        assert_eq!(store.any_key_after("index/head").unwrap(), None);
+        count("any_key_after", "ok", 2);
         store.delete("index/head").unwrap();
         count("delete", "ok", 1);
         store.delete_all(&[]).unwrap();
@@ -448,6 +461,9 @@ mod tests {
             (self.put_overwrite)()
         }
         fn list_prefix(&self, _: &str) -> Result<Vec<String>> {
+            unreachable!()
+        }
+        fn any_key_after(&self, _: &str) -> Result<Option<String>> {
             unreachable!()
         }
         fn delete(&self, _: &str) -> Result<()> {

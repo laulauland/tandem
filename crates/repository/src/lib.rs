@@ -31,6 +31,7 @@ pub mod compat_v0_5;
 #[cfg(test)]
 mod durability_tests;
 mod faults;
+mod first_index;
 mod forge_api;
 mod git_bundle;
 mod group;
@@ -57,6 +58,7 @@ pub mod storage_v2;
 mod trees;
 
 pub use faults::{CrashWindow, FaultPoints};
+pub use first_index::LostIndex;
 pub use forge_api::WorkspaceShard;
 pub use mirror::{is_mirror_enabled, Mirror, MIRROR_KEY};
 pub use publish::Lag;

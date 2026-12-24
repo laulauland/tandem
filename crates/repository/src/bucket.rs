@@ -740,7 +740,7 @@ impl Repository {
         self.set_op_heads_exact(&heads)
     }
 
-    fn has_unretired_bootstrap_heads(&self) -> Result<bool> {
+    pub(super) fn has_unretired_bootstrap_heads(&self) -> Result<bool> {
         Ok(!self
             .bootstrap_op_heads
             .lock()
@@ -852,6 +852,9 @@ impl Repository {
         let mut local = self.read_heads_metadata()?;
         let mut replay = BootReplay::default();
 
+        // Before the heads of the checkpoint, which can be older ones, are taken.
+        let index = self.open_index(&local)?;
+
         if let Some(manifest) = self.catalog.checkpoint().manifest() {
             replay.checkpoint_loaded = true;
             // A stale disk may be behind the oldest remaining WAL entry.
@@ -865,32 +868,6 @@ impl Repository {
                     workspace_heads: manifest.workspace_heads.clone(),
                 })?;
                 local = self.read_heads_metadata()?;
-            }
-        }
-
-        let mut index = self.reload_index()?;
-        if index.is_none() {
-            self.set_local(LocalHeads::InStep)?;
-            if replay.checkpoint_loaded
-                || !self
-                    .bucket
-                    .list_prefix(super::compaction::WAL_PREFIX)?
-                    .is_empty()
-            {
-                tracing::error!(
-                    "the bucket has the data of a repository, but no index of its heads"
-                );
-                self.host.metrics.object_lost();
-            }
-            if !replay.checkpoint_loaded {
-                // A bucket without a repository gets the state of this one: a
-                // new or imported one, or one that gets its first bucket.
-                if self.republish_local_heads(&local)? {
-                    self.clear_bootstrap_heads()?;
-                } else {
-                    tracing::warn!("another writer put its repository into the bucket first");
-                    index = self.reload_index()?;
-                }
             }
         }
 
@@ -939,14 +916,11 @@ impl Repository {
     /// Put an imported history into a bucket that must be empty. The import is
     /// durable when this returns.
     pub(super) fn seed_empty_bucket(&self) -> Result<()> {
-        let occupied = self.reload_index()?.is_some()
-            || self.bucket.get(super::storage_v2::MANIFEST_KEY)?.is_some();
-        self.set_local(LocalHeads::InStep)?;
         anyhow::ensure!(
-            !occupied && self.republish_local_heads(&self.read_heads_metadata()?)?,
+            self.seed_index(&self.read_heads_metadata()?)?,
             "cannot import into a bucket that already holds a repository"
         );
-        self.clear_bootstrap_heads()
+        Ok(())
     }
 
     fn record_boot_replay(&self, replay: BootReplay) {
