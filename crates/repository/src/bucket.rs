@@ -871,6 +871,17 @@ impl Repository {
         let mut index = self.reload_index()?;
         if index.is_none() {
             self.set_local(LocalHeads::InStep)?;
+            if replay.checkpoint_loaded
+                || !self
+                    .bucket
+                    .list_prefix(super::compaction::WAL_PREFIX)?
+                    .is_empty()
+            {
+                tracing::error!(
+                    "the bucket has the data of a repository, but no index of its heads"
+                );
+                self.host.metrics.object_lost();
+            }
             if !replay.checkpoint_loaded {
                 // A bucket without a repository gets the state of this one: a
                 // new or imported one, or one that gets its first bucket.

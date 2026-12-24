@@ -197,7 +197,11 @@ fn a_damaged_shard_is_written_again() {
     drop(repo);
     std::fs::write(host.shard(&stack[0]), b"damaged").unwrap();
     let repo = host.start();
+    assert!(lost_objects(&repo) > 0, "an open reads each shard");
     let tip = snapshot_on(&repo, "fresh", Some(&stack[1]), "note", b"fresh").unwrap();
+    drop(repo);
+    let repo = host.start();
+    assert_eq!(lost_objects(&repo), 0, "it is written again");
     drop(repo);
     assert_eq!(
         host.read_after_disk_loss(&tip, "note"),

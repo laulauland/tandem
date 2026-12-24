@@ -280,8 +280,18 @@ fn a_bad_segment_in_the_bucket_is_an_error() {
     let error = cache.get(&good, 3, b"a").unwrap_err();
     assert!(!error.is::<BucketUnavailable>());
     assert!(format!("{error:#}").contains("another ID"), "{error:#}");
+    // Each read tries again and finds it again.
+    let lost = || cache.metrics.lost_objects.get();
+    let of_the_damaged = lost();
+    assert!(of_the_damaged > 0);
     let error = cache.get("missing", 3, b"a").unwrap_err();
     assert!(format!("{error:#}").contains("missing from the bucket"));
+    assert!(lost() > of_the_damaged);
+    *bucket.is_away.lock().unwrap() = true;
+    let before = lost();
+    let error = cache.get("away", 3, b"a").unwrap_err();
+    assert!(error.is::<BucketUnavailable>());
+    assert_eq!(lost(), before);
     assert_eq!(files(dir.path()), HashSet::new());
     assert_eq!(cache.used_bytes(), 0);
 }

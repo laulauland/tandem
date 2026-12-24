@@ -13,7 +13,7 @@ repository cache plus bounded local NVMe caches
 (`TANDEM_NVME_CACHE_MAX_BYTES`, default 2 GiB: one half for objects that the host
 wrote, one half for segments of the bucket); wiping them costs re-fetches, not
 durability. Engines load independently with bounded recovery concurrency and
-stay resident up to a configurable cap, evicting idle engines as needed.
+stay resident up to a fixed cap (`tandem_resident_engines_limit`); idle engines go first.
 
 The bucket holds a checkpoint, which is a manifest and the immutable files that it
 names, and newer write-ahead entries. Cold boot loads the checkpoint and
@@ -27,8 +27,8 @@ bucket/prefix, tailnet hostname, and ACL policy (never secrets). To replace a ho
    config, and Tailscale identity/ACLs. Start it. It waits as a standby.
 2. Stop the previous host, and wait until `/readyz` of the replacement answers
    `200`.
-3. Walk acknowledged operations of a known repository and verify exact file bytes
-   before you route traffic. Apply the same gate before rollback.
+3. [Check the exact bytes](#check-the-exact-bytes) of a known repository before you
+   route traffic.
 
 Two servers with different bucket settings, such as another prefix, do not see the
 lease of each other. A server of v0.5.0 or older has no lease: stop it before you
@@ -37,6 +37,22 @@ start a newer one on its bucket.
 Before admitting clients, test access to the dedicated S3 bucket, run the
 forge with Tailscale authentication, and configure `tandem.dev/cap/forge`
 grants. Keep development filesystem buckets outside the server repo.
+
+### Check the exact bytes
+
+A server can be ready before it opened a repository: it opens each one at the first
+request. So read files that you know, from a new clone. An old workspace can give
+the bytes from its own disk.
+
+```sh
+export TANDEM_CACHE_DIR=$(mktemp -d)   # not the object cache of this machine
+td clone --workspace check <url>/<name> check && cd check
+td file show -r <revision> <file> | sha256sum
+```
+
+`<revision>` can be a bookmark, a commit, or the last save of a workspace,
+`<workspace>@`. Compare the hash with one that you noted before. At the end, run
+`td workspace forget check` in the clone, and delete both directories.
 
 ## Run a standby
 
@@ -49,7 +65,7 @@ whose `/readyz` answers `200`; all others answer `503` with `Retry-After`.
 | --- | --- |
 | Clean stop (`SIGTERM`, `tandem down`) | About 1 second, after the open requests ended |
 | Crash, and the service manager starts the same server again | The start of the process |
-| Lost or frozen machine | 10 to 12 seconds |
+| Lost or frozen machine, or a killed process that nobody starts again | 8 to 12 seconds |
 | Bucket out of reach for more than 8 seconds | Until the bucket answers, and 1 to 12 seconds more |
 
 Add the time that your load balancer needs, and the first read of each repository
@@ -169,8 +185,212 @@ used objects go first. It is safe to delete the directory at any time.
 | `GET /readyz` | The host is active, wrote to the bucket, and read it back recently: `200`, or `503` with `reasons`. Use it for readiness and load balancers. | Anybody |
 | `GET /metrics` | Prometheus text. Its labels name repositories. | Admin on `*` |
 
-`reasons` of a server that is not active says `role_standby` (it waits for the lease),
-`role_opening` (it has the lease and opens its repositories), or `role_fenced` (it lost the lease and starts again).
+### Set it up
+
+1. Give Prometheus access to `/metrics` of each server. With `--auth tailscale`, a
+   Prometheus server on the tailnet needs a `tandem.dev/cap/forge` grant with role
+   `admin` on `*`. For a scraper without a tailnet identity, start `tandem serve`
+   with a second listener, `--ops-listen 127.0.0.1:9464` (`TANDEM_OPS_LISTEN`). It
+   serves only the three endpoints and has **no authentication**: everybody who can
+   connect can read the repository names. Bind it to loopback or to a private
+   monitoring network.
+2. Scrape all servers of one bucket, active and standby, with one job. The name of
+   the job must start with `tandem`. Another bucket gets a job of its own, such as
+   `tandem-staging`: the alerts compare the servers of one job with each other.
+3. Load the [alert rules](../deploy/prometheus/tandem.rules.yml). `severity: page`
+   needs a person now. `severity: ticket` can wait for the next work day.
+
+```yaml
+rule_files: [tandem.rules.yml]
+scrape_configs:
+  - job_name: tandem
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["active.example.net:9464", "standby.example.net:9464"]
+```
+
+Prometheus cannot report its own loss. Ask `/readyz` through your load balancer from
+another place also. Keep the logs of the servers outside of their machines: most
+alerts tell you to read them.
+
+### What to watch
+
+| Metric | What is normal |
+| --- | --- |
+| `tandem_ready` | 1 on one server of each bucket, 0 on its standby. |
+| `tandem_lease_epoch` | The number of the last takeover. Each takeover adds one, also a planned one. |
+| `tandem_http_requests_total` | The load, and the errors by `route` and `status`. A standby answers `503` to all. |
+| `tandem_http_request_duration_seconds` | The time to the response headers. The saves are `POST` to `/api/heads` and `/api/publish`. |
+| `tandem_publish_queued` | It goes to 0 again and again. |
+| `tandem_repositories_behind` | 0. `state="behind"` is 1 for a moment during a publish. |
+| `tandem_bucket_operation_duration_seconds` | Your provider sets it. `outcome="error"` is almost 0. A lost compare-and-swap is a conflict, not an error: some are normal. |
+| `tandem_uncompacted_entries` | It goes up to about 128, and then back to almost 0. |
+| `tandem_lost_objects_total` | 0. |
+| `tandem_disk_free_bytes` | More than 10% of `tandem_disk_bytes`. |
+
+Two gauges look like a problem, but are none: `tandem_cache_used_bytes` stays at the
+[limit of the cache](#storage-administration) on a busy host, because the oldest
+entries go first, and `tandem_resident_engines` stays at its limit, because idle
+repositories are closed.
+
+### Alerts
+
+Each alert has the same name here and in the rules. Do the first check before the
+action, also when the cause seems clear.
+
+#### TandemNotServing
+
+- **Meaning:** No server of the bucket is ready. Nobody can save or read.
+- **First check:** `reasons` in `/readyz` of each server. No answer: the process or
+  its machine. `role_standby` on all of them: nobody gets the lease; the log says why.
+  `role_opening`: it starts. `role_fenced`: it lost the lease and starts again. A
+  reason that starts with `bucket_`: the bucket.
+- **Action:** Start a server that does not run. If the bucket does not answer, or
+  answers slower than 3 seconds, repair it: the server then goes on by itself, and a
+  restart does not help. If the disk of a directory bucket is away, mount it again.
+
+#### TandemTwoActiveServers
+
+- **Meaning:** Two servers of one job do not share one lease. Their bucket settings
+  differ, or one job has servers of two buckets.
+- **First check:** `td server status --control-socket <socket>` on each host: the
+  `Bucket` line must be the same.
+- **Action:** If the buckets differ, stop the server with the wrong one, and keep that
+  bucket until you know which saves it has. If two jobs are mixed, correct the scrape
+  configuration.
+
+#### TandemServerDown
+
+- **Meaning:** One server does not answer the scrape. If another one is ready, clients
+  see nothing, but there is no second server for the next fault.
+- **First check:** The service manager and the log of that host. Then the network
+  between Prometheus and the host.
+- **Action:** Start it again, or [replace the host](#production-shape-and-host-replacement).
+
+#### TandemLeaseUnstable
+
+- **Meaning:** The active server renews its lease too late, or the lease goes from
+  server to server. Each takeover is an interruption of some seconds.
+- **First check:** The log has one line with a `cause` for each change of the role.
+  Compare with `tandem_bucket_operation_duration_seconds` for
+  `operation="compare_and_put"`.
+- **Action:** For a slow bucket, see [TandemBucketUnhealthy](#tandembucketunhealthy).
+  For a host that stops for seconds, look for a full memory, a full CPU, or a machine
+  that is suspended. For a process that restarts, its log has the error.
+
+#### TandemRequestsFail
+
+- **Meaning:** More than 1% of the requests get a `5xx`. Clients try a `503` again by
+  themselves. A `500` is an error that a person must look at.
+- **First check:** `tandem_http_requests_total` by `route` and `status`, then the
+  log for `forge request failed`: it has the error.
+- **Action:** Other alerts at the same time name the cause; start there. If only one
+  repository fails, look for [bucket damage](#respond-to-suspected-bucket-damage).
+
+#### TandemPublishSlow
+
+- **Meaning:** One of 20 saves takes more than 5 seconds.
+- **First check:** `tandem_publish_phase_seconds` by `phase`.
+- **Action:** Find the phase in [Slow or refused publishes](#slow-or-refused-publishes).
+
+#### TandemOverloaded
+
+- **Meaning:** The server refuses work with `503`, because a queue, the memory, or the
+  places for downloads are full. Clients come back later, so all of them are slow.
+- **First check:** `tandem_publish_rejected_total` by `repository` and `reason`,
+  `tandem_object_streams_rejected_total`, `tandem_history_streams_rejected_total`, and
+  `tandem_staged_bytes`.
+- **Action:** `reason="peer_full"` is one identity: the log line `publishes are
+  refused` names it; stop or slow it. `reason="queue_full"` is one repository, and
+  `reason="host_full"` is all of them: see
+  [Slow or refused publishes](#slow-or-refused-publishes). For streams, see if many
+  machines clone at the same time; a high `tandem_object_stream_hold_seconds` means
+  slow readers or slow reads. If the load is normal, use a larger host.
+
+#### TandemRepositoryReadOnly
+
+- **Meaning:** One repository takes no saves. The others stay in service.
+- **First check:** The log names the repository and the cause. Then see which metric
+  it is: `tandem_repositories_behind`, `tandem_publish_lane_closed`, or
+  `tandem_publish_group_age_seconds`.
+- **Action:** `state="blocked"`: this host cannot apply the index of the bucket. It
+  tries again every 15 seconds; repair the cause that the log gives. `the bucket has
+  lost its index` or a damaged object is
+  [bucket damage](#respond-to-suspected-bucket-damage). `state="poisoned"` or a closed
+  lane is a panic: keep the log, and restart the server. A group that is older than 30
+  seconds hangs in one step: the log line `a step of a publish group is slow` names it.
+
+#### TandemBucketUnhealthy
+
+- **Meaning:** More than 1% of the calls of one kind fail, or the small conditional
+  writes take more than 1 second. At 3 seconds the server loses its lease.
+- **First check:** The log has the error of the bucket. Compare it with the status
+  page of the provider.
+- **Action:** `403`: the credentials or their rights. `429` or `503`: the
+  limits of the provider. Timeouts: the network. For a directory bucket: a full disk or
+  wrong permissions. The server goes on by itself.
+
+#### TandemCompactionBehind
+
+- **Meaning:** Compactions fail or are too slow. Nothing is lost and saves go on, but
+  a cold start reads all entries that are not compacted, and the bucket grows.
+- **First check:** The log names the repository and the error. If it has no error, see
+  `tandem_compaction_duration_seconds`, and look if automatic compaction is off
+  (`TANDEM_COMPACT_INTERVAL_SECS=0`).
+- **Action:** Repair the cause, then run `td repo compact --server <url>` for the
+  repository. If it names a missing or damaged object, see
+  [bucket damage](#respond-to-suspected-bucket-damage).
+
+#### TandemObjectLost
+
+- **Meaning:** The bucket does not have an object that it must have, or its bytes are
+  wrong. The server counts it when it needs the object. The alert ends after an
+  hour, also when nobody repaired anything.
+- **First check:** The log has the key, and the repository or the workspace.
+- **Action:** Go to [bucket damage](#respond-to-suspected-bucket-damage). Do it before
+  you restart a server or delete a cache: the local disk can have the last copy.
+
+#### TandemDamagedCache
+
+- **Meaning:** The server could not open the cache of a repository, and built it again
+  from the bucket. The old one waits for you, because it can have the only copy
+  of something.
+- **First check and action:** [Damaged host caches](#damaged-host-caches).
+
+#### TandemDiskAlmostFull
+
+- **Meaning:** The disk with the data directory has less than 10% free space. A full
+  disk stops all saves. A server that never was active reports no disk: monitor
+  that one with the tools of the machine.
+- **First check:** The size of `repos/`, `damaged/`, and the object cache in the data
+  directory, and of what other programs have on the disk.
+- **Action:** Delete [damaged caches](#damaged-host-caches) that you do not need, make
+  the [object cache smaller](#storage-administration), or
+  [build a large repository cache again](#give-disk-space-back).
+
+### Slow or refused publishes
+
+The publishes of one repository wait in one queue and go to the bucket in groups:
+[how a group works](../ARCHITECTURE.md#publish-lane).
+
+| What you see | Cause |
+| --- | --- |
+| `tandem_publish_queued` does not get to 0 | Overload. A group takes 32 at most. At 256 new publishes get `reason="queue_full"`. |
+| `reason="peer_full"` | One identity has 128 publishes in the queue of one repository. |
+| `reason="host_full"` | Too many publishes wait on this host, and this repository has its share. |
+| `reason="outage"` | The bucket fails. |
+| `reason="closed"` | A publish had a panic. The clients get `500` until a restart. |
+| `phase="plan"` or `phase="apply"` is long | A slow local disk. |
+| Another phase is long, such as `phase="store"` or `phase="write"` | A slow bucket. |
+| All phases are short, but `tandem_publish_wait_seconds` is long | Another step has the lock: see `tandem_repository_lock_hold_seconds` by `operation`. |
+| `tandem_body_admission_wait_seconds` is long | The uploads of this host wait for memory. One repository gets two thirds of it at most. |
+
+A `503` always has `Retry-After`. A client can repeat the same publish: if it
+already arrived, it changes no head. The exception is the delete of a bookmark: when the
+first one worked, the repeat gets `404`, and its text says so. A body that sends nothing
+for 30 seconds ends with `408`.
+
+### How the server decides that it is ready
 
 `/readyz` does not call the bucket. Every 15 seconds a background task writes one
 small object (`_tandem/ready`) and reads the same bytes back, with a limit of 10
@@ -178,98 +398,18 @@ seconds. The host is ready if and only if the last success started less than 45
 seconds ago. One failed probe therefore changes nothing. But a bucket that fails or
 hangs also stops the renewal of the lease, and that takes the host out of service
 after 8 seconds. The log names the error of each failed probe;
-`/readyz` contains fixed words only. The probe does not detect a full local disk;
-monitor that on the host.
+`/readyz` contains fixed words only.
 
 `/readyz` says nothing about one repository. A repository that is
 [behind the bucket](../ARCHITECTURE.md#object-storage-and-recovery) refuses its
-own writes with `503`, and the others stay in service.
-`tandem_repositories_behind{state}` counts them: `behind` is normal for a moment
-during a publish, `blocked` could not apply the index of the bucket, and
-`poisoned` had a panic and needs a restart. After each successful probe the host
-tries to repair them, for 10 seconds at most, and the log names each repository
-that it could not repair, with the cause.
+own writes with `503`, and the others stay in service. After each successful probe the
+host tries to repair them, for 10 seconds at most.
 
 In Kubernetes, use `/readyz` for `readinessProbe` with `periodSeconds: 1` and
 `failureThreshold: 1`: each second of the period makes a takeover longer. Use `/healthz` for `livenessProbe`, never `/readyz`:
 a restart does not repair a bucket, and it empties the host's warm state.
 
-With `--auth tailscale`, a Prometheus server on the tailnet needs a
-`tandem.dev/cap/forge` grant with role `admin` on `*`. For a scraper without a
-tailnet identity, start a second listener with `--ops-listen 127.0.0.1:9464`
-(`TANDEM_OPS_LISTEN`). It serves only these three endpoints and has **no
-authentication**: everybody who can connect can read the repository names. It
-is off by default. Bind it to loopback or to a private monitoring network.
-
-```yaml
-scrape_configs:
-  - job_name: tandem
-    scrape_interval: 15s
-    static_configs:
-      - targets: ["127.0.0.1:9464"]
-```
-
-Metrics that matter, and when to alert:
-
-| Metric | Alert when |
-| --- | --- |
-| `tandem_ready` | `sum(tandem_ready) < 1` over all servers of one bucket for 1 minute: nobody serves. |
-| `tandem_lease_active` | `sum(tandem_lease_active) > 1` for 1 minute: two servers do not share one lease, so their bucket settings differ. `count(tandem_lease_active) < 2` for 10 minutes: there is no standby. |
-| `tandem_lease_epoch` | `changes(max(tandem_lease_epoch)[1h:]) > 3`: takeovers. An update makes one. The log has the cause of each. |
-| `tandem_lease_seconds_left` | Less than 3 on the active server: the next slow renewal ends the lease. Normal is 5 to 8. |
-| `tandem_lease_renewal_failures_total` | `increase(...[10m]) > 3`: the bucket is slow or fails for small writes. |
-| `tandem_lease_takeover_seconds` | It is more than 15: how long the last takeover of this server took. |
-| `tandem_repositories_behind{state}` | `state=~"blocked\|poisoned"` is more than 0 for 2 minutes: these repositories take no writes. The log names them. |
-| `tandem_damaged_caches` | It is more than 0: see [Damaged host caches](#damaged-host-caches). |
-| `tandem_untrusted_caches_total` | It increases while the host did not restart. Each one is a cold start of a repository: see [Caches after a hard stop](#caches-after-a-hard-stop). |
-| `tandem_http_requests_total{route,method,status}` | The share of `5xx` is more than 1% for 10 minutes. |
-| `tandem_publish_rejected_total{repository,reason}` | `rate(...[5m]) > 0` for 10 minutes: publishers get `503`, or `500` for `closed`. `queue_full` and `peer_full` are too much load, for the repository or from one identity. `host_full`: too many publishes wait on this host, and this repository has its share. `outage` is the bucket. |
-| `tandem_publish_lane_closed{repository}` | It is more than 0: a publish had a panic, and the server needs a restart. |
-| `tandem_publish_group_age_seconds{repository}` | It is more than 30: the publishes of this repository wait for a step that hangs. It is 0 when no group is in progress. |
-| `tandem_publish_wait_seconds` | p95 is more than 5 seconds. See below for the cause. |
-| `tandem_body_admission_wait_seconds` | p95 is more than 1 second: the uploads of this host wait for memory. |
-| `tandem_object_streams_rejected_total` | `rate(...[5m]) > 0` for 10 minutes: clones and updates come back later, because `tandem_object_streams_active` is at `tandem_object_streams_limit`. A high `tandem_object_stream_hold_seconds` means slow readers or slow reads. |
-| `tandem_history_streams_rejected_total` | The same for the operations that clients read before a save or a command. These streams have places of their own. While they are refused, saves are slow. |
-| `tandem_bucket_operation_duration_seconds{operation,outcome}` | `outcome="error"` increases, or p99 leaves its normal range. `conflict` is a lost compare-and-swap: some are normal. |
-| `tandem_land_duration_seconds{outcome}` | `outcome="error"` increases. |
-| `tandem_actor_errors_total{actor}` | It increases for 3 intervals, for example `actor="compaction"`. |
-| `tandem_uncompacted_entries`, `tandem_uncompacted_bytes` | More than 1,000 entries or 512 MiB for 15 minutes: compactions fail or are too slow, and each cold start reads all of these entries. A compaction is due at 128 entries or 64 MiB. |
-| `tandem_compaction_duration_seconds_count{outcome="error"}` | It increases for 3 intervals. The log names the repository and the error. One error is normal if another host compacted at the same time. |
-| `tandem_compaction_last_duration_seconds` | It is more than half of the compaction interval. |
-| `tandem_repository_lock_hold_seconds{operation="compact"}` | p99 is more than 0.1 seconds: publishes wait for this part of a compaction. |
-| `tandem_staged_bytes / tandem_staged_bytes_limit` | More than 0.8: publishes and landings get `503` at 1. |
-| `tandem_resident_engines / tandem_resident_engines_limit` | 1 together with `503` answers: too many repositories are busy. |
-
-The publishes of one repository wait in one queue and go to the bucket in groups:
-[how a group works](../ARCHITECTURE.md#publish-lane). How to see what is wrong:
-
-- **Overload:** `tandem_publish_queued` does not get to 0. A group takes 32 at
-  most. At 256 new publishes get `queue_full`. The queue can still grow to 287,
-  because a failed group goes back to it.
-- **Greedy peer:** `reason="peer_full"`: one identity has 128 publishes in the
-  queue. The log line `publishes are refused` names the largest identity.
-- **Hanging step:** `tandem_publish_group_age_seconds` grows. The log line
-  `a step of a publish group is slow` names the repository and the step after 10
-  to 30 seconds, once for each step.
-- **Slow bucket:** `tandem_publish_phase_seconds` is high for `store`, `write` or
-  `read`.
-- **Slow disk:** the same metric is high for `plan` or `apply`. They
-  read the host cache and write to it, but do not sync it. If all phases are short
-  and the wait is long, see the lock time of `compact`.
-- **Closed lane:** `tandem_publish_lane_closed` is 1. The log has the panic. The
-  publishes get `500`, because only a restart helps.
-- **Slow uploads:** all request bodies of one repository take two thirds of the
-  body memory of the host at most. A body that sends nothing for 30 seconds ends
-  with `408`.
-
-A `503` always has `Retry-After`. A client can repeat the same publish: if it
-already arrived, it changes no head. The exception is the delete of a bookmark: when the
-first one worked, the repeat gets `404`, and its text says so.
-
-Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
-`tandem_object_stream_bytes_total`, `tandem_history_stream_bytes_total`,
-`tandem_cache_{hits,misses,evictions}_total`, `tandem_cache_used_bytes`, and
-`tandem_event_subscribers` to find a cause or to plan capacity.
+### About the metrics
 
 - `route` is a template such as `/api/files/{*path}`, without the
   `/repos/<name>` prefix. Request time ends at the response headers, so an open
@@ -280,38 +420,33 @@ Use `tandem_wal_entry_bytes`, `tandem_bucket_bytes_total{key_class,direction}`,
 - The cache metrics are about the cache of the host. The
   [client object cache](#client-object-cache) is in another process, on another
   machine, and reports only to the debug log of the client.
-- A miss is one download of a segment. A hit is one read of a cached object, or
-  of a segment, that needed no download. So `hits / (hits + misses)` is the part
+- A cache miss is one download of a segment. A hit is one read of a cached object,
+  or of a segment, that needed no download. So `hits / (hits + misses)` is the part
   of these reads that needed no download. Evictions count objects and segments.
-- The `uncompacted` metrics show the open repository that has the most. A
-  repository counts from its first publish after it was opened.
+- `tandem_uncompacted_entries` and `tandem_uncompacted_bytes` show the open repository
+  that has the most. A repository counts from its first publish after it was opened.
+- `tandem_untrusted_caches_total` counts the caches that were built again
+  [after a hard stop](#caches-after-a-hard-stop).
 - Counters are per process. Use `rate()` or `increase()`.
 
-Other sources:
+### Other sources
 
-- `tandem server status --json`: machine-readable liveness and startup replay.
-- `GET /api/storage` (`td repo status`): backend, `checkpointId`,
-  `checkpointLoaded`, `replayedEntries`, segment/object counts, and NVMe cache
-  capacity, usage, hits, misses, and evictions. A clean checkpoint cold boot
-  reports `checkpointLoaded: true` with only the WAL delta in `replayedEntries`.
-- `tandem server logs --json`: structured daemon events. Persist and retain logs
-  outside Tandem; raise verbosity only during incidents and never log
-  credentials or request bodies.
-- Debug events name the repository of each bucket call, which the metrics do
-  not. Publish events report admission wait and queue
-  depth; coordination reports lock wait and hold time.
-- Also alert on restart loops, lease churn, disk pressure, and checkpoint boots
-  with high `replayedEntries`.
+- `td server status` on the host: the role, the bucket, and the version. A server that
+  a service manager runs needs `--control-socket` with the path from its service unit.
+- `td repo status --server <url>/<name>` (`GET /repos/<name>/api/storage`): the
+  checkpoint, the entries that the last open replayed, and the use of the cache.
+- `td server logs --json`, also with `--control-socket`: the events from now on. The
+  service manager has the older ones. More detail (`--level debug`) names the
+  repository of each bucket call. Do not log credentials or request bodies.
 
 The local control socket is unauthenticated and protected by filesystem
 permissions; do not proxy it over a network.
 
 ## Storage administration
 
-Check `td repo status` or `GET /api/storage` before and after maintenance. Tune
-the NVMe cache via `TANDEM_NVME_CACHE_MAX_BYTES` (bytes, default 2 GiB) in the
-service environment with headroom for other disk users. The limit is for each
-repository.
+Check `td repo status` before and after maintenance. Tune the object cache of the
+host via `TANDEM_NVME_CACHE_MAX_BYTES` (bytes, default 2 GiB) in the service
+environment with headroom for other disk users. The limit is for each repository.
 
 One half of the limit is for segments. Make that half larger than the packed data
 (`segments/`) of your largest repository. If it is smaller, a client that reads all
@@ -328,10 +463,10 @@ disable all automatic compaction. Restart the service after changing its environ
 
 For manual maintenance, run `td repo compact` (admin) or `POST /api/compact`
 to pack new objects into a compressed segment and to replace the checkpoint.
-Add `--gc` (`{"gc": true}`) to sweep superseded checkpoint files and covered WAL
-entries after the new manifest is durable. Compaction is safe while serving, and
+Add `--gc` (`{"gc": true}`) to also delete the checkpoint files and WAL entries that
+the new manifest replaces, after it is durable. Compaction is safe while serving, and
 publishes go on. Only the first compaction of a bucket that v0.5.0 or older wrote
-reads all history: do it at a time with few users. Verify `checkpointLoaded` and `replayedEntries` on the next cold restart.
+reads all history: do it at a time with few users.
 Never delete bucket objects or apply lifecycle rules outside this protocol.
 
 - `td repo import`: uploads a local Git bundle by default (`--server-local` for
@@ -341,7 +476,8 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
   unpacks bookmarks (or `--rev` into `--branch`), or saves `--bundle`.
 - `td repo delete`: removes the repo from the catalog. Its data in the bucket and
   its host cache stay, and a new repository with the same name gets the old data
-  back. `--purge` / `?purge=true` deletes both, also the damaged caches.
+  back. `--purge` / `?purge=true` deletes both, also the damaged caches. In a
+  directory bucket, empty directories stay.
   The data is under `repos/<directory>/`. The directory is `<name>@<id>`, and
   `<name>` for a repository that a release up to v0.5.0 created;
   `_forge/catalog.json` has it as `storage`.
@@ -351,12 +487,18 @@ Never delete bucket objects or apply lifecycle rules outside this protocol.
 - `td github status`: inspects whether the host-side GitHub App is configured
   and its source (`/var/lib/tandem` or `TANDEM_GITHUB_APP_*` env override).
 
+### Give disk space back
+
 The host cache of a repository also keeps uploads whose publish never came.
-Nothing removes them automatically. To get this space back, run a compaction,
-stop the forge, move `repos/<directory>` out of its cache directory (the name is
-the same as in the bucket), and start the forge: it restores the repository from the bucket. Delete the moved directory
-only after an exact byte check. Uploads without a publish are lost, and their
-clients must run the command again.
+Nothing removes them automatically. To get this space back:
+
+1. Run `td repo compact` for the repository, then stop the server.
+2. Move `repos/<directory>` out of the data directory. The name is the same as in the
+   bucket.
+3. Start the server. It builds the cache again from the bucket at the first request.
+4. [Check the exact bytes](#check-the-exact-bytes), then delete the moved directory.
+
+Uploads without a publish are lost, and their clients must run the command again.
 
 ### Damaged host caches
 
@@ -371,7 +513,7 @@ An error of the bucket does not move a cache. An error of the operating system,
 such as too many open files, a full disk, or a missing permission, does not
 either: correct the cause, and the next request opens the repository again.
 
-To use the old cache again, stop the forge, delete `repos/<name>`, move the old
+To use the old cache again, stop the forge, delete `repos/<directory>`, move the old
 cache to that place, delete its file `.tandem-cache`, and start the forge. That
 file says who wrote to the cache last. With it, the forge can refuse the cache
 again. Without it, the forge uses the cache, and never deletes it.
@@ -396,11 +538,11 @@ the reason, and `tandem_untrusted_caches_total` counts them.
 - A killed container loses them, because its volume gets a new mount. On a kernel
   older than 6.8 and on macOS, each hard stop costs the caches. On macOS, a clean
   stop does also.
-- The old cache is in `replaced/<name>` until the new one is ready. Then the
+- The old cache is in `replaced/<directory>` until the new one is ready. Then the
   forge deletes it. There is one exception: a cache that a release up to v0.5.0
   made goes to `damaged/`, as above.
 - v0.5.0 does not know the file `.tandem-cache` and does not change it. If you go
-  back to v0.5.0, delete this file in each `repos/<name>` before you start this
+  back to v0.5.0, delete this file in each `repos/<directory>` before you start this
   version again. Without that, the forge can delete the only copy of an object
   that v0.5.0 did not store.
 
@@ -417,39 +559,57 @@ files as jj does, and does not build it again.
 
 ## Backups
 
-Replicate or version the bucket. A consistent recovery point requires the head
-index, checkpoint manifest, all files that it names (segments, runs, and commit
-index), newer WAL entries, and workspace shard metadata/bundles together. Because WAL writes
-precede index updates, prefer versioning or snapshots. For manual copies,
-stop the forge to pause publishes and automatic compaction. Mark-before-sweep
-GC removes stale objects only after publishing the new manifest, keeping older
-versioned snapshots consistent.
+The bucket is all that you must back up of the repositories. A copy is good only if all
+its parts are from the same time: the head index, the checkpoint manifest and the files
+that it names, the newer WAL entries, the workspace metadata, and `_forge/`. A copy of a
+bucket that changes during the copy is not good.
 
-Back up `/etc/tandem/host.env`, `/var/lib/tandem` (`github-app.pem` and
-`github-app.json`, or `/etc/tandem/github-app.pem` if using the env override),
-Git remote config, service unit, Tailscale ACL policy, and S3 credentials
-outside the host—never in the bucket or repository. Periodically restore into
-an isolated empty directory and run history checks and exact byte verification.
+- **S3:** switch versioning on. It also helps after a delete by mistake. To go back to a
+  time, copy the versions of that time to a new prefix.
+- **Directory, with snapshots of the file system:** take one snapshot of the whole
+  bucket. The server can run.
+- **Directory, without snapshots:** stop the active server and all its standbys, copy
+  the directory with `cp -a`, and start them again.
+
+The cache directory of a host needs no backup, with one exception: before you upgrade
+from v0.5.0, it can have the [only copy of an object](#damaged-host-caches).
+
+Also keep these outside of the host, and never in the bucket or in a repository:
+`/etc/tandem/host.env`, `/var/lib/tandem` (or `/etc/tandem/github-app.pem`), the service
+unit, the Tailscale policy, and the S3 credentials.
+
+### Restore, and test the backup
+
+Do this from time to time, and before each upgrade.
+
+1. Copy the backup to a new directory or prefix. Never start a server on the backup.
+2. Start a server on another port with this copy and an empty data directory:
+   `tandem serve --auth none --listen 127.0.0.1:13014 --repo <empty> --bucket <copy>`. If the
+   backup is from a running server, it waits up to 12 seconds for the old lease.
+3. [Check the exact bytes](#check-the-exact-bytes) of the last save that the backup must
+   have. Save a file, restart the server, and read this file also.
+4. For a test, stop the server and delete the copy. For a real restore, first make sure
+   that no server uses the old bucket. Then change `TANDEM_BUCKET` of all servers to the
+   copy, and start them.
+
+All saves after the backup are missing. A workspace that made some of them still has its
+files, but its next save fails with `the server does not have operation`. Make a new clone,
+and copy the files to it.
 
 ## Recover a lost server disk
 
 A running standby does this alone; go on at step 4.
 
-1. Preserve logs and confirm the exact bucket, prefix, and S3 credentials.
-2. The lease keeps the old server out. Stop it only if it is older than the lease,
-   v0.5.0 or before.
-3. Start Tandem against an empty directory and the existing bucket without
-   initializing a new history there first.
-4. Wait for startup replay; keep clients out during repeated startup failures.
-5. Verify status, logs, history checks, and exact file bytes by revision.
-6. Reconfigure the Git remote and credentials if lost, then fetch/push only
-   after comparing materialized state with upstream.
-7. Admit a disposable workspace, publish a uniquely named file, restart once,
-   and read those bytes back before reopening traffic.
-
-Replay is incremental on a warm disk, reconstructive on an empty disk (loading
-the active checkpoint plus trailing WAL delta, or full history without a
-checkpoint), and idempotent. Confirm with `GET /api/storage`.
+1. Keep the logs, and note the exact bucket, prefix, and S3 credentials.
+2. The lease keeps the old server out. Stop it only if it is v0.5.0 or older.
+3. Start Tandem with an empty data directory and the same bucket settings.
+4. Wait until `/readyz` answers `200`. Then
+   [check the exact bytes](#check-the-exact-bytes) of each important repository: the first
+   request to each one reads its checkpoint and the newer entries.
+5. If `/var/lib/tandem` is lost too, restore it from the backup, or connect the
+   [GitHub App](self-hosting.md#mirror-repositories-to-github) again.
+6. Save a file in a new workspace, restart the server, and read the file. Then send the
+   clients to it.
 
 ## Respond to suspected bucket damage
 
@@ -457,7 +617,11 @@ Stop the forge and all other writers first. Do not delete, rename, compact,
 or overwrite objects while diagnosing. Snapshot or version the affected prefix and keep server logs and
 the local materialization.
 
-- A missing index loses the authoritative head set even if WAL entries remain.
+- A missing index loses the authoritative head set even if WAL entries remain. If a
+  server opens such a repository, it takes the heads of its local cache, or those of the
+  last checkpoint. If it has neither, it starts an **empty history** and answers `200`.
+  The log line is `the bucket has the data of a repository, but no index of its heads`,
+  with [TandemObjectLost](#tandemobjectlost).
 - An index naming a missing or corrupt WAL entry cannot be safely replayed.
 - A manifest naming a missing/corrupt run, index file, or segment, or a workspace
   pointer naming a missing shard bundle, cannot be safely replayed.
@@ -475,21 +639,37 @@ Restore a mutually consistent set of the index, the manifest, the files that it
 names, and the WAL into a new prefix, then run lost-disk recovery against it. Keep original
 evidence until byte-level verification and upstream Git comparison pass.
 
-## Routine upgrades and shutdown
+## Upgrades and shutdown
 
-There is no way back to v0.5.0 after the first compaction of a repository:
-v0.5.0 refuses to open it, and changes nothing. There is also no way back for a
-repository that has trees with old file
-modes (`100664`), such as an import of old Git history: this version stores
-their original bytes, and v0.5.0 cannot read them. The first publish after the
-upgrade also writes the originals of the trees that v0.5.0 stored.
+`SIGTERM` stops a server cleanly: use the service manager. `td down` does the same for a
+server that `td up` started, or for the one at `--control-socket`.
 
-Before upgrading, test cold recovery on a copy of the existing bucket with the
-candidate binary; a warm-cache start does not verify compatibility. Drain or
-pause workspace daemons, stop gracefully (`tandem down` or service manager), or
-[update the standby first](#run-a-standby),
-retain the prior binary and config for rollback, and watch startup replay
-before resuming writers.
+To upgrade, keep the old binary and its configuration, [test the new binary with a copy of
+the bucket](#restore-and-test-the-backup), and then
+[update the standby first](#run-a-standby). Without a standby, stop the server, replace the
+binary, and start it. In both cases [check the exact bytes](#check-the-exact-bytes) at the
+end. Upgrade the clients at the same time.
 
-Use the repo-local `distributed-smoke` skill for cross-machine recovery drills
-and the `release` skill for releases.
+### From v0.5.0
+
+v0.5.0 has no lease, so it does not wait and a new server does not see it.
+
+1. Stop the v0.5.0 server, and make sure that no other one runs.
+2. Make a [backup](#backups) of the bucket. Copy the data directory also, because it can
+   have the only copy of an object. Test the new binary with a copy of the bucket.
+3. Set `TANDEM_COMPACT_INTERVAL_SECS=0`. An automatic compaction can start in the first
+   hour, and after it there is no way back.
+4. Start the new version with the **same data directory**.
+   [Check the exact bytes](#check-the-exact-bytes) of each important repository, and look
+   for [TandemObjectLost](#tandemobjectlost) and
+   [TandemDamagedCache](#tandemdamagedcache).
+5. When you are satisfied, remove the setting, restart, and start the standby. The first
+   compaction of each repository reads all its history, one time.
+
+To go back before the first compaction, stop the new server and start v0.5.0 with the same
+bucket and data directory. Read [this note](#caches-after-a-hard-stop) before you start the
+new version again. After the first compaction of a repository, v0.5.0 refuses to open it.
+There is also no way back for a repository that has trees with old file modes (`100664`),
+such as an import of old Git history: this version stores their original bytes, and v0.5.0
+cannot read them. The first publish after the upgrade also writes the originals of the
+trees that v0.5.0 stored.

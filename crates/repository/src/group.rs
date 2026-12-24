@@ -153,6 +153,10 @@ impl Clock {
 
 impl PublishLane {
     pub(super) fn new(metrics: PublishMetrics) -> Self {
+        // From the start, because an alert sees only the growth of a series.
+        for reason in REFUSALS {
+            metrics.rejected(reason, 0);
+        }
         Self {
             inner: Mutex::new(Inner {
                 lane: Lane::new(LIMITS),
@@ -310,8 +314,20 @@ impl Step {
     }
 }
 
+/// Refused before the lane, by the host.
+const HOST_FULL: &str = "host_full";
+
+/// All reasons to refuse a publish before it is tried.
+const REFUSALS: [&str; 5] = [
+    Refusal::QueueFull.as_str(),
+    Refusal::PeerFull.as_str(),
+    Refusal::Outage.as_str(),
+    Refusal::Closed.as_str(),
+    HOST_FULL,
+];
+
 impl Refusal {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Refusal::QueueFull => "queue_full",
             Refusal::PeerFull => "peer_full",
@@ -473,8 +489,8 @@ impl Repository {
         let place = self.host.publish_places.take(&self.lane.places);
         place.ok_or_else(|| {
             let mut inner = self.lane.inner();
-            inner.metrics.rejected("host_full", 1);
-            inner.log_overload("host_full");
+            inner.metrics.rejected(HOST_FULL, 1);
+            inner.log_overload(HOST_FULL);
             HostBusy::HostFull
         })
     }

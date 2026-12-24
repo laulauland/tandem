@@ -24,6 +24,8 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::{Metric, Registry};
 
+use crate::disk::DiskSpace;
+
 /// The `Content-Type` of [`Metrics::render`].
 pub const CONTENT_TYPE: &str = prometheus_text::CONTENT_TYPE;
 
@@ -123,6 +125,8 @@ struct SampledGauges {
     staged_bytes_limit: Gauge,
     cache_used_bytes: Gauge,
     damaged_caches: Gauge,
+    disk_free_bytes: Gauge,
+    disk_bytes: Gauge,
     repositories_behind: Gauges<1>,
     uncompacted_entries: Gauge,
     uncompacted_bytes: Gauge,
@@ -141,6 +145,7 @@ pub struct HostSample {
     pub staged_bytes_limit: usize,
     pub cache_used_bytes: u64,
     pub damaged_caches: usize,
+    pub disk: DiskSpace,
     pub repositories_behind: RepositoriesBehind,
     /// Of the open repository that has the most.
     pub uncompacted_entries: usize,
@@ -211,6 +216,16 @@ impl Default for Metrics {
                 r,
                 "damaged_caches",
                 "Repository caches moved aside that wait for an operator",
+            ),
+            disk_free_bytes: gauge(
+                r,
+                "disk_free_bytes",
+                "Free space of the file system with the data directory",
+            ),
+            disk_bytes: gauge(
+                r,
+                "disk_bytes",
+                "Size of the file system with the data directory",
             ),
             repositories_behind: register(
                 r,
@@ -408,6 +423,12 @@ impl Default for Metrics {
                     "Objects and segments evicted from the caches",
                     Counter::default(),
                 ),
+                lost_objects: register(
+                    r,
+                    "lost_objects",
+                    "Times that an object of the bucket was found missing or damaged",
+                    Counter::default(),
+                ),
             },
             actor_state: register(
                 r,
@@ -497,6 +518,8 @@ impl Metrics {
             .set(sample.staged_bytes_limit as i64);
         gauges.cache_used_bytes.set(sample.cache_used_bytes as i64);
         gauges.damaged_caches.set(sample.damaged_caches as i64);
+        gauges.disk_free_bytes.set(sample.disk.free as i64);
+        gauges.disk_bytes.set(sample.disk.total as i64);
         gauges
             .uncompacted_entries
             .set(sample.uncompacted_entries as i64);
@@ -609,6 +632,12 @@ impl Metrics {
 
     pub fn cache_not_trusted(&self) {
         self.0.untrusted_caches.inc();
+    }
+
+    /// Something that the bucket has to have is missing or damaged. The caller
+    /// logs what it is. The same loss counts again each time that it is found.
+    pub fn object_lost(&self) {
+        self.0.cache.lost_objects.inc();
     }
 
     /// How many bucket calls of this host have failed. jj turns the error of a
@@ -795,6 +824,8 @@ pub struct CacheMetrics {
     pub(crate) hits: Counter,
     pub(crate) misses: Counter,
     pub(crate) evictions: Counter,
+    /// See [`Metrics::object_lost`].
+    pub(crate) lost_objects: Counter,
 }
 
 /// What one reporter adds to a gauge that several can share. It goes away with
@@ -945,6 +976,9 @@ mod tests {
     fn hosts_in_one_process_do_not_share_metrics() {
         let (one, two) = (Metrics::default(), Metrics::default());
         one.landed("ok", MS);
+        one.object_lost();
+        assert_line(&page(&one), "tandem_lost_objects_total 1");
+        assert_line(&page(&two), "tandem_lost_objects_total 0");
         assert_line(
             &page(&one),
             "tandem_land_duration_seconds_count{outcome=\"ok\"} 1",
@@ -963,6 +997,10 @@ mod tests {
             staged_bytes_limit: 4,
             cache_used_bytes: 5,
             damaged_caches: 9,
+            disk: DiskSpace {
+                free: 12,
+                total: 13,
+            },
             repositories_behind: RepositoriesBehind {
                 behind: 6,
                 blocked: 7,
@@ -980,6 +1018,8 @@ mod tests {
             "tandem_staged_bytes_limit 4",
             "tandem_cache_used_bytes 5",
             "tandem_damaged_caches 9",
+            "tandem_disk_free_bytes 12",
+            "tandem_disk_bytes 13",
             "tandem_uncompacted_entries 10",
             "tandem_uncompacted_bytes 11",
             "tandem_repositories_behind{state=\"behind\"} 6",

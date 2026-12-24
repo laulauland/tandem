@@ -47,6 +47,7 @@ use jj_tandem_repository::{
 };
 use jj_tandem_storage::guard::Guard;
 use jj_tandem_storage::metrics::{ActorMetrics, HostSample, Metrics, RepositoriesBehind};
+use jj_tandem_storage::DiskSpace;
 use tokio::sync::broadcast;
 
 pub struct Server {
@@ -248,6 +249,7 @@ impl Server {
             staged_bytes_limit: staging.limit(),
             cache_used_bytes: self.repository.cache_used_bytes(),
             damaged_caches: 0,
+            disk: disk_space(self.repository.repo_dir()),
             repositories_behind,
             uncompacted_entries: uncompacted.entries,
             uncompacted_bytes: uncompacted.bytes,
@@ -725,6 +727,14 @@ impl Server {
         }
         result
     }
+}
+
+/// Zeros if the system does not say it.
+fn disk_space(data_dir: &std::path::Path) -> DiskSpace {
+    DiskSpace::of(data_dir).unwrap_or_else(|error| {
+        tracing::debug!(%error, "cannot read the free space of the data directory");
+        DiskSpace::default()
+    })
 }
 
 /// The bounded name of a landing that did not succeed.

@@ -208,6 +208,7 @@ impl Repository {
                 error = format!("{error:#}"),
                 "a compaction goes on without a lost object"
             );
+            self.host.metrics.object_lost();
         }
         if lost.is_shown {
             // The next compaction looks again below the heads.
@@ -280,6 +281,7 @@ impl Repository {
         }
         for id in lost {
             tracing::warn!(op_id = %id.hex(), "a compaction goes on without a lost operation");
+            self.host.metrics.object_lost();
         }
         Ok(operations)
     }
@@ -331,6 +333,7 @@ impl Repository {
                     Some(Err(error)) => {
                         let error = format!("{error:#}");
                         tracing::warn!(op_id = %id.hex(), error, "a WAL entry is damaged");
+                        self.host.metrics.object_lost();
                         visit(id, None)?;
                     }
                     // All that jj can reach is read without it.

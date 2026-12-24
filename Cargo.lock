@@ -2943,6 +2943,7 @@ dependencies = [
  "notify",
  "pollster 0.4.0",
  "prost",
+ "regex",
  "reqwest",
  "serde_json",
  "tempfile",

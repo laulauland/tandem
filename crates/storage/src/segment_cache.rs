@@ -256,9 +256,13 @@ impl SegmentCache {
         let bytes = self
             .bucket
             .get(&key)
-            .with_context(|| format!("read segment {key}"))?
-            .ok_or_else(|| anyhow!("segment {key} is missing from the bucket"))?;
-        let segment = check(id, bytes).with_context(|| format!("open segment {key}"))?;
+            .with_context(|| format!("read segment {key}"))?;
+        let segment = bytes
+            .ok_or_else(|| anyhow!("segment {key} is missing from the bucket"))
+            .and_then(|bytes| check(id, bytes).with_context(|| format!("open segment {key}")))
+            .inspect_err(|_| {
+                self.metrics.lost_objects.inc();
+            })?;
         if self.book().is_first_return(id) {
             tracing::warn!(
                 segment = id,

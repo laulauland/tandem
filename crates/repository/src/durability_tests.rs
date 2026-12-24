@@ -37,6 +37,7 @@ use jj_tandem_protocol::forge::{
     FileChange, FileChangeAction, LandRequest, NewCommitRequest, SnapshotRequest,
 };
 use jj_tandem_protocol::hex::{from_hex, to_hex};
+use jj_tandem_storage::metrics::HostSample;
 use jj_tandem_wal::{wal_key, IndexObject, RecordKind, WalEntry, INDEX_KEY};
 use prost::Message as _;
 use tempfile::TempDir;
@@ -248,11 +249,17 @@ fn land(repo: &Repository, source: &str) -> String {
     landed.unwrap().landed_commit_id
 }
 
+/// How often `repo` found that the bucket does not have what it has to have.
+fn lost_objects(repo: &Repository) -> u64 {
+    let page = repo.metrics().render(HostSample::default());
+    let mut lines = page.lines();
+    let count = lines.find_map(|line| line.strip_prefix("tandem_lost_objects_total "));
+    count.unwrap().parse().unwrap()
+}
+
 /// The requests to the bucket since `repo` opened, and those of the opening.
 fn bucket_requests(repo: &Repository) -> u64 {
-    let page = repo
-        .metrics()
-        .render(jj_tandem_storage::metrics::HostSample::default());
+    let page = repo.metrics().render(HostSample::default());
     let counts = page
         .lines()
         .filter(|line| line.starts_with("tandem_bucket_operation_duration_seconds_count"));

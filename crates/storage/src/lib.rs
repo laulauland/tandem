@@ -39,6 +39,7 @@ use std::sync::Arc;
 pub use cache_mark::{enter_cache, mark_clean_stop, UntrustedCache, CACHE_MARK};
 pub use cache_root::hold_cache_root;
 pub use directory::{sync_dir, FsObjectStore};
+pub use disk::DiskSpace;
 use guard::Guard;
 use metrics::Metrics;
 

@@ -124,6 +124,24 @@ pub(crate) fn sync_file_system(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// The room on the file system of a directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// What a process without special rights can still write.
+    pub free: u64,
+    pub total: u64,
+}
+
+impl DiskSpace {
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let file_system = rustix::fs::statvfs(path)?;
+        Ok(Self {
+            free: file_system.f_bavail * file_system.f_frsize,
+            total: file_system.f_blocks * file_system.f_frsize,
+        })
+    }
+}
+
 /// Whether the name of an open object is known to last.
 pub(crate) fn is_settled(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.permissions().mode() & OWNER_WRITE != 0)
@@ -140,3 +158,28 @@ pub(crate) fn settle(file: &File) -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) mod journal;
+
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+
+    #[test]
+    fn the_space_of_a_disk_is_what_df_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut numbers = text.lines().nth(1).unwrap().split_whitespace().skip(1);
+        let mut bytes = || numbers.next().unwrap().parse::<u64>().unwrap() * 1024;
+        let (total, _used, free) = (bytes(), bytes(), bytes());
+
+        let space = DiskSpace::of(dir.path()).unwrap();
+        // `df` rounds, and other programs write to the disk at the same time.
+        assert!(space.total.abs_diff(total) <= 1024, "{space:?} {text}");
+        assert!(space.free.abs_diff(free) < 1 << 30, "{space:?} {text}");
+        assert!(DiskSpace::of(&dir.path().join("missing")).is_err());
+    }
+}

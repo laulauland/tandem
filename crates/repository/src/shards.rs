@@ -189,10 +189,12 @@ impl Repository {
             Ok(entry) if entry.op_id == from_hex(commit_hex)? => Shard::Entry(entry),
             Ok(_) => {
                 tracing::error!(%key, "workspace shard holds another commit");
+                self.host.metrics.object_lost();
                 Shard::Damaged
             }
             Err(error) => {
                 tracing::error!(%key, %error, "workspace shard is damaged");
+                self.host.metrics.object_lost();
                 Shard::Damaged
             }
         };
@@ -296,7 +298,9 @@ impl Repository {
             for commit in [&shard.commit_id, &shard.base_commit_id] {
                 if !commit.is_empty() {
                     let result = self.recover_workspace_commit_chain(commit, &mut recovered);
-                    unless_missing(result, &shard)?;
+                    if !is_there(result, &shard)? {
+                        self.host.metrics.object_lost();
+                    }
                 }
             }
             self.workspace_shards
@@ -363,24 +367,27 @@ impl Repository {
                 });
             match shard {
                 Ok(shard) => pointers.push(shard),
-                Err(error) => tracing::error!(%key, %error, "workspace metadata is damaged"),
+                Err(error) => {
+                    tracing::error!(%key, %error, "workspace metadata is damaged");
+                    self.host.metrics.object_lost();
+                }
             }
         }
         Ok(pointers)
     }
 }
 
-/// A lost commit of this workspace is only worth a log line.
-fn unless_missing(result: Result<()>, shard: &WorkspaceShard) -> Result<()> {
+/// Whether the commit is there. A lost one of this workspace stops nothing.
+fn is_there(result: Result<()>, shard: &WorkspaceShard) -> Result<bool> {
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if is_loss(&error) => {
             tracing::error!(
                 workspace = %shard.name,
                 error = format!("{error:#}"),
                 "cannot restore a workspace commit"
             );
-            Ok(())
+            Ok(false)
         }
         Err(error) => {
             Err(error.context(format!("restore the commits of workspace `{}`", shard.name)))
@@ -409,9 +416,9 @@ mod tests {
         };
         let lost = missing(&(RecordKind::File, vec![1]));
 
-        unless_missing(Ok(()), &shard).unwrap();
-        unless_missing(Err(lost), &shard).unwrap();
-        let error = unless_missing(Err(anyhow!("bucket: 500")), &shard).unwrap_err();
+        assert!(is_there(Ok(()), &shard).unwrap());
+        assert!(!is_there(Err(lost), &shard).unwrap());
+        let error = is_there(Err(anyhow!("bucket: 500")), &shard).unwrap_err();
         assert_eq!(
             format!("{error:#}"),
             "restore the commits of workspace `agent`: bucket: 500"

@@ -1,0 +1,130 @@
+# The alerts of Tandem. docs/operations.md says for each one what it means and
+# what to do.
+#
+# Scrape all servers of one bucket, active and standby, with one job. The name of
+# the job starts with `tandem`. Give each other bucket a job of its own.
+#
+# severity: `page` needs a person now, `ticket` can wait for the next work day.
+groups:
+  - name: tandem
+    rules:
+      - alert: TandemNotServing
+        # A server that does not answer has no `tandem_ready`, but it has `up`.
+        expr: count by (job) (up{job=~"tandem.*"}) unless on (job) (tandem_ready == 1)
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: No Tandem server of {{ $labels.job }} is ready.
+
+      - alert: TandemTwoActiveServers
+        expr: sum by (job) (tandem_lease_active) > 1
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $value }} Tandem servers of {{ $labels.job }} say that they are active."
+
+      - alert: TandemServerDown
+        expr: up{job=~"tandem.*"} == 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: The Tandem server {{ $labels.instance }} does not answer.
+
+      - alert: TandemLeaseUnstable
+        # The epoch in the bucket only grows, and a server that starts reports 0.
+        # So the largest one of an hour is the epoch of the bucket.
+        expr: >-
+          sum by (job) (increase(tandem_lease_renewal_failures_total[10m])) > 3
+          or
+          max_over_time(max by (job) (tandem_lease_epoch)[1h:1m])
+          - max_over_time(max by (job) (tandem_lease_epoch)[1h:1m] offset 1h) > 3
+        labels: { severity: ticket }
+        annotations:
+          summary: The active Tandem server of {{ $labels.job }} loses its lease, or almost loses it.
+
+      - alert: TandemRequestsFail
+        # A standby refuses every request, on `/readyz` and as `unmatched`.
+        expr: >-
+          sum by (job) (rate(tandem_http_requests_total{status=~"5..",route!~"/readyz|unmatched"}[5m]))
+          / sum by (job) (rate(tandem_http_requests_total{route!~"/readyz|unmatched"}[5m])) > 0.01
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the requests to {{ $labels.job }} fail."
+
+      - alert: TandemPublishSlow
+        # A client command saves with `/api/heads`, a workspace daemon with the other.
+        expr: >-
+          histogram_quantile(0.95, sum by (job, le)
+          (rate(tandem_http_request_duration_seconds_bucket{method="POST",route=~"/api/heads|/api/publish"}[10m]))) > 5
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "One of 20 publishes to {{ $labels.job }} takes more than {{ $value | humanizeDuration }}."
+
+      - alert: TandemOverloaded
+        expr: >-
+          sum by (job, repository, reason)
+          (rate(tandem_publish_rejected_total{reason=~"queue_full|peer_full|host_full"}[5m])) > 0
+          or sum by (job) (rate(tandem_object_streams_rejected_total[5m])) > 0
+          or sum by (job) (rate(tandem_history_streams_rejected_total[5m])) > 0
+          or max by (job) (tandem_staged_bytes / tandem_staged_bytes_limit) > 0.8
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: The active Tandem server of {{ $labels.job }} refuses work, because it has too much.
+
+      - alert: TandemRepositoryReadOnly
+        expr: >-
+          tandem_publish_lane_closed > 0
+          or tandem_publish_group_age_seconds > 30
+          or tandem_repositories_behind{state=~"blocked|poisoned"} > 0
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: A repository of {{ $labels.job }} takes no publishes. {{ $labels.repository }}
+
+      - alert: TandemBucketUnhealthy
+        # `compare_and_put` moves small objects, and the lease calls it all the time.
+        expr: >-
+          sum by (job, operation) (rate(tandem_bucket_operation_duration_seconds_count{outcome="error"}[5m]))
+          / sum by (job, operation) (rate(tandem_bucket_operation_duration_seconds_count[5m])) > 0.01
+          or
+          histogram_quantile(0.95, sum by (job, operation, le)
+          (rate(tandem_bucket_operation_duration_seconds_bucket{operation="compare_and_put"}[10m]))) > 1
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: The bucket of {{ $labels.job }} fails or is slow for {{ $labels.operation }}.
+
+      - alert: TandemCompactionBehind
+        expr: >-
+          max by (job) (tandem_uncompacted_entries) > 1000
+          or max by (job) (tandem_uncompacted_bytes) > 512 * 1024 * 1024
+          or sum by (job) (increase(tandem_actor_errors_total{actor="compaction"}[6h])) > 2
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: The compactions of {{ $labels.job }} fail or are too slow.
+
+      - alert: TandemObjectLost
+        # The second part is for a server that found it before the first scrape.
+        expr: >-
+          increase(tandem_lost_objects_total[1h]) > 0
+          or (tandem_lost_objects_total > 0 unless tandem_lost_objects_total offset 1h)
+        labels: { severity: page }
+        annotations:
+          summary: The bucket of {{ $labels.job }} has a missing or damaged object.
+
+      - alert: TandemDamagedCache
+        expr: tandem_damaged_caches > 0
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value }} caches of {{ $labels.instance }} wait for an operator."
+
+      - alert: TandemDiskAlmostFull
+        expr: tandem_disk_free_bytes / tandem_disk_bytes < 0.1
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "The data directory of {{ $labels.instance }} has {{ $value | humanizePercentage }} free space."

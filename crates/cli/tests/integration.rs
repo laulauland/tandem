@@ -8,6 +8,8 @@
 
 mod common;
 
+#[path = "integration/alerts.rs"]
+mod alerts;
 #[path = "integration/auth.rs"]
 mod auth;
 #[path = "integration/baked_image.rs"]

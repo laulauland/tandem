@@ -140,8 +140,9 @@ Use a dedicated Linux host with systemd, sudo and an unused bucket prefix.
 The service listens on port 13013 on all IPv4 interfaces. Restrict inbound
 access to that port and use Tailscale Serve for HTTPS. Only trusted processes
 should have access to the loopback listener because it accepts proxy headers.
-Never run two hosts against the same prefix. For upgrades or replacement,
-follow [operations.md](operations.md#production-shape-and-host-replacement).
+A second host with the same bucket and prefix is a
+[standby](operations.md#run-a-standby). For monitoring, backups and upgrades,
+follow [operations.md](operations.md).
 
 ### Join the tailnet
 

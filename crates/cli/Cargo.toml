@@ -44,8 +44,8 @@ jj-tandem-protocol.workspace = true
 jj-tandem-wal.workspace = true
 jj-tandem-test-support.workspace = true
 libc.workspace = true
+regex.workspace = true
 reqwest.workspace = true
-
 
 [lints]
 workspace = true

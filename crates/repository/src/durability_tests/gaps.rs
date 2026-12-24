@@ -85,7 +85,9 @@ fn lose_an_object(compacted: bool) {
 
     // Work on top of the commit that has the gap.
     let repo = host.start_on_new_disk().unwrap();
+    assert_eq!(lost_objects(&repo), 0);
     compact(&repo);
+    assert_eq!(lost_objects(&repo) > 0, compacted);
     let kept = upload_file(&repo, b"kept");
     let new = upload_file(&repo, b"new");
     let files = [("kept", &kept[..]), ("lost", &file), ("new", &new)];
@@ -803,4 +805,22 @@ fn a_client_may_merge_two_operations_below_the_checkpoint() {
         read(&after, &to_hex(&commit), "note"),
         Ok(b"merge".to_vec())
     );
+}
+
+/// Without its index, the bucket does not say which heads it had.
+#[test]
+fn an_open_reports_that_the_index_is_lost() {
+    for compact in [false, true] {
+        let host = Host::new();
+        let repo = host.start();
+        assert_eq!(lost_objects(&repo), 0, "a new repository has no index yet");
+        save_note(&repo, &initial_op(&repo), 1, &upload_file(&repo, b"note"));
+        if compact {
+            repo.compact_sync(false).unwrap();
+        }
+        repo.bucket.delete(INDEX_KEY).unwrap();
+        drop(repo);
+
+        assert_eq!(lost_objects(&host.start()), 1, "compact: {compact}");
+    }
 }

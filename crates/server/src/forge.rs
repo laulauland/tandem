@@ -174,6 +174,7 @@ impl ForgeServer {
                 .engines
                 .sum_ready(|engine| engine.repository.cache_used_bytes()),
             damaged_caches: self.damaged_caches(),
+            disk: crate::disk_space(&self.cache_root),
             repositories_behind,
             uncompacted_entries,
             uncompacted_bytes,
@@ -367,18 +368,28 @@ impl ForgeServer {
         // not publish. So it is replaced only if it is the cause of the error,
         // and it is never deleted. A failed call to the bucket, also one for
         // another repository, says nothing about the cache.
-        let bucket_failed = self.resources.metrics.bucket_failures() != failures;
-        let is_damaged = !initialize
-            && cache_existed
-            && !bucket_failed
-            && !error.is::<BucketUnavailable>()
-            && !error.is::<HostBusy>()
-            && proves_damage(&error);
-        if !is_damaged && !error.is::<UntrustedCache>() {
-            return Err(error);
+        let is_damage = |error: &anyhow::Error| {
+            !initialize
+                && self.resources.metrics.bucket_failures() == failures
+                && !error.is::<BucketUnavailable>()
+                && !error.is::<HostBusy>()
+                && proves_damage(error)
+        };
+        let is_rebuilt = cache_existed && is_damage(&error) || error.is::<UntrustedCache>();
+        let result = match is_rebuilt {
+            true => self.caches(storage).rebuild(storage, error, open),
+            false => Err(error),
+        };
+        match result {
+            Ok(server) => Ok(self.opened(storage, server)),
+            Err(error) => {
+                // The bucket alone was not sufficient.
+                if is_damage(&error) {
+                    self.resources.metrics.object_lost();
+                }
+                Err(error)
+            }
         }
-        let server = self.caches(storage).rebuild(storage, error, open)?;
-        Ok(self.opened(storage, server))
     }
 
     /// With a good cache, the one before it is of no use.
@@ -4907,11 +4918,18 @@ mod tests {
         let prefix = record(&harness.forge, "gap").unwrap().bucket_prefix();
         let key = &format!("{prefix}index/heads.json");
         let index = harness.forge.bucket.get(key).unwrap().unwrap();
+        let page = || harness.forge.metrics().render(harness.forge.sample(true));
+        let has_lost_objects =
+            |n: u32| page().contains(&format!("\ntandem_lost_objects_total {n}\n"));
+        assert!(has_lost_objects(0), "{}", page());
         harness.forge.bucket.put_overwrite(key, b"damaged").unwrap();
 
         let (status, _) = read_the_gap(&harness, &path).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(harness.forge.sample(true).damaged_caches, 0);
+        let sample = harness.forge.sample(true);
+        assert_eq!(sample.damaged_caches, 0);
+        assert_ne!(sample.disk.total, 0);
+        assert!(has_lost_objects(1), "{}", page());
         harness.forge.bucket.put_overwrite(key, &index).unwrap();
 
         let answer = read_the_gap(&harness, &path).await;
