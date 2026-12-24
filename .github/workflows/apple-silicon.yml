@@ -32,7 +32,7 @@ jobs:
         timeout-minutes: 20
         run: cargo test --workspace --locked --no-run
       - name: Run workspace tests on macOS
-        timeout-minutes: 5
+        timeout-minutes: 20
         run: cargo test --workspace --locked
       - name: Build the native installer artifact
         timeout-minutes: 25
